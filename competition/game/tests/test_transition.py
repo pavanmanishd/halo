@@ -81,7 +81,6 @@ def test_exit_press_needs_a_successful_move():
 
 
 def test_ice_stops_on_a_switch_or_slides_through_it():
-
     chamber = maps.ice_chamber(random.Random(0), "witness").freeze()
     level = chamber.level()
     switch_pos = next(iter(level.switch_at))
@@ -100,7 +99,6 @@ def test_ice_stops_on_a_switch_or_slides_through_it():
 
 
 def test_ice_none_chamber_reaches_the_goal_in_both_builds():
-
     chamber = maps.ice_chamber(random.Random(0), "none").freeze()
     assert run(chamber, tiny.rules(ice="stop_on_switch"), ["R"])[1] == WON
     assert run(chamber, tiny.rules(ice="slide_through_switch"), ["R"])[1] == WON
