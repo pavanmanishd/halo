@@ -1,7 +1,7 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
-gates at the run dtype, the unweighted RMSNorm on torch's fused kernel, the compact relative logits
-``inkling2_relative_flex`` reads, short convolutions whose taps stop at the start of each packed document, and the
-block and message attention residuals as plain matmuls."""
+gates at the run dtype, the unweighted RMSNorm on torch's fused kernel, the L2-clipped head norms on one kernel pair,
+the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps stop at the start of each
+packed document, and the block and message attention residuals as plain matmuls."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
 from halo.kernels.fused_glu import GluCombine
+from halo.kernels.l2_clip import l2_clip, log_scaled_l2_clip, scaled_l2_clip
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
@@ -28,8 +29,11 @@ _TOPK_WEIGHT_NORM_EPS = 1e-20
 # state, so one read serves every expert call of every step.
 _GLU_PATCHED_ATTR = "_inkling2_fused_glu"
 _GLU_COMBINE_ATTR = "_inkling2_glu_combine"
+# The marker the L2-clip patch sets on the three head-norm classes, whose warm-up reads the shape off the module tree.
+_L2_CLIP_PATCHED_ATTR = "_inkling2_l2_clip"
 # The warm-up's row count only sizes a launch: the kernel does not specialize on it.
 _GLU_WARMUP_ROWS = 16
+_L2_CLIP_WARMUP_TOKENS = 8
 # Kept for the parity tests: this module is the only one that replaces them.
 UPSTREAM_GET_RELATIVE_DISTANCE = inkling2_modeling.get_relative_distance
 UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD = inkling2_modeling.Inkling2BlockAttentionResidual.forward
@@ -37,6 +41,12 @@ UPSTREAM_LOOP_GET_RELATIVE_DISTANCE = inkling2_loop_modeling.get_relative_distan
 UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
 UPSTREAM_UNWEIGHTED_RMS_NORM_FORWARD = inkling2_modeling.Inkling2UnweightedRMSNorm.forward
 UPSTREAM_LOOP_UNWEIGHTED_RMS_NORM_FORWARD = inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm.forward
+UPSTREAM_L2_CLIP_FORWARD = inkling2_modeling.Inkling2L2Clip.forward
+UPSTREAM_SCALED_L2_CLIP_FORWARD = inkling2_modeling.Inkling2ScaledL2Clip.forward
+UPSTREAM_LOG_SCALED_L2_CLIP_FORWARD = inkling2_modeling.Inkling2LogScaledL2Clip.forward
+UPSTREAM_LOOP_L2_CLIP_FORWARD = inkling2_loop_modeling.Inkling2LoopL2Clip.forward
+UPSTREAM_LOOP_SCALED_L2_CLIP_FORWARD = inkling2_loop_modeling.Inkling2LoopScaledL2Clip.forward
+UPSTREAM_LOOP_LOG_SCALED_L2_CLIP_FORWARD = inkling2_loop_modeling.Inkling2LoopLogScaledL2Clip.forward
 
 # Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start, and
 # whether a row restarts.
@@ -102,6 +112,69 @@ def _unweighted_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Ten
     result back itself: one launch and one backward kernel in place of the eager cast, square, mean, add, rsqrt,
     multiply and cast back."""
     return F.rms_norm(hidden_states, (hidden_states.shape[-1],), None, self.eps)
+
+
+def _l2_clip_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    """``Inkling2L2Clip``: the threshold is constructor state, and its norm, ratio, cap and multiply are one kernel."""
+    return l2_clip(hidden_states, self.threshold)
+
+
+def _scaled_l2_clip_forward(
+    self, hidden_states: torch.Tensor, position_ids: torch.Tensor | None = None
+) -> torch.Tensor:
+    """``Inkling2ScaledL2Clip``: upstream takes ``position_ids`` here and never reads it."""
+    return scaled_l2_clip(hidden_states, self.scale, self.threshold)
+
+
+def _log_scaled_l2_clip_forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+    """``Inkling2LogScaledL2Clip``: the clip's cast back to the run dtype and the position scale's cast stay around the
+    kernel, since the kernel reproduces both rounds."""
+    return log_scaled_l2_clip(
+        hidden_states,
+        self.scale,
+        position_ids,
+        self.l2_clip.threshold,
+        self.log_scale.log_scaling_alpha,
+        self.log_scale.log_scaling_n_floor,
+    )
+
+
+def warm_inkling2_l2_clip_kernels(model: nn.Module) -> None:
+    """Compile each patched head norm's forward and backward at every module's own head geometry and scale dtype, on an
+    input at both of the run dtypes Triton compiles apart. Rank-local."""
+    for name, module in model.named_modules():
+        if not getattr(type(module), _L2_CLIP_PATCHED_ATTR, False):
+            continue
+        scale = getattr(module, "scale", None)
+        if scale is not None:
+            heads, width, reference = scale.shape[0], scale.shape[1], scale
+        else:
+            parent = model.get_submodule(name.rpartition(".")[0])
+            heads, width, reference = 1, parent.head_dim, parent.linear.weight
+        for dtype in {torch.bfloat16, reference.dtype}:
+            hidden_states = torch.zeros(
+                (_L2_CLIP_WARMUP_TOKENS, heads, width), device=reference.device, dtype=dtype, requires_grad=True
+            )
+            warm_scale = (
+                None
+                if scale is None
+                else torch.ones(scale.shape, device=scale.device, dtype=scale.dtype, requires_grad=True)
+            )
+            if hasattr(module, "log_scale"):
+                positions = torch.arange(_L2_CLIP_WARMUP_TOKENS, device=hidden_states.device).view(1, -1)
+                out = log_scaled_l2_clip(
+                    hidden_states,
+                    warm_scale,
+                    positions,
+                    module.l2_clip.threshold,
+                    module.log_scale.log_scaling_alpha,
+                    module.log_scale.log_scaling_n_floor,
+                )
+            elif warm_scale is not None:
+                out = scaled_l2_clip(hidden_states, warm_scale, module.threshold)
+            else:
+                out = l2_clip(hidden_states, module.threshold)
+            out.sum().backward()
 
 
 def _block_attention_residual_forward(self, block_states, partial_block_states):
@@ -375,8 +448,27 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     setattr(experts, _GLU_PATCHED_ATTR, True)
     unweighted_norm = cls("UnweightedRMSNorm")
     verify_upstream_parameters(unweighted_norm.forward, ("self", "hidden_states"), "_unweighted_rms_norm_forward")
+    l2_clip_cls = cls("L2Clip")
+    scaled_l2_clip_cls = cls("ScaledL2Clip")
+    log_scaled_l2_clip_cls = cls("LogScaledL2Clip")
+    verify_upstream_parameters(l2_clip_cls.forward, ("self", "hidden_states"), "_l2_clip_forward")
+    verify_upstream_parameters(
+        scaled_l2_clip_cls.forward,
+        ("self", "hidden_states", "position_ids"),
+        "_scaled_l2_clip_forward",
+    )
+    verify_upstream_parameters(
+        log_scaled_l2_clip_cls.forward,
+        ("self", "hidden_states", "position_ids"),
+        "_log_scaled_l2_clip_forward",
+    )
     patch_layer_forward(router, _router_forward)
     patch_layer_forward(unweighted_norm, _unweighted_rms_norm_forward)
+    patch_layer_forward(l2_clip_cls, _l2_clip_forward)
+    patch_layer_forward(scaled_l2_clip_cls, _scaled_l2_clip_forward)
+    patch_layer_forward(log_scaled_l2_clip_cls, _log_scaled_l2_clip_forward)
+    for norm in (l2_clip_cls, scaled_l2_clip_cls, log_scaled_l2_clip_cls):
+        setattr(norm, _L2_CLIP_PATCHED_ATTR, True)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
     patch_layer_forward(
@@ -416,3 +508,4 @@ def apply_inkling2_patches() -> None:
     for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):
         setattr(getattr(inkling2_loop_modeling, f"Inkling2Loop{name}"), FP32_INTERLAYER_RESIDUAL_ATTR, True)
     register_kernel_warmup(warm_inkling2_glu_kernels)
+    register_kernel_warmup(warm_inkling2_l2_clip_kernels)
