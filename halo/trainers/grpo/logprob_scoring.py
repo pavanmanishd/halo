@@ -219,9 +219,9 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         return self.args.per_device_train_batch_size if self.model.training else self.args.per_device_eval_batch_size
 
     def _reject_unreproducible_chunked_head(self) -> None:
-        """Refuse a family, or a PEFT layer on the output embedding, the chunked sweep cannot reproduce before the first
-        rollout. Pure local computation, so every rank reaches the same verdict."""
-        if self._use_chunked_grpo_logprobs:
+        """Refuse a family, or a PEFT layer on the output embedding, that neither the chunked sweep nor the packed
+        forward can reproduce, before the first step. Pure local computation, so every rank reaches the same verdict."""
+        if self._use_chunked_grpo_logprobs or self._packs_microbatches:
             self._resolve_output_embedding(self.accelerator.unwrap_model(self.model))
 
     def _verify_full_logits_fit(self, width: LogitsWidth | None) -> None:

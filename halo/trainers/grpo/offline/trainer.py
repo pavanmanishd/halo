@@ -49,9 +49,10 @@ from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.models.introspection.context_window import is_bounded_length
-from halo.runtime.collectives import all_gather_cat
+from halo.models.moe.balancing import iter_balancing_routers
+from halo.runtime.collectives import all_gather_cat, barrier
 from halo.runtime.ranks import is_global_main_process
-from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
+from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns, uses_evaluation
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.full_logits_memory import LogitsWidth
 from halo.trainers.grpo.logprob_scoring import LogprobScoringMixin
@@ -75,6 +76,7 @@ from halo.trainers.grpo.offline.offline_rules import (
     require_tokenizer,
     resolve_pp_max_length,
 )
+from halo.trainers.grpo.offline.packed_rows import resolve_packed_train_rows
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
 from halo.trainers.metrics.world_metrics import WorldMetrics
@@ -288,8 +290,11 @@ class OfflineGRPOTrainer(
                 self.ref_model = self.accelerator.prepare_model(self.ref_model, evaluation_mode=True)
         self._cache_group_ids(train_dataset, eval_dataset)
         self._configure_distributed_modes()
+        self._configure_packed_train_rows()
         self._reject_unreproducible_chunked_head()
         self._verify_full_logits_fit(self._loss_logits_width())
+        if self._packs_microbatches:
+            self._warm_packed_train_rows()
         if self._precompute_reference:
             self.train_dataset = self._precompute_reference_logps(self.train_dataset, "training")
             if self.eval_dataset is not None:
@@ -300,10 +305,49 @@ class OfflineGRPOTrainer(
 
     def _loss_logits_width(self) -> LogitsWidth | None:
         """One logit past the completion is kept for the next-token shift. ``None`` under PP, where the last stage's
-        plane is the pipeline's, and with max_completion_length unset."""
+        plane is the pipeline's; with max_completion_length unset; and when nothing builds one: a packed train forward
+        with no evaluation and no run-start reference sweep."""
         if self._pp_runner is not None or not is_bounded_length(self.max_completion_length):
             return None
+        if self._packs_microbatches and not self._precompute_reference and not uses_evaluation(self.args):
+            return None
         return LogitsWidth(self.max_completion_length + 1, "max_completion_length")
+
+    def _configure_packed_train_rows(self) -> None:
+        """Flatten every multi-row training micro-batch into one packed varlen call, after refusing the families and
+        backends whose rows it cannot keep apart."""
+        if not resolve_packed_train_rows(
+            self.args, self.parallelism_config, self.accelerator.unwrap_model(self.model)
+        ):
+            return
+        self._packs_microbatches = True
+        if is_global_main_process():
+            logger.info(
+                f"Packed training micro-batches: each rank's {self.args.per_device_train_batch_size}-row batch "
+                f"reaches the backbone as one varlen call."
+            )
+
+    def _warm_packed_train_rows(self) -> None:
+        """COLLECTIVE. A two-row packed forward and backward through this trainer's own scorer, so the varlen attention
+        and the chunked head's tiles load here and not between a MoE dispatch and its combine in the first step. The
+        gradients it leaves are dropped, and the expert loads it counted reset."""
+        if not torch.cuda.is_available():
+            return
+        keep = 4
+        ids = torch.full((2, 2 * keep), self.padding_value, dtype=torch.long, device=self.accelerator.device)
+        was_training = self.model.training
+        self.model.train()
+        try:
+            with peft_bf16_autocast(self._peft_has_been_casted_to_bf16, self.accelerator.device):
+                logps = self._get_per_token_logps(self.model, ids, torch.ones_like(ids), keep)
+                logps.sum().backward()
+            self._finish_fsdp2_backward(self.model)
+        finally:
+            self.model.zero_grad(set_to_none=True)
+            self.model.train(was_training)
+            for router in iter_balancing_routers(self.model):
+                router.expert_load_counter = None
+        barrier()
 
     def _get_num_items_in_batch(self, batch_samples: list, device: torch.device) -> torch.Tensor | None:
         """COLLECTIVE over the ranks the step averages gradients across. Each micro-batch's share of the loss
@@ -424,6 +468,12 @@ class OfflineGRPOTrainer(
         return input_ids, attention_mask, completion_ids.size(1)
 
     def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep):
+        """A train-mode micro-batch of several rows scores through the packed chunked sweep; every other call keeps the
+        configured scorer, since evaluation, the run-start reference sweep and a one-row micro-batch would pay the
+        flattened row's document markers for nothing."""
+        if self._packs_microbatches and self.model.training:
+            selected_logps, _ = self._chunked_completion_logps(model, input_ids, attention_mask, logits_to_keep)
+            return selected_logps
         if self._scores_full_logits:
             # +1 because the last logit (next-token pred) is excluded below.
             logits = model(

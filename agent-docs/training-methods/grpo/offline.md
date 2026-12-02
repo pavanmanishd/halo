@@ -82,13 +82,21 @@ Each row carries the weight `w = 1/group_size`, and the loss divides by one deno
 - A step whose rows hold no supervised token divides its zero `dapo` numerator by 1; a weighted token count below 1 is a real denominator.
 - Evaluation keeps per-batch normalization: each evaluation batch divides by its own rows, so `eval_loss` depends on `per_device_eval_batch_size` and is not the estimator the train loss is.
 
+### Training forward
+
+Every training micro-batch of more than one row is flattened into one sequence call where the family's rows isolate: the rows' real tokens concatenated, each row's positions restarting at 0, and the family's segment markers (`seq_idx`, `cu_seq_lens`) keeping its conv, delta-rule and Mamba state per row. The head then scores each row's real completion tokens alone, so neither the prompt nor the completion padding is forwarded or projected. A one-row micro-batch has no padding to skip and keeps its own forward.
+
+- **Families and backends.** A flash backend (FA2, FA3, FA4 or Inkling 2's relative-flex kernel) reads the rows' boundaries off `position_ids`; a dense backend builds its causal mask from the same `position_ids`, at a mask as wide as the whole flattened micro-batch, and the run warns once. What must isolate is the family ([Document isolation under packing](../../data/collators.md#document-isolation-under-packing)): a family whose rows cross documents on the resolved backend, or whose live attention sinks the backend's varlen call drops, keeps the per-row forward it already takes where it forwards each row alone anyway ([Row positions](#row-positions)), and otherwise raises at construction. That remedy is `per_device_train_batch_size: 1` with a matching `gradient_accumulation_steps`, or a flash backend where the family has one.
+- **Scorer.** The flattened call scores through the vocab-chunked head ([Chunked log-probs](../async-grpo/performance.md#chunked-log-probs)). `use_chunked_grpo_logprobs` therefore describes the per-row paths — evaluation, the run-start reference sweep and a one-row micro-batch — which still build full logits by default.
+- **Numerics.** The objective is exact and the loss is not bitwise: varlen attention and a family's grouped GEMM accumulate in another order than the padded batch does, and the chunked head keeps its logits in fp32 where the full-logits path rounds them to the compute dtype. Both sit inside the reference benchmarks' loss bands ([Reference benchmarks](../../optimization/reference-benchmarks.md#how-a-point-is-judged)). At `kl_beta > 0` a full fine-tune's KL reads the sweep's compute-dtype scores beside the packed forward's, a bf16-level offset per token with no bias.
+
 ### Row positions
 
-DeepSeek-V4 and the towers that scale queries by position (Mistral 4, Ministral 3 and Devstral Small 2) read a token's row index in attention. DeepSeek-V4's compressors cut KV windows at fixed indices, and the llama-4 query scale steps at a position. A left-padded row would score as another row, so these models always take the chunked scorer, which forwards each row alone, trimmed to its real tokens. `attention_reads_row_positions` decides it: the family spec's flag, or a nonzero `llama_4_scaling_beta` in the tower's `rope_parameters`. At `per_device_train_batch_size` above 1 that is one forward per row before each backward. PP's stages forward the collated batch whole, so DeepSeek-V4 under PP is refused above one row per batch.
+DeepSeek-V4 and the towers that scale queries by position (Mistral 4, Ministral 3 and Devstral Small 2) read a token's row index in attention. DeepSeek-V4's compressors cut KV windows at fixed indices, and the llama-4 query scale steps at a position. A left-padded row would score as another row, so their padded-batch scoring — evaluation and the run-start reference sweep — takes the chunked scorer and forwards each row alone, trimmed to its real tokens. `attention_reads_row_positions` decides it: the family spec's flag, or a nonzero `llama_4_scaling_beta` in the tower's `rope_parameters`. A llama-4 query scale reads each token's `position_ids`, which a packed row restarts per row, so Mistral 4 and Ministral 3 train [packed](#training-forward) like any other family; DeepSeek-V4 cannot, and keeps the per-row forward for training at any batch size. PP's stages forward the collated batch whole, so DeepSeek-V4 under PP is refused above one row per batch.
 
 ### Memory: chunked log-probs
 
-The default path materializes `[B, T_completion, vocab]` logits, the memory peak on wide vocabularies with long completions (twice per micro-batch where the reference is scored live). `use_chunked_grpo_logprobs: true` computes the same log-probs from `last_hidden_state` with a vocab-chunked softmax. CP always takes this path, as do the [row-position families](#row-positions). Limits: [Chunked log-probs](../async-grpo/performance.md#chunked-log-probs).
+The full-logits path materializes `[B, T_completion, vocab]` logits, the memory peak on wide vocabularies with long completions (twice per micro-batch where the reference is scored live). `use_chunked_grpo_logprobs: true` computes the same log-probs from `last_hidden_state` with a vocab-chunked softmax. CP always takes this path, as do the [row-position families](#row-positions), and so does the [packed training forward](#training-forward), which holds no padded activations and no `[rows, tokens, vocab]` plane. Limits: [Chunked log-probs](../async-grpo/performance.md#chunked-log-probs).
 
 ### MoE balancing
 
@@ -172,7 +180,7 @@ Read `positive/logps_mean` (stable or rising), `negative/logps_mean` (falling) a
 | Loss NaN or exploding | Low-probability tokens on negative-advantage rows | Raise `min_log_prob` toward 0, or lower `max_grad_norm` below its `1.0` default |
 | `positive/pg_objective_mean` falls through training | Distribution shift from the offline data | Add `kl_beta: 0.05`, lower the learning rate |
 | `Batch-count equalization left 0 full batches` | The split is too small for this world size | Lower `per_device_train_batch_size`, shrink the world |
-| OOM | Full-vocab logits over long completions | `use_chunked_grpo_logprobs: true`, lower the batch or `max_completion_length`, or raise EP size |
+| OOM | Full-vocab logits over long completions, on a one-row micro-batch, evaluation or the reference sweep | `use_chunked_grpo_logprobs: true`, lower the batch or `max_completion_length`, or raise EP size |
 
 ## Related pages
 

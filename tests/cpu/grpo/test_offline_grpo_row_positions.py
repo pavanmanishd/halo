@@ -89,11 +89,11 @@ def test_a_relative_attention_keeps_the_padded_path_at_batch_two():
 
 
 @pytest.mark.parametrize("kl_beta", [0.0, 0.1], ids=["no_reference", "reference_sweep"])
-@pytest.mark.parametrize("name", list(ROW_POSITION_FAMILIES))
-def test_a_full_run_forwards_every_row_alone_with_no_flag_set(tmp_path, name, kl_beta):
+def test_a_row_index_family_forwards_every_row_alone_with_no_flag_set(tmp_path, kl_beta):
     """The trainer as a user runs it, ``use_chunked_grpo_logprobs`` unset at batch 2, its run-start reference sweep and
-    its training steps both: no forward of the backbone may hold a pad or a second row."""
-    family, overrides, _prompts, attn = ROW_POSITION_FAMILIES[name]
+    its training steps both: no forward of the backbone may hold a pad or a second row. DeepSeek-V4 cannot be
+    flattened — its compressors cut KV windows at row indices — so it keeps the per-row forward."""
+    family, overrides, _prompts, attn = ROW_POSITION_FAMILIES["deepseek_v4"]
     tokenizer = make_offline_tokenizer()
     torch.manual_seed(0)
     model = tiny_family_model(family, tokenizer, overrides=overrides).float()

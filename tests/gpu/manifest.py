@@ -1771,6 +1771,9 @@ MANIFEST: dict[str, TestSpec] = {
     "trainers/grpo/test_offline_grpo_expert_lora_kl.py": TestSpec(
         nproc=8, markers=("gpu", "full", "8gpu", "ep", "moe", "lora", "qwen3"), timeout=1800
     ),
+    "trainers/grpo/test_offline_grpo_packed_microbatches.py": TestSpec(
+        nproc=2, markers=("gpu", "core", "2gpu", "moe", "qwen3"), timeout=600
+    ),
     "trainers/grpo/test_offline_grpo_reference.py": TestSpec(
         nproc=8,
         markers=("gpu", "full", "8gpu", "ep", "moe", "qwen3"),

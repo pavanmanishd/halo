@@ -131,7 +131,10 @@ row's.
 ### Offline GRPO
 
 `OfflineGRPODataCollatorWithPadding` and, under CP, `OfflineGRPOCPDataCollatorWithPadding` are built
-by the trainer, not this factory: [Offline GRPO](../training-methods/grpo/offline.md).
+by the trainer, not this factory: [Offline GRPO](../training-methods/grpo/offline.md). A training
+micro-batch of several rows flattens this padded layout into one call
+([Training forward](../training-methods/grpo/offline.md#training-forward)); evaluation and the
+run-start reference sweep read the padded rows.
 
 ## Factory `select_data_collator()`
 
@@ -209,6 +212,10 @@ The on-policy GRPO trainers' packed micro-batches (`packed_microbatch_tokens`) f
 call under these same rules, applied with no opt-in. They refuse at construction a family whose rows cross documents (the rows below marked refused, and the families
 `allow_cross_document_linear_attention` would admit for SFT), compressed-KV layers and attention that reads a token's
 row index. A crossing RL step corrupts the policy gradient without a trace ([Packed micro-batches](../training-methods/async-grpo/performance.md#packed-micro-batches)).
+
+[Offline GRPO](../training-methods/grpo/offline.md#training-forward) applies the same rules to every training
+micro-batch of several rows by default, with no key to set: a family that cannot pack keeps the per-row forward it
+already takes where it forwards each row alone anyway, and any other such run is refused at construction.
 
 | Family | Attention layers | Other layers |
 |---|---|---|
