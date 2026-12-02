@@ -139,9 +139,13 @@ def _log_scaled_l2_clip_forward(self, hidden_states: torch.Tensor, position_ids:
     )
 
 
-def warm_inkling2_l2_clip_kernels(model: nn.Module) -> None:
-    """Compile each patched head norm's forward and backward at every module's own head geometry and scale dtype, on an
-    input at both of the run dtypes Triton compiles apart. Rank-local."""
+def _l2_clip_warmup_targets(
+    model: nn.Module,
+) -> list[tuple[nn.Module, int, int, torch.Tensor, torch.Tensor | None, torch.dtype]]:
+    """One entry per distinct launch, ``(module, heads, width, reference, scale, dtype)``: the head width read off the
+    scale, or off the projection a plain clip normalizes, with the clip nested in a log-scaled module left out, since
+    that forward runs the kernel itself. Token and head counts are runtime arguments, so they need no entry."""
+    targets: dict[tuple, tuple[nn.Module, int, int, torch.Tensor, torch.Tensor | None, torch.dtype]] = {}
     for name, module in model.named_modules():
         if not getattr(type(module), _L2_CLIP_PATCHED_ATTR, False):
             continue
@@ -150,31 +154,48 @@ def warm_inkling2_l2_clip_kernels(model: nn.Module) -> None:
             heads, width, reference = scale.shape[0], scale.shape[1], scale
         else:
             parent = model.get_submodule(name.rpartition(".")[0])
+            if getattr(type(parent), _L2_CLIP_PATCHED_ATTR, False):
+                continue
             heads, width, reference = 1, parent.head_dim, parent.linear.weight
         for dtype in {torch.bfloat16, reference.dtype}:
-            hidden_states = torch.zeros(
-                (_L2_CLIP_WARMUP_TOKENS, heads, width), device=reference.device, dtype=dtype, requires_grad=True
+            key = (
+                hasattr(module, "log_scale"),
+                scale is not None,
+                width,
+                dtype,
+                None if scale is None else scale.dtype,
             )
-            warm_scale = (
-                None
-                if scale is None
-                else torch.ones(scale.shape, device=scale.device, dtype=scale.dtype, requires_grad=True)
+            targets.setdefault(key, (module, heads, width, reference, scale, dtype))
+    return list(targets.values())
+
+
+def warm_inkling2_l2_clip_kernels(model: nn.Module) -> None:
+    """Compile each distinct head-norm launch, forward and backward, with the width and scale dtype read off the module
+    that supplies them. Rank-local."""
+    for module, heads, width, reference, scale, dtype in _l2_clip_warmup_targets(model):
+        hidden_states = torch.zeros(
+            (_L2_CLIP_WARMUP_TOKENS, heads, width), device=reference.device, dtype=dtype, requires_grad=True
+        )
+        warm_scale = (
+            None
+            if scale is None
+            else torch.ones(scale.shape, device=scale.device, dtype=scale.dtype, requires_grad=True)
+        )
+        if hasattr(module, "log_scale"):
+            positions = torch.arange(_L2_CLIP_WARMUP_TOKENS, device=hidden_states.device).view(1, -1)
+            out = log_scaled_l2_clip(
+                hidden_states,
+                warm_scale,
+                positions,
+                module.l2_clip.threshold,
+                module.log_scale.log_scaling_alpha,
+                module.log_scale.log_scaling_n_floor,
             )
-            if hasattr(module, "log_scale"):
-                positions = torch.arange(_L2_CLIP_WARMUP_TOKENS, device=hidden_states.device).view(1, -1)
-                out = log_scaled_l2_clip(
-                    hidden_states,
-                    warm_scale,
-                    positions,
-                    module.l2_clip.threshold,
-                    module.log_scale.log_scaling_alpha,
-                    module.log_scale.log_scaling_n_floor,
-                )
-            elif warm_scale is not None:
-                out = scaled_l2_clip(hidden_states, warm_scale, module.threshold)
-            else:
-                out = l2_clip(hidden_states, module.threshold)
-            out.sum().backward()
+        elif warm_scale is not None:
+            out = scaled_l2_clip(hidden_states, warm_scale, module.threshold)
+        else:
+            out = l2_clip(hidden_states, module.threshold)
+        out.sum().backward()
 
 
 def _block_attention_residual_forward(self, block_states, partial_block_states):

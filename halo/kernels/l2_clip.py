@@ -100,10 +100,9 @@ def _l2_clip_bwd_kernel(
     norm = tl.sqrt(tl.sum(states * states, axis=1))
     ratio = threshold / (norm + floor)
     clip = tl.minimum(ratio, 1.0)
-    # The cap passes the gradient through at the threshold, as torch's clamp does, so only a strictly shorter ratio bends
-    # it towards the head's radial direction.
+    # torch's clamp(max=1) still passes the gradient at the cap itself, so only a ratio past 1 drops the radial term.
     radial = clip * tl.sum(grad * states, axis=1) / (tl.where(norm > 0.0, norm, 1.0) * (norm + floor))
-    grad_states = clip[:, None] * grad - tl.where((ratio < 1.0)[:, None], radial[:, None] * states, 0.0)
+    grad_states = clip[:, None] * grad - tl.where((ratio <= 1.0)[:, None], radial[:, None] * states, 0.0)
     grad_in = grad_states
     if HEAD_SCALE:
         grad_in = grad_states * scale[None, :]
@@ -191,7 +190,7 @@ def _backward(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     n_tokens, heads, width = _launch_args(hidden_states)
     grad_in = torch.empty(hidden_states.shape, dtype=hidden_states.dtype, device=hidden_states.device)
-    scratch = grad_scale if grad_scale is not None else grad_in.new_empty((0,), dtype=torch.float32)
+    scratch = grad_scale if grad_scale is not None else grad_in.new_empty((1,), dtype=torch.float32)
     grid = (triton.cdiv(n_tokens, _ROWS), heads)
     _l2_clip_bwd_kernel[grid](
         hidden_states,
@@ -229,6 +228,7 @@ class _FusedL2Clip(torch.autograd.Function):
         kind: int,
     ) -> torch.Tensor:
         hidden_states = hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
+        scale = scale if scale is None else scale.contiguous()
         positions = None
         if kind == _LOG_SCALED:
             position_ids = position_ids.expand(hidden_states.shape[:-2])
