@@ -46,6 +46,7 @@ def _named_params() -> tuple[list[tuple[str, nn.Parameter]], list[tuple[str, nn.
         cursor += n
     decay = [*aligned, *odd, *shifted]
     other = [nn.Parameter(randn(shape)) for shape in (2048, 3, 1031, 17)]
+    other[-1].grad_dtype = torch.float32
     return [(f"d{i}", p) for i, p in enumerate(decay)], [(f"n{i}", p) for i, p in enumerate(other)]
 
 
