@@ -1,9 +1,11 @@
 """Pluggable text→ids backend for dataset tokenization: ``hf`` (default), or ``gigatoken`` (optional extra), a proxy
-encoding through gigatoken's Rust encoder after verifying on a probe set that both produce identical ids."""
+encoding through gigatoken's Rust encoder after verifying on a probe set that both produce identical ids. The hf path
+encodes a whole batch of documents through the tokenizer's fast backend in one call."""
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 if TYPE_CHECKING:
@@ -141,3 +143,34 @@ def install_processor_backend(processor: Any, backend: str) -> Any:
         raise ValueError(f"tokenizer_backend={backend!r} requires a processor with a .tokenizer attribute.")
     processor.tokenizer = resolve_tokenizer_backend(tokenizer, backend)
     return processor
+
+
+def tokenize_text_batch(tokenizer: PreTrainedTokenizer, texts: Sequence[str]) -> list[list[int]]:
+    """Each text's ids, untruncated and with no added special tokens: one fast-backend call per batch where the
+    tokenizer has one, else one call per text, since a duck-typed tokenizer need not accept a batch."""
+    # type(), not isinstance(): the proxy spoofs __class__ and its backend is the wrapped HF one, not its own encoder.
+    if type(tokenizer) is not GigatokenTokenizerProxy:
+        backend = getattr(tokenizer, "backend_tokenizer", None)
+        if backend is not None:
+            encode = getattr(backend, "encode_batch_fast", None) or backend.encode_batch
+            return [encoding.ids for encoding in encode(list(texts), add_special_tokens=False)]
+    return [tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts]
+
+
+def verify_text_batch_encoding(tokenizer: PreTrainedTokenizer) -> None:
+    """Raise if :func:`tokenize_text_batch` disagrees with the tokenizer's own per-text encoding on a probe: a fast
+    subclass may override the call the raw backend skips."""
+    if type(tokenizer) is GigatokenTokenizerProxy or getattr(tokenizer, "backend_tokenizer", None) is None:
+        return
+    probes = list(_PROBE_TEXTS)
+    special_tokens = [token for token in tokenizer.all_special_tokens if isinstance(token, str)]
+    if special_tokens:
+        probes.append(" text between ".join(special_tokens[:_MAX_SPECIAL_TOKEN_PROBES]))
+    for text in probes:
+        expected = tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]
+        actual = tokenize_text_batch(tokenizer, [text])[0]
+        if expected != actual:
+            raise ValueError(
+                f"The batched text encoder diverges from {tokenizer.name_or_path} on probe {text[:60]!r}: "
+                f"{expected[:10]}... != {actual[:10]}.... Preprocess with a stock fast tokenizer."
+            )

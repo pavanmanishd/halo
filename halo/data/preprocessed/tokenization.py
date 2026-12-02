@@ -6,7 +6,7 @@ from collections.abc import Callable
 from typing import Any
 
 import torch
-from datasets import Dataset, Features
+from datasets import Dataset, Features, Sequence, Value
 from jinja2 import TemplateError
 from PIL import UnidentifiedImageError
 from PIL.Image import DecompressionBombError
@@ -22,8 +22,13 @@ from halo.data.completion_spans import (
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
-from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
-from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
+from halo.data.pipeline.rejected_rows import (
+    REJECTION_MARKER,
+    is_valid_example,
+    report_rejected_rows,
+    unrejected_mask,
+)
+from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_batch_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
@@ -36,7 +41,11 @@ from halo.data.vlm_render import (
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.model_preparation import find_generation_config
-from halo.model_loading.tokenizer_backend import install_processor_backend, resolve_tokenizer_backend
+from halo.model_loading.tokenizer_backend import (
+    install_processor_backend,
+    resolve_tokenizer_backend,
+    verify_text_batch_encoding,
+)
 from halo.model_loading.tokenizer_setup import (
     record_special_token_id,
     reject_unrendered_reasoning_effort,
@@ -111,14 +120,17 @@ def _drop_rejected_rows(
     stage: str,
     cause: str,
     context: str,
+    filter_fn: Callable = is_valid_example,
+    filter_kwargs: dict[str, Any] | None = None,
 ) -> Dataset:
     """Refuses a split that lost every row: a config error, and ``cause`` names the ones that apply to ``stage``."""
     original_len = len(tokenized)
     tokenized = coordinated_filter(
         tokenized,
-        is_valid_example,
+        filter_fn,
         desc=f"filtering {split_name}",
         num_proc=resolve_map_num_proc(config.num_proc),
+        **(filter_kwargs or {}),
     )
     filtered_len = len(tokenized)
 
@@ -152,25 +164,50 @@ def _reject_fully_masked_labels(tokenized: Dataset, split_name: str) -> None:
         )
 
 
-def _row_processor(
-    config: PreprocessingConfig, tokenizer: PreTrainedTokenizer, eos_token_ids: frozenset[int] | None
-) -> Callable:
-    """A packed raw-text artifact leaves the overflow to the strategy."""
-    if config.mode == "text":
-        return build_text_row_processor(
+def _text_batch_features(keep_attention_mask: bool) -> Features:
+    """The batched text map's pinned schema, at the widths ``datasets`` would infer, and no mask packing would drop."""
+    features = {"input_ids": Sequence(Value("int32"))}
+    if keep_attention_mask:
+        features["attention_mask"] = Sequence(Value("int8"))
+    features[REJECTION_MARKER] = Value("bool")
+    return Features(features)
+
+
+def _tokenize_text(
+    dataset: Dataset, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig, split_name: str
+) -> Dataset:
+    """The batched raw-text pass: one encoder call per map batch, then the rejection marker filtered off in one scalar
+    pass. Packed rows carry no attention_mask, which packing would have dropped from a second full copy."""
+    verify_text_batch_encoding(tokenizer)
+    keep_attention_mask = not config.pack_sequences
+    tokenized = coordinated_map(
+        dataset,
+        build_text_batch_processor(
             tokenizer=tokenizer,
             max_length=config.max_length,
             text_field=config.text_field,
             append_eos=config.append_eos,
             truncate=not config.pack_sequences,
-        )
-    return build_chat_row_processor(
-        tokenizer=tokenizer,
-        max_length=config.max_length,
-        add_generation_prompt=False,
-        eos_token_ids=eos_token_ids,
-        **text_render_kwargs(config),
+            keep_attention_mask=keep_attention_mask,
+        ),
+        desc=f"tokenizing {split_name}",
+        num_proc=resolve_map_num_proc(config.num_proc),
+        remove_columns=list(dataset.column_names),
+        batched=True,
+        features=_text_batch_features(keep_attention_mask),
     )
+    tokenized = _drop_rejected_rows(
+        tokenized,
+        config,
+        split_name,
+        stage="tokenization",
+        cause=f"a wrong field name (check text_field={config.text_field!r}) or a dataset of blank documents",
+        context=f"tokenization of '{split_name}' (blank documents)",
+        filter_fn=unrejected_mask,
+        filter_kwargs={"input_columns": [REJECTION_MARKER], "batched": True},
+    )
+    # An empty split maps to no columns at all, marker included.
+    return tokenized.remove_columns(REJECTION_MARKER) if len(tokenized) else tokenized
 
 
 def _bake_labels(
@@ -231,9 +268,18 @@ def tokenize_dataset(
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
+    if config.mode == "text":
+        return _tokenize_text(dataset, tokenizer, config, split_name)
+
     tokenized = coordinated_map(
         dataset,
-        _row_processor(config, tokenizer, eos_token_ids),
+        build_chat_row_processor(
+            tokenizer=tokenizer,
+            max_length=config.max_length,
+            add_generation_prompt=False,
+            eos_token_ids=eos_token_ids,
+            **text_render_kwargs(config),
+        ),
         desc=f"tokenizing {split_name}",
         num_proc=resolve_map_num_proc(config.num_proc),
         # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.

@@ -12,6 +12,9 @@ logger = logging.getLogger(__name__)
 # The dropped share of a corpus past which the drop is a likely config bug, reported as a WARNING.
 _HIGH_REJECTION_WARN_FRACTION = 0.5
 
+# The boolean column a batched row map marks a dropped row with, so the filter reads one scalar per row.
+REJECTION_MARKER = "rejected"
+
 
 def build_rejection_row(tokenizer=None, **tokenizer_kwargs) -> dict[str, list]:
     """The typed row a tokenizing map emits for a dropped row, each column a one-element list of the real type. Never
@@ -61,6 +64,11 @@ def is_valid_example(row: dict[str, Any], filter_field: str = "input_ids") -> bo
         return False
     mask = row.get("attention_mask")
     return mask is None or any(mask)
+
+
+def unrejected_mask(rejected: list[bool]) -> list[bool]:
+    """The batched filter mask keeping every row whose :data:`REJECTION_MARKER` is ``False``."""
+    return [not value for value in rejected]
 
 
 def dataset_total_size(dataset: Dataset | DatasetDict) -> int:

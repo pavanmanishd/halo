@@ -1,9 +1,12 @@
-"""Text row processors: the per-row chat render and tokenization a coordinated map runs over a text corpus."""
+"""Text row processors: the per-row chat render and the batched raw-text tokenization a coordinated map runs over a
+text corpus."""
 
 import functools
 from collections.abc import Callable
 from typing import Any
 
+import numpy as np
+import pyarrow as pa
 from transformers import PreTrainedTokenizer
 
 from halo.data.chat_render import (
@@ -18,7 +21,8 @@ from halo.data.conversation import (
     reject_image_content,
     resolve_json_value,
 )
-from halo.data.pipeline.rejected_rows import build_rejection_row
+from halo.data.pipeline.rejected_rows import REJECTION_MARKER, build_rejection_row
+from halo.model_loading.tokenizer_backend import tokenize_text_batch
 from halo.models.introspection.context_window import is_bounded_length
 
 _TEXT_RENDER_KNOBS = (
@@ -152,31 +156,54 @@ def build_chat_row_processor(
     return process_row
 
 
-def build_text_row_processor(
+def build_text_batch_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
     text_field: str = "text",
     append_eos: bool = True,
     truncate: bool = True,
-) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Row map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the typed
-    rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split``
-    keeps it, ``bfd`` drops it)."""
+    *,
+    keep_attention_mask: bool,
+) -> Callable[[dict[str, list[Any]]], pa.Table]:
+    """Batched row map for raw-text (pretraining) documents: one encoder call per batch, a trailing EOS per document so
+    packing keeps boundaries, the empty row marked in :data:`REJECTION_MARKER` for blank or non-string text.
+    ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split`` keeps it, ``bfd`` drops it);
+    ``keep_attention_mask`` is false where packing drops the column anyway."""
     eos_id = tokenizer.eos_token_id
+    add_eos = append_eos and eos_id is not None
+    # Reserve the last slot for EOS before truncating, so an at/over-max_length doc keeps its EOS.
+    cap = max_length - 1 if add_eos else max_length
 
-    def process_row(row: dict[str, Any]) -> dict[str, Any]:
-        text = row.get(text_field)
-        if not isinstance(text, str) or not text:
-            return build_rejection_row()
-        ids = tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]
-        add_eos = append_eos and eos_id is not None
-        # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
-        if truncate:
-            cap = max_length - 1 if add_eos else max_length
-            if len(ids) > cap:
+    def process_batch(batch: dict[str, list[Any]]) -> pa.Table:
+        texts = batch.get(text_field)
+        if texts is None:
+            # A wrong ``text_field`` marks every row rejected, as the per-row map did, so the split's error names it.
+            texts = [None] * len(next(iter(batch.values())))
+        positions, kept_texts = [], []
+        for position, text in enumerate(texts):
+            if isinstance(text, str) and text:
+                positions.append(position)
+                kept_texts.append(text)
+        encodings = tokenize_text_batch(tokenizer, kept_texts)
+        lengths = np.zeros(len(texts), dtype=np.int32)
+        for position, ids in zip(positions, encodings, strict=True):
+            lengths[position] = (min(len(ids), cap) if truncate else len(ids)) + add_eos
+        offsets = np.zeros(len(texts) + 1, dtype=np.int32)
+        np.cumsum(lengths, out=offsets[1:])
+        values = np.empty(int(offsets[-1]), dtype=np.int32)
+        for position, ids in zip(positions, encodings, strict=True):
+            if truncate and len(ids) > cap:
                 ids = ids[:cap]
-        if add_eos:
-            ids = ids + [eos_id]
-        return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+            start = int(offsets[position])
+            values[start : start + len(ids)] = ids
+            if add_eos:
+                values[start + len(ids)] = eos_id
+        columns = {"input_ids": pa.ListArray.from_arrays(offsets, pa.array(values))}
+        if keep_attention_mask:
+            # The width ``datasets`` infers for an all-ones mask, so an unpacked bake stays the same size.
+            mask = np.ones_like(values, dtype=np.int8)
+            columns["attention_mask"] = pa.ListArray.from_arrays(offsets, pa.array(mask))
+        columns[REJECTION_MARKER] = pa.array(lengths == 0)
+        return pa.table(columns)
 
-    return process_row
+    return process_batch
