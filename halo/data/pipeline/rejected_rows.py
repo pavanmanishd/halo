@@ -3,6 +3,7 @@
 import logging
 from typing import Any
 
+import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict
 
 from halo.runtime.ranks import is_local_main_process
@@ -69,6 +70,14 @@ def is_valid_example(row: dict[str, Any], filter_field: str = "input_ids") -> bo
 def unrejected_mask(rejected: list[bool]) -> list[bool]:
     """The batched filter mask keeping every row whose :data:`REJECTION_MARKER` is ``False``."""
     return [not value for value in rejected]
+
+
+def any_rejected(dataset: Dataset) -> bool:
+    """Whether ``dataset`` holds a row marked in :data:`REJECTION_MARKER`: the marker's own column, never the tokens.
+    An empty split has no columns, and so nothing marked."""
+    if REJECTION_MARKER not in dataset.column_names:
+        return False
+    return bool(pc.any(dataset.data.table.column(REJECTION_MARKER)).as_py())
 
 
 def dataset_total_size(dataset: Dataset | DatasetDict) -> int:

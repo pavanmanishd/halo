@@ -11,6 +11,7 @@ from datasets import Dataset, load_from_disk
 
 from halo.data.pipeline.rejected_rows import REJECTION_MARKER
 from halo.data.pipeline.text_rows import build_text_batch_processor
+from halo.data.preprocessed import tokenization
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.preprocessed.tokenization import tokenize_dataset
@@ -169,6 +170,26 @@ def test_a_split_of_only_blank_text_fails_loud():
     dataset = Dataset.from_dict({"text": ["", "", None]})
     with pytest.raises(ValueError, match="Every example in the 'train' split was dropped"):
         tokenize_dataset(dataset, tokenizer, _config(16, True, True))
+
+
+def test_a_split_that_marked_no_row_is_not_filtered_again(monkeypatch):
+    """The marker is the whole record of what the map dropped: only a split that marked a row pays the filter over
+    its tokens, so a clean corpus keeps the rows the tokenize map wrote."""
+    filters = []
+    filtered = tokenization.coordinated_filter
+
+    def counted(*args, **kwargs):
+        filters.append(kwargs.get("desc"))
+        return filtered(*args, **kwargs)
+
+    monkeypatch.setattr(tokenization, "coordinated_filter", counted)
+    tokenizer = _tokenizer(QWEN3_0_6B)
+    clean = Dataset.from_dict({"text": ["a document", "another document"]})
+    tokenize_dataset(clean, tokenizer, _config(16, True, True))
+    assert filters == []
+    marked = Dataset.from_dict({"text": ["a document", ""]})
+    tokenize_dataset(marked, tokenizer, _config(16, True, True))
+    assert filters == ["filtering train"]
 
 
 def test_the_bake_matches_at_any_worker_count():

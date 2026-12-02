@@ -79,7 +79,9 @@ truncates each document to `--max_length` (reserving the last slot for the appen
 
 `--mode text` encodes each map batch of documents in one tokenizer call, and a blank or non-string
 document is dropped from it. Packed rows then carry `input_ids` and `seq_lengths` alone: no
-`attention_mask` is built for a column the packing step would remove.
+`attention_mask` is built for a column the packing step would remove. The batch's marker column is
+read once, so a split that marked no document is kept as the tokenize map wrote it: no filter pass
+over the ids.
 
 If dropping empties a split the script raises and names the usual cause: a wrong
 `--conversation_field`, or an `--assistant_message_template` that does not match the rendered

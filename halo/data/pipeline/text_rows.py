@@ -3,6 +3,7 @@ text corpus."""
 
 import functools
 from collections.abc import Callable
+from itertools import chain
 from typing import Any
 
 import numpy as np
@@ -184,20 +185,17 @@ def build_text_batch_processor(
             if isinstance(text, str) and text:
                 positions.append(position)
                 kept_texts.append(text)
-        encodings = tokenize_text_batch(tokenizer, kept_texts)
+        rows = tokenize_text_batch(tokenizer, kept_texts)
+        if truncate:
+            rows = [ids[:cap] if len(ids) > cap else ids for ids in rows]
+        if add_eos:
+            rows = [[*ids, eos_id] for ids in rows]
         lengths = np.zeros(len(texts), dtype=np.int32)
-        for position, ids in zip(positions, encodings, strict=True):
-            lengths[position] = (min(len(ids), cap) if truncate else len(ids)) + add_eos
+        lengths[positions] = [len(ids) for ids in rows]
         offsets = np.zeros(len(texts) + 1, dtype=np.int32)
         np.cumsum(lengths, out=offsets[1:])
-        values = np.empty(int(offsets[-1]), dtype=np.int32)
-        for position, ids in zip(positions, encodings, strict=True):
-            if truncate and len(ids) > cap:
-                ids = ids[:cap]
-            start = int(offsets[position])
-            values[start : start + len(ids)] = ids
-            if add_eos:
-                values[start + len(ids)] = eos_id
+        # One conversion for the whole batch: assigning row by row makes numpy build a temporary per row.
+        values = np.fromiter(chain.from_iterable(rows), dtype=np.int32, count=int(offsets[-1]))
         columns = {"input_ids": pa.ListArray.from_arrays(offsets, pa.array(values))}
         if keep_attention_mask:
             # The width ``datasets`` infers for an all-ones mask, so an unpacked bake stays the same size.

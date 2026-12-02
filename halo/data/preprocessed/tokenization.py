@@ -24,6 +24,7 @@ from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_med
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
 from halo.data.pipeline.rejected_rows import (
     REJECTION_MARKER,
+    any_rejected,
     is_valid_example,
     report_rejected_rows,
     unrejected_mask,
@@ -196,16 +197,21 @@ def _tokenize_text(
         batched=True,
         features=_text_batch_features(keep_attention_mask),
     )
-    tokenized = _drop_rejected_rows(
-        tokenized,
-        config,
-        split_name,
-        stage="tokenization",
-        cause=f"a wrong field name (check text_field={config.text_field!r}) or a dataset of blank documents",
-        context=f"tokenization of '{split_name}' (blank documents)",
-        filter_fn=unrejected_mask,
-        filter_kwargs={"input_columns": [REJECTION_MARKER], "batched": True},
-    )
+    context = f"tokenization of '{split_name}' (blank documents)"
+    if any_rejected(tokenized):
+        tokenized = _drop_rejected_rows(
+            tokenized,
+            config,
+            split_name,
+            stage="tokenization",
+            cause=f"a wrong field name (check text_field={config.text_field!r}) or a dataset of blank documents",
+            context=context,
+            filter_fn=unrejected_mask,
+            filter_kwargs={"input_columns": [REJECTION_MARKER], "batched": True},
+        )
+    else:
+        # The marker is the whole record of what the map dropped, so an unmarked split needs no filter over its tokens.
+        report_rejected_rows(len(tokenized), len(tokenized), context)
     # An empty split maps to no columns at all, marker included.
     return tokenized.remove_columns(REJECTION_MARKER) if len(tokenized) else tokenized
 
