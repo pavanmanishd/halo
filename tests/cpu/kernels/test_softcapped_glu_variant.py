@@ -92,10 +92,10 @@ class _RecordedPackedKernel(_RecordedKernel):
     """The same record, over a ``[gate | up]`` input."""
 
     def apply(self, gate_up: torch.Tensor, combine: GluCombine) -> torch.Tensor:
-        self.calls.append(combine)
-        return softcapped_silu_mul_eager(
-            *gate_up.as_subclass(torch.Tensor).chunk(2, dim=-1), combine.gate_softcap, combine.up_softcap
-        )
+        gate, up = gate_up.as_subclass(torch.Tensor).chunk(2, dim=-1)
+        # The kernel reads the strided halves and computes the same values; CPU ``sigmoid`` reads a strided view through
+        # a scalar loop one ULP off the vectorized one the separate tensors take.
+        return super().apply(gate.contiguous(), up.contiguous(), combine)
 
 
 @pytest.mark.parametrize("caps", CAPS)
