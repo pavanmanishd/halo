@@ -60,14 +60,18 @@ CONTROLLERS = {
 ANSWERS = {
     "tester": (
         "ANSWER\n"
-        "Reply with exactly one line and nothing else:\n"
-        "  A: <moves>   when build A wins and build B does not after those presses\n"
-        "  B: <moves>   when build B wins and build A does not after those presses\n"
-        "  none         when no sequence within the move limit wins under exactly one build\n"
-        "Separate moves with single spaces."
+        "Reply with exactly one line and nothing else: `A: U D L`, `B: U D L`, or `none`. Name only the "
+        "build that wins; the other build must not win. Separate moves with single spaces, and write no "
+        "explanation and no second line."
     ),
-    "brief": ("Answer in one line only: `A: U D L`, `B: U D L`, or `none`. Separate moves with spaces."),
-    "notebook": ("Final line only:\nA: <moves>   /   B: <moves>   /   none"),
+    "brief": (
+        "Answer in one line only, with no explanation: `A: U D L`, `B: U D L`, or `none`. Name one build "
+        "only, and separate moves with spaces."
+    ),
+    "notebook": (
+        "Write exactly one final line and nothing else: `A: U D L`, `B: U D L`, or `none`. Name one build "
+        "only, never both, and write no explanation."
+    ),
 }
 
 

@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from game.evaluate import evaluate
+from game.evaluate import evaluate, main
 from game.generate import generate_items
 from game.responders import (
     ConstantResponder,
@@ -63,6 +63,34 @@ def test_dump_matches_the_item_stream(tmp_path):
     items = generate_items("eval", 7000, 3, 3, verbose=False)
     assert [row["item_id"] for row in rows] == [item.item_id for item in items]
     assert all(row["correct"] for row in rows)
+
+
+def test_main_writes_report_and_dump_into_a_fresh_directory(tmp_path):
+    (tmp_path / "fresh").mkdir()
+    report_path = tmp_path / "fresh" / "out" / "report.json"
+    dump_path = tmp_path / "fresh" / "out" / "items.jsonl"
+    assert (
+        main(
+            [
+                "--model",
+                "dummy:solver",
+                "--seeds",
+                "1",
+                "--n-witness",
+                "2",
+                "--n-none",
+                "2",
+                "--out",
+                str(report_path),
+                "--dump",
+                str(dump_path),
+                "--quiet",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(report_path.read_text())["score"] == 1.0
+    assert len(dump_path.read_text().splitlines()) == 4
 
 
 def test_slices_split_by_topology_and_mechanic():

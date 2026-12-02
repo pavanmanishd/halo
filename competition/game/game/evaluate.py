@@ -4,6 +4,7 @@ import argparse
 import json
 import statistics
 import sys
+from pathlib import Path
 
 from game.generate import generate_items
 from game.prompts import render_messages
@@ -168,6 +169,9 @@ def main(argv=None) -> int:
     parser.add_argument("--dump", default=None)
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args(argv)
+    for path in (args.out, args.dump):
+        if path:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
     options = {
         "temperature": args.temperature,
         "top_p": args.top_p,

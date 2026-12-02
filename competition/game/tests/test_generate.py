@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from game.evaluate import evaluate
 from game.generate import EVAL_SETS, TRAIN_SETS, generate_items, summarize
-from game.prompts import STYLES, render_messages, rule_lists
+from game.prompts import ANSWERS, STYLES, render_messages, rule_lists
 from game.responders import SolverResponder
 from game.verifier import verify_item
 
@@ -117,6 +117,14 @@ def test_prompt_styles_all_render(train_items):
         assert "B:" in messages[1]["content"]
         assert "none" in messages[1]["content"]
         assert str(item.limit) in messages[1]["content"]
+
+
+def test_answer_contract_has_no_dual_build_template():
+    for style in STYLES:
+        contract = ANSWERS[style]
+        assert " / " not in contract, style
+        for line in contract.splitlines():
+            assert not ("A: <" in line and "B: <" in line), (style, line)
 
 
 def test_summary_counts(train_items):
