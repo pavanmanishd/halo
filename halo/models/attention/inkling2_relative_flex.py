@@ -226,8 +226,10 @@ def inkling2_relative_flex_attention(
             )
             outputs.append(out)
             normalizers.append(aux.lse)
-    out = torch.cat(outputs)[:, :, :length]
-    lse = torch.cat(normalizers)[:, :, :length]
+    out = outputs[0] if len(outputs) == 1 else torch.cat(outputs)
+    lse = normalizers[0] if len(normalizers) == 1 else torch.cat(normalizers)
+    out = out[:, :, :length]
+    lse = lse[:, :, :length]
     # A query with no key in reach has lse -inf, so a zero share: it attends to the sink alone, as on the eager path.
     sink_share = torch.sigmoid(lse - sinks.squeeze(-1).float())
     out = (out.float() * sink_share.unsqueeze(-1)).to(query.dtype)

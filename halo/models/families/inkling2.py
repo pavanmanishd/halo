@@ -1,6 +1,7 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
-gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
-stop at the start of each packed document, and the block and message attention residuals as plain matmuls."""
+gates at the run dtype, the unweighted RMSNorm on torch's fused kernel, the compact relative logits
+``inkling2_relative_flex`` reads, short convolutions whose taps stop at the start of each packed document, and the
+block and message attention residuals as plain matmuls."""
 
 from __future__ import annotations
 
@@ -34,6 +35,8 @@ UPSTREAM_GET_RELATIVE_DISTANCE = inkling2_modeling.get_relative_distance
 UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD = inkling2_modeling.Inkling2BlockAttentionResidual.forward
 UPSTREAM_LOOP_GET_RELATIVE_DISTANCE = inkling2_loop_modeling.get_relative_distance
 UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
+UPSTREAM_UNWEIGHTED_RMS_NORM_FORWARD = inkling2_modeling.Inkling2UnweightedRMSNorm.forward
+UPSTREAM_LOOP_UNWEIGHTED_RMS_NORM_FORWARD = inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm.forward
 
 # Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start, and
 # whether a row restarts.
@@ -92,6 +95,13 @@ def warm_inkling2_glu_kernels(model: nn.Module) -> None:
             (_GLU_WARMUP_ROWS, weight.shape[1]), device=weight.device, dtype=weight.dtype, requires_grad=True
         )
         torch.autograd.grad(resolve_inkling2_glu_combine(module.act_fn).packed(gate_up).sum(), gate_up)
+
+
+def _unweighted_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    """``x * rsqrt(mean(x²) + eps)`` through torch's fused kernel, which upcasts the activations to fp32 and rounds the
+    result back itself: one launch and one backward kernel in place of the eager cast, square, mean, add, rsqrt,
+    multiply and cast back."""
+    return F.rms_norm(hidden_states, (hidden_states.shape[-1],), None, self.eps)
 
 
 def _block_attention_residual_forward(self, block_states, partial_block_states):
@@ -363,7 +373,10 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     verify_upstream_parameters(experts._apply_gate, ("self", "gate_up"), "_experts_apply_gate_forward")
     experts._apply_gate = _experts_apply_gate_forward(experts._apply_gate)
     setattr(experts, _GLU_PATCHED_ATTR, True)
+    unweighted_norm = cls("UnweightedRMSNorm")
+    verify_upstream_parameters(unweighted_norm.forward, ("self", "hidden_states"), "_unweighted_rms_norm_forward")
     patch_layer_forward(router, _router_forward)
+    patch_layer_forward(unweighted_norm, _unweighted_rms_norm_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
     patch_layer_forward(
