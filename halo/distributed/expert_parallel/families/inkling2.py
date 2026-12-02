@@ -12,6 +12,7 @@ import torch.nn.functional as F
 from halo.distributed.expert_parallel.moe_layer.expert_lora import ExpertLoraTarget
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, build_frozen_banks, frozen_bank_grouped_mm
+from halo.models.families.inkling2 import resolve_inkling2_glu_combine
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
 
 # This layer's buffers per frozen projection: packed data, block scales, NVFP4's per-expert global scale.
@@ -38,10 +39,11 @@ class EPInkling2MoELayer(EPGroupLimitedMoELayerBase):
             return F.linear(self._router_input(flat).float(), self.gate.weight.float())
 
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
-        """``Inkling2SoftcappedSwiGLU(gate, up)`` is the whole combine. The latch takes the bound ``forward``: assigning
-        the module would register it as a submodule and leave the class-level ``None`` latch in place."""
+        """``Inkling2SoftcappedSwiGLU(gate, up)`` is the whole combine, latched as the fused kernel: it reads the fused
+        ``[gate | up]`` projection in place, where the eager module holds four fp32 tiles of the dispatch's full
+        ``[tokens, M]``."""
         self.act_fn = experts.act_fn
-        self._fused_glu_mul = experts.act_fn.forward
+        self._fused_glu_mul = resolve_inkling2_glu_combine(experts.act_fn)
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False) -> None:
         slots = self.FAMILY.frozen_expert_slots

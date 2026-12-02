@@ -42,7 +42,7 @@ left unfused, with the reason.
 | Nemotron-H | `nemotron_h` (the `nemotron_h_omni` composite resolves here) | ✅ torch's fused `F.rms_norm` in the Gemma casting mode (`rms_norm_kernel="native"`); not `NemotronHRMSNormGated`, grouped per Mamba group | — no gate half on the experts or `NemotronHMLP` | — its attention takes no rotary | ✅ | ✅ **default**, text-only; [forced off under the composite](#fused-loss-under-a-multimodal-wrapper) |
 | GLM-5.3-Flash | `glm5_next`, `glm5_next_text` | ✅ the two plain norms **+ the GDN gated norm** (fla) | — clamped at `swiglu_limit` | — NoPE text tower | ✅ | — no `*ForCausalLM`; the `*ForConditionalGeneration` head adds the router aux loss after the projection |
 | Inkling | `inkling_text`, `inkling_mm_model` | ✅ | — trained `global_scale` on the MLP output | — no rotary (learned relative bias) | ✅ | — head divides by `logits_mup_width_multiplier` and truncates to `unpadded_vocab_size` |
-| Inkling 2, Inkling-2-Mini | `inkling2_text`, `inkling2`, `inkling2_loop_text`, `inkling2_loop` | ✅ torch's fused `F.rms_norm` in the Gemma casting mode (`rms_norm_kernel="native"`); not the weightless `Inkling2UnweightedRMSNorm` | — softcapped SwiGLU (`Inkling2SoftcappedSwiGLU`) | — no rotary (learned relative logits) | ✅ | — head softcaps the logits at `final_logit_softcapping` and truncates to `unpadded_vocab_size` |
+| Inkling 2, Inkling-2-Mini | `inkling2_text`, `inkling2`, `inkling2_loop_text`, `inkling2_loop` | ✅ torch's fused `F.rms_norm` in the Gemma casting mode (`rms_norm_kernel="native"`); not the weightless `Inkling2UnweightedRMSNorm` | — the routed experts run Halo's [fused softcapped SwiGLU](#fused-glu-under-an-ep-layer) (`GluCombine.softcapped_silu`) | — no rotary (learned relative logits) | ✅ | — head softcaps the logits at `final_logit_softcapping` and truncates to `unpadded_vocab_size` |
 | LFM-2 / LFM-2 MoE | `lfm2`, `lfm2_moe` | ✅ | — `w1`/`w3`/`w2`, no `act_fn` | ✅ **the only family whose rotary is Liger's** | ✅ | ✅ text-only; [forced off under `lfm2_vl`](#fused-loss-under-a-multimodal-wrapper) |
 | Cohere 2 / Cohere 2 MoE | `cohere2`, `cohere2_moe` | — dense: a mean-subtracting `LayerNorm` with no bias parameter; ✅ MoE `Cohere2MoeRMSNorm`, the live class when `rms_norm_eps` is set (`null` builds the LayerNorm) | ✅ | — GPT-J interleaved, on the sliding and `force_rope` layers | ✅ | ✅ text-only (`logit_scale` folded onto the hidden states); [forced off under `cohere2_vision`](#fused-loss-under-a-multimodal-wrapper) |
 | Step-3.7 Flash | `step3p7`, `step3p5` | ✅ Gemma-style (`offset=1.0`, fp32 weight) | — clamps the activated gate | — partial rotary + llama3 scaling | ✅ | — no `*ForCausalLM`; the `*ForConditionalGeneration` head is the only one |
@@ -217,10 +217,16 @@ Liger's: SwiGLU (`GluCombine.silu()`) or tanh-GeGLU (`GluCombine.gelu_tanh()`), 
 grouped-GEMM, per-expert-loop and ETP paths alike.
 
 One row-strided kernel pair (`halo/kernels/fused_glu.py`) serves every combine, each a `GluCombine`
-(`silu`, `gelu_tanh`, `clamped_silu`, `silu_then_clamp`, `gptoss`): the activation, the clamp placement and
-GptOss's `up + 1` are `tl.constexpr`, `alpha` and the bound runtime arguments. On a layer storing one fused
-`[gate | up]` projection, a latched `GluCombine` runs its packed form (`GluCombine.packed`), which reads
-both halves in place and writes one `[..., 2M]` gradient.
+(`silu`, `gelu_tanh`, `clamped_silu`, `silu_then_clamp`, `gptoss`, `softcapped_silu`): the activation, the clamp
+placement and GptOss's `up + 1` are `tl.constexpr`, `alpha`, the bound and Inkling 2's two softcaps runtime arguments.
+On a layer storing one fused `[gate | up]` projection, a latched `GluCombine` runs its packed form
+(`GluCombine.packed`), which reads both halves in place and writes one `[..., 2M]` gradient.
+
+`softcapped_silu` is Inkling 2's activation: a `tanh` bounds each linear factor while the sigmoid reads the raw gate,
+both bounds come off the activation's two softcap modules, and the backward recomputes `1 - tanh²` from gate and up
+rather than keeping fp32 intermediates. The EP layer latches it; transformers' own per-expert loop, which runs wherever
+no EP layer owns the MoE block, patches `Inkling2Experts._apply_gate` onto the same kernel, and the load-time warm-up
+compiles it at the model's expert width.
 
 Each wrapped layer logs the executed path at construction (`grouped_mm=True, glu_combine=silu`, or
 `glu_combine=eager`, as every layer reads under `HALO_FUSED_GLU=0`); `tests/gpu/kernels/test_fused_glu.py`

@@ -13,14 +13,22 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+from halo.kernels.fused_glu import GluCombine
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
 # ``Inkling2TopKRouter``'s renormalization floor.
 _TOPK_WEIGHT_NORM_EPS = 1e-20
+# The marker the patch sets on an experts class, and the combine it latches per instance: the caps are constructor
+# state, so one read serves every expert call of every step.
+_GLU_PATCHED_ATTR = "_inkling2_fused_glu"
+_GLU_COMBINE_ATTR = "_inkling2_glu_combine"
+# The warm-up's row count only sizes a launch: the kernel does not specialize on it.
+_GLU_WARMUP_ROWS = 16
 # Kept for the parity tests: this module is the only one that replaces them.
 UPSTREAM_GET_RELATIVE_DISTANCE = inkling2_modeling.get_relative_distance
 UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD = inkling2_modeling.Inkling2BlockAttentionResidual.forward
@@ -43,6 +51,47 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
     weights = scores.gather(1, indices)
     weights = weights / (weights.sum(dim=-1, keepdim=True) + _TOPK_WEIGHT_NORM_EPS)
     return logits, weights * self.routed_scaling_factor, indices
+
+
+def resolve_inkling2_glu_combine(act_fn: object) -> GluCombine:
+    """The fused combine computing Inkling 2's softcapped SwiGLU, whose two bounds live on softcap modules of the
+    activation. Raises where the activation no longer carries them, since the fused kernel would guess its bounds."""
+    gate_softcap = getattr(getattr(act_fn, "gate_softcap", None), "softcap", None)
+    up_softcap = getattr(getattr(act_fn, "up_softcap", None), "softcap", None)
+    if not isinstance(gate_softcap, (int, float)) or not isinstance(up_softcap, (int, float)):
+        raise TypeError(
+            f"{type(act_fn).__name__} carries no numeric `gate_softcap`/`up_softcap`: the fused softcapped SwiGLU "
+            "reads its bounds off them. Point the Inkling 2 patch at the release's expert activation."
+        )
+    return GluCombine.softcapped_silu(gate_softcap, up_softcap)
+
+
+def _experts_apply_gate_forward(upstream):
+    """The expert loop's whole activation on the fused kernel, which reads the ``[gate | up]`` projection in place. The
+    eager module holds four fp32 tiles the loop's ``[tokens, M]`` wide on top of its output."""
+
+    @functools.wraps(upstream)
+    def _apply_gate(self, gate_up: torch.Tensor) -> torch.Tensor:
+        combine = getattr(self, _GLU_COMBINE_ATTR, None)
+        if combine is None:
+            combine = resolve_inkling2_glu_combine(self.act_fn)
+            setattr(self, _GLU_COMBINE_ATTR, combine)
+        return combine.packed(gate_up)
+
+    return _apply_gate
+
+
+def warm_inkling2_glu_kernels(model: nn.Module) -> None:
+    """Compile the fused softcapped SwiGLU, forward and backward, at the width and dtype of each experts module that
+    keeps transformers' expert loop. Rank-local; the EP layer warms its own copy beside its expert GEMM."""
+    for module in model.modules():
+        if not getattr(type(module), _GLU_PATCHED_ATTR, False):
+            continue
+        weight = module.gate_up_proj
+        gate_up = torch.zeros(
+            (_GLU_WARMUP_ROWS, weight.shape[1]), device=weight.device, dtype=weight.dtype, requires_grad=True
+        )
+        torch.autograd.grad(resolve_inkling2_glu_combine(module.act_fn).packed(gate_up).sum(), gate_up)
 
 
 def _block_attention_residual_forward(self, block_states, partial_block_states):
@@ -310,6 +359,10 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         ("self", "block_states", "partial_block_states"),
         "_block_attention_residual_forward",
     )
+    experts = cls("Experts")
+    verify_upstream_parameters(experts._apply_gate, ("self", "gate_up"), "_experts_apply_gate_forward")
+    experts._apply_gate = _experts_apply_gate_forward(experts._apply_gate)
+    setattr(experts, _GLU_PATCHED_ATTR, True)
     patch_layer_forward(router, _router_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
@@ -349,3 +402,4 @@ def apply_inkling2_patches() -> None:
     # FSDP2 wrap's forward-input cast would round them to the run dtype at every looped layer, so it is left off.
     for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):
         setattr(getattr(inkling2_loop_modeling, f"Inkling2Loop{name}"), FP32_INTERLAYER_RESIDUAL_ATTR, True)
+    register_kernel_warmup(warm_inkling2_glu_kernels)
