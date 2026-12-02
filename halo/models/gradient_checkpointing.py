@@ -9,7 +9,7 @@ import functools
 import inspect
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 import torch
 import torch.nn as nn
@@ -144,6 +144,50 @@ def _split_enable_kwargs(
     every_n_layers = kwargs.pop("every_n_layers", every_n_layers)
     offload = kwargs.pop("offload", offload)
     return kwargs or None, every_n_layers, offload
+
+
+def _draws_random_numbers(fields) -> bool:
+    """Whether a config's fields, a nested sub-config (a tower's) included, hold one named for a random draw above
+    zero."""
+    for name, value in fields.items():
+        if isinstance(value, Mapping):
+            if _draws_random_numbers(value):
+                return True
+        elif (
+            isinstance(value, int | float)
+            and value > 0
+            and any(word in name for word in ("dropout", "drop_path", "jitter", "noise"))
+        ):
+            return True
+    return False
+
+
+def model_consumes_rng(model: nn.Module) -> bool:
+    """Whether a training forward through ``model`` may draw a random number: a dropout module left above zero, or a
+    config field above zero that makes the forward draw one (dropout, which SDPA takes as ``dropout_p`` without a
+    module, stochastic depth, a router's jitter noise). A model that is still a name to load counts as consuming."""
+    if not hasattr(model, "modules"):
+        return True
+    for module in model.modules():
+        p = getattr(module, "p", None)
+        if isinstance(p, float) and p > 0.0:
+            return True
+    config = getattr(model, "config", None)
+    if isinstance(config, Mapping):
+        return _draws_random_numbers(config)
+    to_dict = getattr(config, "to_dict", None)
+    return _draws_random_numbers(to_dict() if callable(to_dict) else getattr(config, "__dict__", {}))
+
+
+def rng_free_checkpoint_kwargs(model: nn.Module, checkpointing_kwargs: dict | None) -> dict:
+    """``checkpointing_kwargs`` with ``preserve_rng_state`` off when the forward cannot draw a random number. A
+    checkpoint saves each device's RNG state per checkpointed layer otherwise, and that read is a device-to-host copy
+    that drains the stream, so a dropout-free run pays a sync per layer for state its recompute reproduces without. A
+    value the caller states stands."""
+    kwargs = dict(checkpointing_kwargs or {})
+    if "preserve_rng_state" not in kwargs and not model_consumes_rng(model):
+        kwargs["preserve_rng_state"] = False
+    return kwargs
 
 
 def _scoped_enable(model: nn.Module, enable: Callable, kwargs_name: str) -> Callable:

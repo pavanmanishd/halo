@@ -7,7 +7,7 @@ import logging
 from collections.abc import Callable
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, named_ep_layers
-from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
+from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing, rng_free_checkpoint_kwargs
 from halo.models.moe.config_fields import has_routed_experts
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.trainer_rules import reject_ep_gradient_checkpointing
@@ -126,6 +126,7 @@ class EPLayersMixin:
         use_reentrant = resolve_use_reentrant(config, model_config, gc_kwargs.get("use_reentrant"))
         # Explicit where nothing forces reentrancy too: the PP stage's checkpoint takes the value as given.
         gc_kwargs = {**gc_kwargs, "use_reentrant": bool(use_reentrant)}
+        gc_kwargs = rng_free_checkpoint_kwargs(self.model, gc_kwargs)
         enable_scoped_gradient_checkpointing(self.model, gradient_checkpointing_kwargs=gc_kwargs)
         # TRL's disable_gradient_checkpointing context manager re-enables GC from these kwargs on exit. Left on,
         # transformers' Trainer re-installs a bare checkpoint in train().

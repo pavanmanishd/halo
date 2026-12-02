@@ -38,6 +38,7 @@ from halo.model_loading.parallel.peft_setup import (
 )
 from halo.models.attention.sdpa_flex_sliding import reject_full_determinism_after_warmup
 from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched
+from halo.models.gradient_checkpointing import rng_free_checkpoint_kwargs
 from halo.models.introspection.config_access import (
     ROUTER_AUX_FIELDS,
     SPECIAL_TOKEN_ID_FIELDS,
@@ -364,8 +365,12 @@ class DistributedTrainerMixin(
             gc_kwargs = getattr(training_args, "gradient_checkpointing_kwargs", None) or {}
             configured = gc_kwargs.get("use_reentrant")
             use_reentrant = resolve_use_reentrant(config, model_config, configured)
-            if use_reentrant != configured:
-                apply_checkpointing_args(training_args, {**gc_kwargs, "use_reentrant": use_reentrant})
+            resolved = dict(gc_kwargs)
+            if use_reentrant is not None:
+                resolved["use_reentrant"] = use_reentrant
+            resolved = rng_free_checkpoint_kwargs(model, resolved)
+            if resolved != gc_kwargs:
+                apply_checkpointing_args(training_args, resolved)
 
     def _configure_distributed_modes(self) -> None:
         """COLLECTIVE. Wrap the model for its parallel mode and run the post-wrap gates; call after
