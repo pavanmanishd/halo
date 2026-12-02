@@ -1,0 +1,57 @@
+# Offline GRPO on the game-regression prompts, rewards from the verifier, LoRA on one GPU.
+# Data: competition/game/dataset.py grpo (2,000 prompts x 4 completions, rewards replayed by game/verifier.py).
+# Launch: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/training/grpo/offline.py <this config>
+# Starts from the base model. To continue the SFT run, merge its adapter first and point model_name_or_path
+# at the merged directory.
+
+model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
+model_revision: cdbee75f17c01a7cc42f958dc650907174af0554
+attn_implementation: sdpa   # RTX 6000 PRO target; SDPA needs no flash warm-up at these lengths
+
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- gate_proj
+- up_proj
+- down_proj
+
+dataset:
+- competition/game/data/grpo_train.jsonl
+remove_unused_columns: false
+loss_type: dapo
+initial_min_log_prob: -0.5
+max_prompt_length: 1536
+max_completion_length: 64
+drop_degenerate_groups: true
+
+per_device_train_batch_size: 4
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 4
+num_train_epochs: 2.0
+learning_rate: 5.0e-05
+lr_scheduler_type: cosine
+warmup_steps: 16
+optim: adamw_torch_fused
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+max_grad_norm: 1.0
+seed: 42
+data_seed: 42
+
+save_steps: 250
+save_total_limit: 1
+save_only_model: true
+eval_strategy: "no"
+output_dir: checkpoints/game-qwen3-4b-offline-grpo
+
+logging_steps: 1
+logging_first_step: true
+report_to: none
+dataloader_num_workers: 2
+dataloader_drop_last: true

@@ -1,0 +1,53 @@
+# Qwen3-4B LoRA SFT on the two-build game-regression set, one GPU.
+# Data: competition/game/generate.py -> competition/game/dataset.py sft (8,000 rows, 579 prompt tokens on average).
+# Launch: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/training/sft.py <this config>
+
+model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
+model_revision: cdbee75f17c01a7cc42f958dc650907174af0554
+attn_implementation: sdpa   # RTX 6000 PRO target; SDPA needs no flash warm-up at these lengths
+assistant_message_template: "<|im_start|>assistant\n"
+
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- gate_proj
+- up_proj
+- down_proj
+
+dataset:
+- competition/game/data/sft_train.jsonl
+conversation_field: prompt
+train_on_completions_only: true
+remove_unused_columns: false
+
+per_device_train_batch_size: 8
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 4
+num_train_epochs: 2.0
+max_length: 2048
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine
+warmup_steps: 32
+optim: adamw_torch_fused
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+max_grad_norm: 1.0
+seed: 42
+data_seed: 42
+
+save_steps: 500
+save_total_limit: 1
+save_only_model: true
+eval_strategy: "no"
+output_dir: checkpoints/game-qwen3-4b-sft-lora
+
+logging_steps: 5
+logging_first_step: true
+report_to: none
+dataloader_num_workers: 4
