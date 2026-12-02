@@ -1,5 +1,5 @@
-"""Gradient clipping: the ``clip_grad_norm_`` each parallel mode installs, the true global L2 norm they reduce across
-EP/TP/FSDP/PP shards, and the primitives every clip path shares."""
+"""Gradient clipping: the ``clip_grad_norm_`` each parallel mode installs (plain data parallelism included), the true
+global L2 norm they reduce across EP/TP/FSDP/PP shards, and the primitives every clip path shares."""
 
 from __future__ import annotations
 
@@ -111,6 +111,14 @@ class GradientClippingMixin:
             "Tensor-parallel", self._sync_tp_replicated_grads, defer_to_optimizer=False
         )
 
+    def _install_dp_clip(self) -> None:
+        """Plain data parallelism: no grad sweep and no TP average precede the norm, so the coefficient goes to the
+        optimizer and the gradients are never scaled in a pass of their own. Under fp16 accelerate's clip unscales
+        them through the loss scaler first and keeps the call."""
+        if self.args.fp16:
+            return
+        self.accelerator.clip_grad_norm_ = self._global_norm_clip("Data-parallel", None, defer_to_optimizer=True)
+
     def _install_qlora_clip(self) -> None:
         """Run the QLoRA DP average, a post-backward sweep, ahead of the norm, so every rank clips by the
         same coefficient instead of its own local one."""
@@ -122,7 +130,7 @@ class GradientClippingMixin:
 
         self.accelerator.clip_grad_norm_ = qlora_clip_grad_norm_
 
-    def _global_norm_clip(self, path: str, sync: Callable[[list], None], *, defer_to_optimizer: bool):
+    def _global_norm_clip(self, path: str, sync: Callable[[list], None] | None, *, defer_to_optimizer: bool):
         """A ``clip_grad_norm_`` that runs ``sync``, then clips to the global L2 norm; with ``defer_to_optimizer`` the
         coefficient goes to :meth:`_grad_scale_deferring_optimizer` instead of a pass over the grads."""
 
@@ -132,7 +140,8 @@ class GradientClippingMixin:
             # Structural, never grad-presence: the sync and the norm issue collectives.
             if not params:
                 return torch.tensor(0.0, device=current_device())
-            sync(params)
+            if sync is not None:
+                sync(params)
             global_norm = self._compute_global_grad_norm(params)
             # Device-resident: reading the norm back stalls the launch queue.
             if not is_clipping_enabled(max_norm):
@@ -203,7 +212,7 @@ class GradientClippingMixin:
 
     def _bucket_grad_shards(self, params: list[nn.Parameter]) -> dict[str, list[torch.Tensor]]:
         """Every bucket is declared so an empty one still joins its reduce: ``expert`` (EP/ETP-distributed shards),
-        ``fsdp_full`` (EP-only / EP+CP FSDP2, no device mesh), the TP buckets, ``other`` (replicated)."""
+        ``fsdp_full`` (FSDP2 without a TP mesh: plain DP, EP-only and EP+CP), the TP buckets, ``other`` (replicated)."""
         expert_ids = self._get_sharded_expert_param_ids()
         # Plain tensors the TP plan sharded by hand (GptOss sinks): disjoint slices, not replicas.
         tp_sharded_plain_ids = self._tp_sharded_plain_param_ids()

@@ -358,10 +358,13 @@ Then `global_norm = sqrt(expert_norm_sq + other_norm_sq)` sets the clip. Every c
 device-resident coefficient,
 `clip_coefficient` (`halo/trainers/parallelism/grad_clipping.py`), and refuses any `norm_type` but 2 (`require_l2`).
 The EP clip refuses to install on a model with no EP layers.
-The TP clip, and the EP clip under any other optimizer, scale every local gradient by it
-in place (`scale_shards_to_max_norm_`). Under EP with AdamWBF16 stepping exactly the clipped parameters
-that hold gradients, the EP clip hands the coefficient to the optimizer instead (`defer_grad_scale`),
-which multiplies it into each gradient inside its fused step; the gradients stay unscaled until then.
+The TP clip, and the EP and plain-data-parallel clips under any other optimizer, scale every local gradient by it
+in place (`scale_shards_to_max_norm_`). Under EP, and under plain data parallelism where FSDP2 has sharded the
+parameters, a clip whose clipped parameters are exactly the gradients AdamWBF16 steps hands the coefficient to the
+optimizer instead (`defer_grad_scale`), which multiplies it into each gradient inside its fused step; the gradients
+stay unscaled until then. The ladder installs that clip after the plain-DP wrap and on a single-process run, and
+leaves accelerate's own clip in place under fp16 (its scaler unscales the gradients first) and under an
+accelerate-managed wrap.
 
 ## Optimizer construction
 
