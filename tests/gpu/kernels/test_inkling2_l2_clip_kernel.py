@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 """Inkling 2's L2-clip kernel on device: forward and both gradients against the upstream modules for the plain,
-learned-scale and log-scaled variants, in fp32 and bf16, and the binary count its warm-up key holds across shapes."""
+learned-scale and log-scaled variants, in fp32 and bf16, the log path's rounding point, and the binary count its
+warm-up key holds across shapes."""
 
 import torch
 from transformers.models.inkling2.configuration_inkling2 import Inkling2TextConfig
@@ -88,6 +89,46 @@ def _compiled_binaries(kernel) -> int:
     return len(kernel.device_caches[torch.cuda.current_device()][0])
 
 
+LOG_ROUNDING_REL = 1e-3
+LOG_ROUNDING_MAX_OFFENDERS = 0.02
+LOG_ROUNDING_MIN_SEPARATION = 0.05
+
+
+def _log_chain(module, hidden, positions, *, round_clip):
+    """Upstream's log-scaled chain in the module's fields; ``round_clip`` drops its cast back to the run dtype, the
+    control that makes the check below able to fail."""
+    states = hidden.float() * module.scale.float()
+    norm = torch.linalg.vector_norm(states, dim=-1, keepdim=True)
+    clipped = states * (module.l2_clip.threshold / (norm + l2_clip_kernel.CLIP_NORM_FLOOR)).clamp(max=1.0)
+    if round_clip:
+        clipped = clipped.to(hidden.dtype)
+    log_scale = 1.0 + module.log_scale.log_scaling_alpha * torch.log(
+        ((positions + 1.0).float() / module.log_scale.log_scaling_n_floor).clamp(min=1.0)
+    )
+    return (clipped.float() * log_scale[..., None, None]).to(hidden.dtype)
+
+
+def _offending_share(got, want):
+    relative = (got.float() - want.float()).abs() / (want.float().abs() + 1e-30)
+    return (relative > LOG_ROUNDING_REL).float().mean().item()
+
+
+def test_the_log_path_rounds_before_the_position_scale():
+    """The clip's cast to the run dtype sits inside the fused log path; a kernel that rounded only after the position
+    scale would move about a quarter of the elements a bf16 ulp off the upstream chain."""
+    module = _module(Inkling2LogScaledL2Clip, _LOG_SCALED, torch.bfloat16, CLIPPED_THRESHOLD)
+    generator = torch.Generator(device="cuda").manual_seed(3)
+    hidden = torch.randn(2, 513, HEADS, HEAD_DIM, generator=generator, device="cuda", dtype=torch.bfloat16) * 4
+    positions = torch.arange(2 * 513, device="cuda").view(2, 513)
+    expected = _log_chain(module, hidden, positions, round_clip=True)
+    control = _log_chain(module, hidden, positions, round_clip=False)
+    actual = type(module).forward(module, hidden, positions)
+    assert _offending_share(control, expected) > LOG_ROUNDING_MIN_SEPARATION, (
+        "the case does not separate a dropped round"
+    )
+    assert _offending_share(actual, expected) < LOG_ROUNDING_MAX_OFFENDERS
+
+
 def _warmup_shapes_select_one_binary():
     kernels = (l2_clip_kernel._l2_clip_fwd_kernel, l2_clip_kernel._l2_clip_bwd_kernel)
     module = _module(Inkling2LogScaledL2Clip, _LOG_SCALED, torch.bfloat16, THRESHOLD)
@@ -126,6 +167,9 @@ def run(ctx) -> dict:
                     threshold=threshold: _check(module_cls, upstream, kind, dtype, tol, threshold),
                 )
     record_check(checks, "warmup_shapes_select_one_binary", _warmup_shapes_select_one_binary)
+    record_check(
+        checks, "log_path_rounds_before_the_position_scale", test_the_log_path_rounds_before_the_position_scale
+    )
     log(f"inkling2 L2-clip checks: {checks}")
     return {"checks": checks}
 

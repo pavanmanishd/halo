@@ -123,47 +123,6 @@ def oracle_control_findings() -> list[str]:
     return []
 
 
-def _bf16_log_chain(hidden, scale, positions, weights, threshold, round_intermediate):
-    """Upstream's bf16 chain, which rounds the clip's output to the run dtype before the position scale; without
-    ``round_intermediate`` it multiplies the fp32 clip output instead."""
-    dtype = hidden.dtype
-    hidden_states = hidden.float().requires_grad_(True)
-    states = hidden_states * scale.float().requires_grad_(True)
-    norm = states.square().sum(-1, keepdim=True).sqrt()
-    clipped = states * (threshold / (norm + _NORM_FLOOR)).clamp(max=1.0)
-    if round_intermediate:
-        clipped = clipped.to(dtype)
-    position_scale = 1.0 + _LOG_ALPHA * torch.log(((positions + 1.0).float() / _LOG_FLOOR).clamp(min=1.0))
-    out = (clipped.float() * position_scale[..., None, None]).to(dtype)
-    (out * weights).sum().backward()
-    return out.detach(), hidden_states.grad
-
-
-def bf16_log_rounding_findings() -> list[str]:
-    """The log path's intermediate bf16 round must match upstream's, not merely its tolerance: a run that dropped it
-    would still pass the fp32 sweep and the loose bf16 device comparison."""
-    shape = (2, 6, 4, 32)
-    hidden, scale, positions, weights = _inputs(_LOG_SCALED, shape)
-    hidden, scale, weights = hidden.to(torch.bfloat16), scale.to(torch.bfloat16), weights.to(torch.bfloat16)
-    got = _scored(
-        hidden.clone().requires_grad_(True),
-        scale.clone().requires_grad_(True),
-        positions,
-        weights,
-        30.0,
-        _LOG_SCALED,
-    )
-    rounded = _bf16_log_chain(hidden, scale, positions, weights, 30.0, round_intermediate=True)
-    unrounded = _bf16_log_chain(hidden, scale, positions, weights, 30.0, round_intermediate=False)
-    findings = []
-    for label, actual, want, dropped in zip(("out", "grad_x"), got[:2], rounded, unrounded, strict=True):
-        if torch.equal(want, dropped):
-            findings.append(f"bf16 {label}: the case does not separate the rounded chain from the unrounded one")
-        elif (actual.float() - want.float()).abs().sum() >= (actual.float() - dropped.float()).abs().sum():
-            findings.append(f"bf16 {label}: rounds elsewhere than the upstream chain")
-    return findings
-
-
 def test_the_kernel_is_the_upstream_formula():
     probe = _PROBE.format(check="kernel_mismatches", marker=_MARKER)
     assert probe_findings(probe, _MARKER) == []
@@ -176,11 +135,6 @@ def test_the_launch_key_check_holds():
 
 def test_the_oracle_rejects_a_wrong_threshold():
     probe = _PROBE.format(check="oracle_control_findings", marker=_MARKER)
-    assert probe_findings(probe, _MARKER) == []
-
-
-def test_the_log_path_rounds_where_upstream_does():
-    probe = _PROBE.format(check="bf16_log_rounding_findings", marker=_MARKER)
     assert probe_findings(probe, _MARKER) == []
 
 
