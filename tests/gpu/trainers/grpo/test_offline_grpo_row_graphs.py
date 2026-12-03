@@ -1,6 +1,8 @@
 #!/usr/bin/env python
 """Offline GRPO at one row per micro-batch on one GPU, with the captured row-step graphs and with the eager step from
-the same seed: the graphed run captures, and its per-step losses and gradient norms follow the eager run's."""
+the same seed: the graphed run captures, and its per-step losses and gradient norms follow the eager run's. The model
+trains in fp32 at full matmul precision: in bf16 the head's logits round differently at the padded row's GEMM shape, and
+that rounding alone moves a short row's gradient norm by several percent."""
 
 import math
 import os
@@ -21,9 +23,9 @@ from tests.common.rank_log import log
 
 MAX_STEPS = 12
 SEED = 42
-# bf16 GEMMs pick kernels by row count, and a padded row has more rows than the eager one.
-LOSS_RTOL = 2e-2
-GRAD_NORM_RTOL = 5e-2
+LOSS_RTOL = 1e-3
+GRAD_NORM_RTOL = 5e-3
+ABS_TOL = 1e-4
 
 
 class _StepClock(TrainerCallback):
@@ -38,7 +40,7 @@ class _StepClock(TrainerCallback):
 def _train(graphs: bool, tokenizer, train_dataset, output_dir: str) -> tuple[list[dict], float, bool]:
     os.environ["HALO_ROW_STEP_GRAPHS"] = "1" if graphs else "0"
     torch.manual_seed(SEED)
-    model = AutoModelForCausalLM.from_pretrained(QWEN3_0_6B, dtype=torch.bfloat16, attn_implementation="sdpa")
+    model = AutoModelForCausalLM.from_pretrained(QWEN3_0_6B, dtype=torch.float32, attn_implementation="sdpa")
     config = OfflineGRPOConfig(
         output_dir=os.path.join(output_dir, "graphs" if graphs else "eager"),
         max_steps=MAX_STEPS,
@@ -49,7 +51,7 @@ def _train(graphs: bool, tokenizer, train_dataset, output_dir: str) -> tuple[lis
         max_grad_norm=1.0,
         seed=SEED,
         data_seed=SEED,
-        bf16=True,
+        bf16=False,
         gradient_checkpointing=True,
         gradient_checkpointing_kwargs={"use_reentrant": False},
         optim="adamw_torch_fused",
@@ -83,7 +85,14 @@ def _train(graphs: bool, tokenizer, train_dataset, output_dir: str) -> tuple[lis
     return logs, steady, captured
 
 
+def _close(checks: dict[str, bool], name: str, graph: float, eager: float, rtol: float) -> None:
+    checks[name] = math.isclose(graph, eager, rel_tol=rtol, abs_tol=ABS_TOL)
+    if not checks[name]:
+        log(f"  FAIL {name}: graphs {graph:.6g} eager {eager:.6g}, |diff| {abs(graph - eager):.3g} over rtol {rtol}")
+
+
 def run(ctx) -> dict:
+    torch.set_float32_matmul_precision("highest")
     output_dir = shared_scratch_dir("offline_grpo_row_graphs")
     ctx.on_teardown(lambda: cleanup_dirs(output_dir))
     tokenizer = AutoTokenizer.from_pretrained(QWEN3_0_6B)
@@ -98,15 +107,19 @@ def run(ctx) -> dict:
         "same_step_count": len(graph_logs) == len(eager_logs) == MAX_STEPS,
         "losses_finite": all(math.isfinite(entry["loss"]) for entry in graph_logs),
     }
+    for name, ok in checks.items():
+        if not ok:
+            log(
+                f"  FAIL {name}: graphs captured {graph_captured}, eager captured {eager_captured}, "
+                f"steps {len(graph_logs)} graphed / {len(eager_logs)} eager of {MAX_STEPS}"
+            )
     for step, (graph, eager) in enumerate(zip(graph_logs, eager_logs, strict=False), start=1):
         log(
             f"  step {step}: loss graphs {graph['loss']:.6f} eager {eager['loss']:.6f}, "
             f"grad_norm graphs {graph['grad_norm']:.5f} eager {eager['grad_norm']:.5f}"
         )
-        checks[f"step{step}_loss"] = math.isclose(graph["loss"], eager["loss"], rel_tol=LOSS_RTOL, abs_tol=1e-3)
-        checks[f"step{step}_grad_norm"] = math.isclose(
-            graph["grad_norm"], eager["grad_norm"], rel_tol=GRAD_NORM_RTOL, abs_tol=1e-3
-        )
+        _close(checks, f"step{step}_loss", graph["loss"], eager["loss"], LOSS_RTOL)
+        _close(checks, f"step{step}_grad_norm", graph["grad_norm"], eager["grad_norm"], GRAD_NORM_RTOL)
     log(f"  steady step: graphs {graph_step_s * 1e3:.1f} ms, eager {eager_step_s * 1e3:.1f} ms")
     return {"checks": checks, "metrics": {"graph_step_ms": graph_step_s * 1e3, "eager_step_ms": eager_step_s * 1e3}}
 
