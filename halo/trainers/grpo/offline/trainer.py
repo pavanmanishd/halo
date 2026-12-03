@@ -347,7 +347,7 @@ class OfflineGRPOTrainer(
             self.model.train(was_training)
             for router in iter_balancing_routers(self.model):
                 router.expert_load_counter = None
-        barrier()
+            barrier()
 
     def _get_num_items_in_batch(self, batch_samples: list, device: torch.device) -> torch.Tensor | None:
         """COLLECTIVE over the ranks the step averages gradients across. Each micro-batch's share of the loss

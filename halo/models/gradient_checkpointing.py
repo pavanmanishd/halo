@@ -146,37 +146,62 @@ def _split_enable_kwargs(
     return kwargs or None, every_n_layers, offload
 
 
+# A config field holding one of these draws when it is above zero: SDPA's ``attention_dropout``, GPT-2's
+# ``attn_pdrop``/``resid_pdrop``, stochastic depth, a router's jitter noise.
+_RANDOM_CONFIG_WORDS = ("dropout", "pdrop", "drop_path", "jitter", "noise")
+
+
+def _config_fields(value):
+    """A config's named fields, whether it is a mapping or a config object (a nested tower config, which
+    ``config.to_dict()`` does not always hold), or ``None`` for a value that carries none."""
+    if isinstance(value, Mapping):
+        return value.items()
+    if isinstance(value, str | bytes):
+        return None
+    fields = getattr(value, "__dict__", None)
+    return fields.items() if isinstance(fields, Mapping) else None
+
+
 def _draws_random_numbers(fields) -> bool:
     """Whether a config's fields, a nested sub-config (a tower's) included, hold one named for a random draw above
     zero."""
-    for name, value in fields.items():
-        if isinstance(value, Mapping):
-            if _draws_random_numbers(value):
-                return True
-        elif (
-            isinstance(value, int | float)
-            and value > 0
-            and any(word in name for word in ("dropout", "drop_path", "jitter", "noise"))
-        ):
+    items = _config_fields(fields)
+    if items is None:
+        return False
+    for name, value in items:
+        if isinstance(value, int | float) and value > 0 and any(word in name for word in _RANDOM_CONFIG_WORDS):
+            return True
+        if _draws_random_numbers(value):
             return True
     return False
 
 
-def model_consumes_rng(model: nn.Module) -> bool:
-    """Whether a training forward through ``model`` may draw a random number: a dropout module left above zero, or a
-    config field above zero that makes the forward draw one (dropout, which SDPA takes as ``dropout_p`` without a
-    module, stochastic depth, a router's jitter noise). A model that is still a name to load counts as consuming."""
-    if not hasattr(model, "modules"):
+def _draws_random_numbers_in_forward(module: nn.Module) -> bool:
+    """A module that draws in its forward: every dropout variant (``_DropoutNd`` covers ``AlphaDropout`` and the
+    feature variants, whose ``p`` may be an int, and a remote-code block's own dropout keeps the same ``p``
+    attribute), ``nn.MultiheadAttention``'s attention dropout, which is not a ``p`` module, and ``RReLU``, which draws
+    its slope while training."""
+    if isinstance(module, nn.modules.dropout._DropoutNd):
+        return module.p > 0
+    if isinstance(module, nn.MultiheadAttention):
+        return module.dropout > 0
+    p = getattr(module, "p", None)
+    if isinstance(p, int | float) and p > 0:
         return True
-    for module in model.modules():
-        p = getattr(module, "p", None)
-        if isinstance(p, float) and p > 0.0:
-            return True
-    config = getattr(model, "config", None)
-    if isinstance(config, Mapping):
-        return _draws_random_numbers(config)
-    to_dict = getattr(config, "to_dict", None)
-    return _draws_random_numbers(to_dict() if callable(to_dict) else getattr(config, "__dict__", {}))
+    return isinstance(module, nn.RReLU) and module.training
+
+
+def model_consumes_rng(model: nn.Module) -> bool:
+    """Whether a training forward through ``model`` may draw a random number: a dropout-family module or a
+    random-slope activation left above zero, ``nn.MultiheadAttention``'s dropout, or a config field above zero that
+    makes the forward draw one (dropout, which SDPA takes as ``dropout_p`` without a module, GPT-2's pdrops,
+    stochastic depth, a router's jitter noise). A model that is not an ``nn.Module`` (still a name to load, or a
+    wrapper outside torch) counts as consuming."""
+    if not isinstance(model, nn.Module):
+        return True
+    if any(_draws_random_numbers_in_forward(module) for module in model.modules()):
+        return True
+    return _draws_random_numbers(getattr(model, "config", None))
 
 
 def rng_free_checkpoint_kwargs(model: nn.Module, checkpointing_kwargs: dict | None) -> dict:

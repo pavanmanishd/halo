@@ -363,14 +363,20 @@ class DistributedTrainerMixin(
         # Force use_reentrant before super().__init__ enables GC. Not under PP, which requires non-reentrant.
         if getattr(training_args, "gradient_checkpointing", False):
             gc_kwargs = getattr(training_args, "gradient_checkpointing_kwargs", None) or {}
-            configured = gc_kwargs.get("use_reentrant")
-            use_reentrant = resolve_use_reentrant(config, model_config, configured)
-            resolved = dict(gc_kwargs)
-            if use_reentrant is not None:
-                resolved["use_reentrant"] = use_reentrant
-            resolved = rng_free_checkpoint_kwargs(model, resolved)
+            use_reentrant = resolve_use_reentrant(config, model_config, gc_kwargs.get("use_reentrant"))
+            resolved = dict(gc_kwargs, use_reentrant=use_reentrant) if use_reentrant is not None else dict(gc_kwargs)
             if resolved != gc_kwargs:
                 apply_checkpointing_args(training_args, resolved)
+
+    def _apply_rng_free_checkpointing(self) -> None:
+        """Take the checkpoint's RNG save off where the model that trains cannot draw. Decided after the base init,
+        since TRL and PEFT wrap the model there and an adapter's dropout sits inside the checkpointed layers."""
+        if not getattr(self.args, "gradient_checkpointing", False):
+            return
+        gc_kwargs = getattr(self.args, "gradient_checkpointing_kwargs", None) or {}
+        resolved = rng_free_checkpoint_kwargs(self.model, gc_kwargs)
+        if resolved != gc_kwargs:
+            apply_checkpointing_args(self.args, resolved)
 
     def _configure_distributed_modes(self) -> None:
         """COLLECTIVE. Wrap the model for its parallel mode and run the post-wrap gates; call after
@@ -443,6 +449,7 @@ class DistributedTrainerMixin(
         reject_expert_lora_peft_conflicts(self._top_level_model(), config.expert_lora)
         self._warn_on_zeroed_lora_dropout()
         self._configure_wrapped_model()
+        self._apply_rng_free_checkpointing()
 
         self._verify_save_disk_space()
         # Setup varies per rank (TP materialization, EP patching), so ranks re-align before the first step.

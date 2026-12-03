@@ -39,7 +39,9 @@ def _trainer(tmp_path, monkeypatch, attention_dropout: float) -> OfflineGRPOTrai
         gradient_checkpointing=True,
         gradient_checkpointing_kwargs={"use_reentrant": False},
     )
-    monkeypatch.setattr(OfflineGRPOTrainer, "_configure_distributed_modes", lambda self: None)
+    monkeypatch.setattr(
+        OfflineGRPOTrainer, "_configure_distributed_modes", lambda self: self._apply_rng_free_checkpointing()
+    )
     return OfflineGRPOTrainer(
         model=_policy(attention_dropout),
         args=args,
