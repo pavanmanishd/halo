@@ -153,7 +153,7 @@ def test_a_non_finite_norm_deferrs_torchs_coefficient_as_is(bad, coefficient):
 
     assert float(optimizer._grad_scale) == coefficient
     for p, old in zip(params, before, strict=True):
-        assert torch.equal(p.grad, old), "a deferred coefficient must not touch the gradients of a bad step"
+        torch.testing.assert_close(p.grad, old, rtol=0, atol=0, equal_nan=True)
 
 
 def _worker(rank: int, out: str) -> None:
