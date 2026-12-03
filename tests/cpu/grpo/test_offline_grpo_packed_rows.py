@@ -7,10 +7,13 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn.functional as F
+from transformers import modeling_flash_attention_utils as flash_utils
 
 from halo.configs.grpo_offline import OfflineGRPOConfig
 from halo.data.collators.offline_grpo import OfflineGRPODataCollatorWithPadding
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.models.attention.selection import uses_fa4_dedicated_head_dim
 from halo.models.segment_markers import SegmentMarkers
 from halo.trainers.grpo.logprob_scoring import dense_row_spans
 from halo.trainers.grpo.offline.packed_rows import resolve_packed_train_rows
@@ -18,7 +21,12 @@ from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from halo.trainers.grpo.packed_forward import build_packed_rows
 from tests.common.length_deal import ragged_round, single_process_accelerator, stacked, tiny_llama
 from tests.common.offline_grpo import ROW_POSITION_FAMILIES, make_offline_tokenizer, offline_grpo_dataset
-from tests.common.tiny_models import TINY_DENSE_FAMILIES, TINY_MOE_FAMILIES, tiny_family_model
+from tests.common.tiny_models import (
+    TINY_DENSE_ATTENTION_FAMILIES,
+    TINY_DENSE_FAMILIES,
+    TINY_MOE_FAMILIES,
+    tiny_family_model,
+)
 
 _VOCAB = 64
 _PROMPTS = (3, 1, 5, 2, 4)
@@ -87,6 +95,107 @@ def test_a_packed_micro_batch_trains_as_the_padded_forward_does():
     assert grads[True] and len(grads[True]) == len(grads[False])
     for got, want in zip(grads[True], grads[False], strict=True):
         torch.testing.assert_close(got, want, rtol=1e-3, atol=1e-5)
+
+
+class _FlashCalls:
+    """transformers' flash seam on CPU: per-document causal SDPA, recording the kernel and the determinism each call
+    was handed."""
+
+    def __init__(self):
+        self.calls: list[tuple[str, bool | None]] = []
+
+    def dense(self, q, k, v, causal=False, softmax_scale=None, deterministic=None):
+        self.calls.append(("dense", deterministic))
+        out = F.scaled_dot_product_attention(
+            *(x.transpose(1, 2) for x in (q, k, v)), is_causal=causal, scale=softmax_scale, enable_gqa=True
+        )
+        return out.transpose(1, 2)
+
+    def varlen(
+        self,
+        q,
+        k,
+        v,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max_seqlen_q=None,
+        max_seqlen_k=None,
+        causal=False,
+        softmax_scale=None,
+        deterministic=None,
+    ):
+        self.calls.append(("varlen", deterministic))
+        bounds = cu_seqlens_q.tolist()
+        return torch.cat(
+            [
+                F.scaled_dot_product_attention(
+                    *(x[start:end].transpose(0, 1)[None] for x in (q, k, v)),
+                    is_causal=causal,
+                    scale=softmax_scale,
+                    enable_gqa=True,
+                )[0].transpose(0, 1)
+                for start, end in zip(bounds[:-1], bounds[1:], strict=True)
+            ]
+        )
+
+
+@pytest.fixture
+def flash_calls(monkeypatch):
+    """The kernels transformers' flash path imports, as CPU stand-ins recording the ``deterministic`` they are handed."""
+    calls = _FlashCalls()
+    monkeypatch.setattr(
+        flash_utils,
+        "_lazy_imports",
+        lambda *_args, **_kwargs: (
+            calls.dense,
+            calls.varlen,
+            None,
+            flash_utils._pad_input,
+            flash_utils._unpad_input,
+        ),
+    )
+    monkeypatch.setattr(flash_utils, "_loaded_implementation", None)
+    monkeypatch.delenv("FLASH_ATTENTION_DETERMINISTIC", raising=False)
+    return calls
+
+
+def test_a_packed_micro_batch_asks_the_flash_backward_for_its_deterministic_mode(flash_calls):
+    """The varlen backward accumulates dq with atomics unless asked for the deterministic mode; a non-packed forward
+    keeps the kernel's own default, which the environment alone sets."""
+    ids, mask, keep = _round()
+    model = tiny_llama(_VOCAB, seed=0)
+    model.config._attn_implementation = "flash_attention_2"
+    packed = _host(True, model)
+    packed._use_chunked_grpo_logprobs = True
+    with torch.no_grad():
+        packed._get_per_token_logps(model, ids, mask, keep)
+    assert flash_calls.calls and all(deterministic is True for _, deterministic in flash_calls.calls)
+
+    flash_calls.calls.clear()
+    non_packed = _host(False, model)
+    non_packed._use_chunked_grpo_logprobs = True
+    with torch.no_grad():
+        non_packed._get_per_token_logps(model, ids, mask, keep)
+    assert flash_calls.calls and all(deterministic is False for _, deterministic in flash_calls.calls)
+
+
+def test_a_fa4_head_dim_256_packed_call_leaves_the_deterministic_mode_unasked():
+    """FA4's dedicated head_dim-256 backward has no validated deterministic mode, so the packed call leaves it unasked."""
+    model = tiny_family_model(
+        TINY_DENSE_ATTENTION_FAMILIES["gemma3_text"], overrides={"layer_types": ["full_attention"] * 8}
+    )
+    model.config._attn_implementation = "flash_attention_4"
+    assert uses_fa4_dedicated_head_dim(model.config)
+    ids, mask, keep = _round()
+    spans, n_comps = dense_row_spans(mask, keep)
+    rows = build_packed_rows(ids, spans, [max(count, 1) for count in n_comps], SegmentMarkers())
+    calls = []
+    total = rows.input_ids.shape[1]
+    model.model.forward = lambda *args, **kwargs: calls.append(kwargs) or SimpleNamespace(
+        last_hidden_state=torch.zeros(1, total, model.config.hidden_size)
+    )
+    _host(True, model)._packed_hidden_state(model, rows)
+    assert calls and "deterministic" not in calls[0]
 
 
 def test_the_collated_mask_gathers_each_rows_completion_into_the_flattened_row():

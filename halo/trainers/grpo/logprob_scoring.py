@@ -22,7 +22,11 @@ from halo.distributed.expert_parallel.deepep.capacity import bump_forward_genera
 from halo.distributed.tensor_parallel.hf_plan import plan_shards_param
 from halo.distributed.tensor_parallel.local_linears import runs_local_forward
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
-from halo.models.attention.selection import effective_attn_implementation
+from halo.models.attention.selection import (
+    effective_attn_implementation,
+    is_flash_attn_implementation,
+    uses_fa4_dedicated_head_dim,
+)
 from halo.models.forward_capture import capturing_forward_outputs
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import embedding_module, find_module_path, hidden_state_backbone
@@ -409,15 +413,24 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         )
 
     def _packed_hidden_state(self, unwrapped_model, rows):
-        """Hidden states at the rows' scored positions, from one backbone call under one EP capacity scope."""
+        """Hidden states at the rows' scored positions, from one backbone call under one EP capacity scope. A flash
+        backend's varlen backward accumulates dq with atomics unless asked for its deterministic mode, which scatters
+        a packed step's loss between identical launches; FA4's dedicated head_dim-256 backward has no validated
+        deterministic mode, so it is not asked."""
         bump_forward_generation()
         backbone = hidden_state_backbone(unwrapped_model)
+        config = unwrapped_model.config
+        attn_impl = effective_attn_implementation(config)
+        fa4_dedicated = attn_impl == "flash_attention_4" and uses_fa4_dedicated_head_dim(config)
+        deterministic = is_flash_attn_implementation(attn_impl) and not fa4_dedicated
+        flash_kwargs = {"deterministic": True} if deterministic else {}
         hidden = backbone(
             input_ids=rows.input_ids,
             attention_mask=None,
             position_ids=rows.position_ids,
             use_cache=False,
             **rows.kwargs,
+            **flash_kwargs,
         ).last_hidden_state
         return hidden[0, rows.hidden_index]
 
