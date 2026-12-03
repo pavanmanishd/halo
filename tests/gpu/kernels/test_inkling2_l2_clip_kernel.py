@@ -81,7 +81,11 @@ def _check(module_cls, upstream, kind, dtype, tol, threshold):
     weights = torch.linspace(-1.0, 1.0, HEAD_DIM, device="cuda", dtype=dtype)
     expected = _scored(upstream, module, hidden, positions, weights)
     actual = _scored(type(module).forward, module, hidden, positions, weights)
-    rels = [max_abs_rel_err(got, want) for got, want in zip(actual, expected, strict=True)]
+    rels = []
+    for got, want in zip(actual, expected, strict=True):
+        assert (got is None) == (want is None), f"{kind} [{dtype}]: one side has a scale gradient"
+        if got is not None:
+            rels.append(max_abs_rel_err(got, want))
     assert all(rel < tol for rel in rels), f"{kind} [{dtype}] threshold {threshold}: rel fwd/grad/scale={rels}"
 
 
@@ -136,7 +140,7 @@ def _warmup_shapes_select_one_binary():
         kernel.device_caches.clear()
 
     def run(tokens, heads):
-        hidden = torch.randn(tokens, heads, HEAD_DIM, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        hidden = torch.randn(1, tokens, heads, HEAD_DIM, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         positions = torch.arange(tokens, device="cuda").view(1, tokens)
         module.scale.grad = None
         module.scale.requires_grad_(True)

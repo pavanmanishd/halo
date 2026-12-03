@@ -46,5 +46,22 @@ def test_the_warmup_covers_every_forward_launch(family_name, launches):
     assert len(warmed) == len(set(warmed)), f"a launch geometry warmed twice: {warmed}"
 
 
+def test_the_warmup_positions_span_the_hidden_state(monkeypatch):
+    """The kernel expands ``position_ids`` to the state's leading dims, so a warm-up pairing a 3-D state with a 2-D
+    position tensor raises at load on device."""
+    shapes: list[tuple] = []
+
+    def record(hidden_states: torch.Tensor, scale: torch.Tensor, position_ids: torch.Tensor, *args):
+        shapes.append((tuple(hidden_states.shape[:-2]), tuple(position_ids.shape)))
+        return hidden_states * 0.5
+
+    monkeypatch.setattr(inkling2_family, "log_scaled_l2_clip", record)
+    apply_inkling2_patches()
+    torch.manual_seed(0)
+    warm_inkling2_l2_clip_kernels(tiny_family_model(TINY_MOE_FAMILIES["inkling2_text"]).eval())
+    assert shapes, "the tiny model runs no log-scaled clip"
+    assert all(hidden == positions for hidden, positions in shapes), shapes
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

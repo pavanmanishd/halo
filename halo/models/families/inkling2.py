@@ -174,7 +174,7 @@ def warm_inkling2_l2_clip_kernels(model: nn.Module) -> None:
     that supplies them. Rank-local."""
     for module, heads, width, reference, scale, dtype in _l2_clip_warmup_targets(model):
         hidden_states = torch.zeros(
-            (_L2_CLIP_WARMUP_TOKENS, heads, width), device=reference.device, dtype=dtype, requires_grad=True
+            (1, _L2_CLIP_WARMUP_TOKENS, heads, width), device=reference.device, dtype=dtype, requires_grad=True
         )
         warm_scale = (
             None
