@@ -49,14 +49,14 @@ def _l2_clip_fwd_kernel(
     offsets = tokens.to(tl.int64)[:, None] * (heads * width) + head * width + cols[None, :]
     states = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
     if HEAD_SCALE:
-        scale = tl.load(scale_ptr + head * width + cols, mask=cols < width, other=0.0).to(tl.float32)
-        states = states * scale[None, :]
+        head_scale = tl.load(scale_ptr + head * width + cols, mask=cols < width, other=0.0).to(tl.float32)
+        states = states * head_scale[None, :]
     clip = tl.minimum(threshold / (tl.sqrt(tl.sum(states * states, axis=1)) + floor), 1.0)
     out = states * clip[:, None]
     if LOG_SCALED:
         positions = tl.load(position_ptr + tokens, mask=token_mask, other=0).to(tl.float32)
-        scale = _log_position_scale(positions, log_alpha, log_floor)
-        out = out.to(out_ptr.dtype.element_ty).to(tl.float32) * scale[:, None]
+        position_scale = _log_position_scale(positions, log_alpha, log_floor)
+        out = out.to(out_ptr.dtype.element_ty).to(tl.float32) * position_scale[:, None]
     tl.store(out_ptr + offsets, out, mask=mask)
 
 
@@ -90,13 +90,13 @@ def _l2_clip_bwd_kernel(
     raw = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
     states = raw
     if HEAD_SCALE:
-        scale = tl.load(scale_ptr + head * width + cols, mask=cols < width, other=0.0).to(tl.float32)
-        states = raw * scale[None, :]
+        head_scale = tl.load(scale_ptr + head * width + cols, mask=cols < width, other=0.0).to(tl.float32)
+        states = raw * head_scale[None, :]
     grad = tl.load(grad_out_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
     if LOG_SCALED:
         positions = tl.load(position_ptr + tokens, mask=token_mask, other=0).to(tl.float32)
-        scale = _log_position_scale(positions, log_alpha, log_floor)
-        grad = (grad * scale[:, None]).to(grad_out_ptr.dtype.element_ty).to(tl.float32)
+        position_scale = _log_position_scale(positions, log_alpha, log_floor)
+        grad = (grad * position_scale[:, None]).to(grad_out_ptr.dtype.element_ty).to(tl.float32)
     norm = tl.sqrt(tl.sum(states * states, axis=1))
     ratio = threshold / (norm + floor)
     clip = tl.minimum(ratio, 1.0)
@@ -105,7 +105,7 @@ def _l2_clip_bwd_kernel(
     grad_states = clip[:, None] * grad - tl.where((ratio <= 1.0)[:, None], radial[:, None] * states, 0.0)
     grad_in = grad_states
     if HEAD_SCALE:
-        grad_in = grad_states * scale[None, :]
+        grad_in = grad_states * head_scale[None, :]
     tl.store(grad_x_ptr + offsets, grad_in, mask=mask)
     tl.atomic_add(
         grad_scale_ptr + head * width + cols,
