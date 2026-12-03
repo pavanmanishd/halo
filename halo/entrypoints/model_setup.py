@@ -270,8 +270,8 @@ def plan_row_attention(
 def grpo_row_attn_implementation(
     model_config: ModelArguments, grpo_config, *, packed_microbatches: bool, sinks_reset: bool, checkpoint_config
 ) -> str | None:
-    """Attention for an on-policy GRPO script whose trainer forwards padded rows. Packed micro-batches need a varlen
-    flash backend; live sinks keep the loader's pick, as FA2 carries none."""
+    """Attention for a GRPO script whose trainer forwards padded rows. Packed micro-batches need a varlen flash
+    backend; live sinks keep the loader's pick, as FA2 carries none."""
     if packed_microbatches and sinks_reset:
         return plan_row_attention(
             model_config,

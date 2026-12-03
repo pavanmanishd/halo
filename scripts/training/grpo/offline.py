@@ -18,6 +18,7 @@ from halo.entrypoints.data_setup import load_script_datasets, log_script_dataset
 from halo.entrypoints.model_setup import (
     apply_prompt_completion_window,
     default_padded_attn_implementation,
+    grpo_row_attn_implementation,
     load_export_processor,
     load_model_and_tokenizer,
     log_model_info,
@@ -116,9 +117,27 @@ def main():
         presharded=dataset_presharded,
     )
 
-    # Padded batches: the CP collator right-pads full rows, the non-CP layout left-pads prompts.
-    requested_attn = default_padded_attn_implementation(
-        model_config, sinks_reset=args.reset_sinks, context_parallel=parallelism_config.is_cp_mode
+    # Padded batches: the CP collator right-pads full rows, the non-CP layout left-pads prompts. Packed training
+    # micro-batches need a varlen flash backend, where the padded default's SDPA would mask the whole flattened batch.
+    packs_train_rows = (
+        offline_grpo_config.per_device_train_batch_size > 1
+        and not parallelism_config.is_cp_mode
+        and not parallelism_config.is_pp_mode
+        and args.reset_sinks
+        and not model_config.attn_implementation
+    )
+    requested_attn = (
+        grpo_row_attn_implementation(
+            model_config,
+            offline_grpo_config,
+            packed_microbatches=True,
+            sinks_reset=args.reset_sinks,
+            checkpoint_config=None,
+        )
+        if packs_train_rows
+        else default_padded_attn_implementation(
+            model_config, sinks_reset=args.reset_sinks, context_parallel=parallelism_config.is_cp_mode
+        )
     )
     model, tokenizer = load_model_and_tokenizer(
         context, offline_grpo_config, model_config, args, attn_default=requested_attn

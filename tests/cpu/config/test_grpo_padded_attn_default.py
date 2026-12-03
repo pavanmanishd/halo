@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """Scripts with padded batches request the padded-workload backend: nothing on Blackwell (FA4 outruns SDPA) except a
-remote-code or softcapped checkpoint, ``sdpa`` elsewhere. With live sinks the resolver refuses a sink-dropping
-impl, so ``default_padded_attn_implementation`` drops the default."""
+remote-code or softcapped checkpoint, ``sdpa`` elsewhere. Offline GRPO packs a several-row training micro-batch, so it
+requests the loader's varlen flash pick there instead. With live sinks the resolver refuses a sink-dropping impl, so
+``default_padded_attn_implementation`` drops the default."""
 
 import ast
 import contextlib
@@ -11,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
+import torch
 from datasets import Dataset, DatasetDict
 from transformers import Gemma2Config, GemmaConfig, PretrainedConfig, Qwen3Config
 
@@ -18,6 +20,7 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.entrypoints import model_setup
 from halo.entrypoints.model_setup import default_padded_attn_implementation
 from halo.models.attention import selection
+from halo.models.attention.gpt_oss_sinks import SinksPolicy
 from tests.common.offline_grpo import offline_grpo_dataset
 from tests.common.repo import REPO_ROOT, load_script_module
 
@@ -56,6 +59,19 @@ def _blackwell(checkpoint_config):
         mock.patch.object(model_setup, "fetch_checkpoint_config", return_value=checkpoint_config) as fetch,
     ):
         yield fetch
+
+
+@contextlib.contextmanager
+def _hopper():
+    """A Hopper host with a FA3 build, whose loader pick is FA3."""
+    with (
+        mock.patch.object(selection, "is_blackwell_gpu", lambda: False),
+        mock.patch.object(selection, "is_hopper_gpu", lambda: True),
+        mock.patch.object(selection, "_detect_attention_impl", lambda: "flash_attention_3"),
+        mock.patch.object(selection, "is_flash_attn_2_available", lambda: True),
+        mock.patch.object(model_setup, "is_flash_attn_2_available", lambda: True),
+    ):
+        yield
 
 
 def _requested_attn(
@@ -112,10 +128,41 @@ def _requested_attn(
     return captured["requested"]
 
 
-@pytest.mark.parametrize("script", _GRPO_SCRIPTS)
-def test_unpinned_config_requests_the_padded_workload_backend(script, tmp_path):
+@pytest.mark.parametrize(
+    ("script", "yaml_body"),
+    [
+        pytest.param("grpo/environmental.py", "", id="grpo/environmental.py"),
+        pytest.param("grpo/online.py", "", id="grpo/online.py"),
+        # Offline GRPO packs a several-row micro-batch, so its padded case is the one-row run.
+        pytest.param("grpo/offline.py", "per_device_train_batch_size: 1\n", id="one-row-grpo/offline.py"),
+    ],
+)
+def test_unpinned_config_requests_the_padded_workload_backend(script, yaml_body, tmp_path):
     """Padded GRPO batches would land on FA4's varlen path."""
-    assert _requested_attn(script, "", tmp_path) == "sdpa"
+    assert _requested_attn(script, yaml_body, tmp_path) == "sdpa"
+
+
+def test_a_packed_offline_micro_batch_asks_for_the_on_policy_flash_backend(tmp_path):
+    """Offline GRPO flattens a several-row micro-batch after the load, where a dense mask as wide as the batch would
+    run, so a batch of 8 asks for the loader's flash pick, FA3 on Hopper, exactly as the on-policy scripts do. A
+    one-row run keeps the padded default's SDPA."""
+    with _hopper():
+        packed = _requested_attn("grpo/offline.py", "per_device_train_batch_size: 8\n", tmp_path)
+        one_row = _requested_attn("grpo/offline.py", "per_device_train_batch_size: 1\n", tmp_path)
+        resolved = selection.resolve_attn_implementation(
+            Qwen3Config(), packed, torch.bfloat16, sinks_policy=SinksPolicy.NEUTRALIZED
+        )
+    assert packed is None, "the padded default must not pin SDPA on a run that packs"
+    assert resolved == "flash_attention_3"
+    assert one_row == "sdpa"
+
+
+def test_offline_keeps_the_padded_default_under_pipeline_parallelism(tmp_path):
+    """PP drives its own forwards, so resolve_packed_train_rows never packs there and the flash request would buy
+    nothing."""
+    parallel = types.SimpleNamespace(is_cp_mode=False, is_pp_mode=True)
+    with _hopper():
+        assert _requested_attn("grpo/offline.py", "", tmp_path, parallel) == "sdpa"
 
 
 # Gemma 2 27B's attention: 128-wide heads, which FA4's general kernel runs, and a logit softcap.

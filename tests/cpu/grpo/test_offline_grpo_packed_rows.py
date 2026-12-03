@@ -280,6 +280,16 @@ def test_a_multi_row_batch_packs_and_a_dense_backend_only_warns_about_its_mask(c
     assert "as wide as the whole micro-batch" in caplog.text
 
 
+def test_a_flash_backend_packs_without_the_wide_dense_mask_warning(caplog):
+    """The backend the script requests for a packed run reads the rows' boundaries off position_ids and builds no
+    dense mask, so the decision packs with no warning."""
+    model = tiny_family_model(TINY_DENSE_FAMILIES["qwen3"])
+    model.config._attn_implementation = "flash_attention_3"
+    with caplog.at_level("WARNING", logger="halo.trainers.grpo.offline.packed_rows"):
+        assert resolve_packed_train_rows(_args(), ParallelismConfig(), model)
+    assert "as wide as the whole micro-batch" not in caplog.text
+
+
 def test_a_family_whose_dense_rows_cross_documents_keeps_the_padded_forward(caplog):
     """gpt-oss builds its mask without position_ids, so a flattened row attends across its documents on a dense
     backend; FA4 reads them off its varlen set. The packed path is an optimization, so the run goes on padded."""
