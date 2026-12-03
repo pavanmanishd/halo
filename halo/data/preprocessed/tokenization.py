@@ -70,6 +70,10 @@ _VLM_ROW_DATA_ERRORS = (
 # Rows the fully-masked-labels refusal probes at each end of a baked split.
 _LABEL_PROBE_ROWS = 64
 
+# Documents per raw-text map batch: a batch encodes each distinct chunk once, so a worker's shard split into fewer
+# batches encodes fewer repeats.
+_TEXT_BATCH_ROWS = 8192
+
 
 def _completion_only_labels(
     input_ids: list[int],
@@ -195,6 +199,7 @@ def _tokenize_text(
         num_proc=resolve_map_num_proc(config.num_proc),
         remove_columns=list(dataset.column_names),
         batched=True,
+        batch_size=_TEXT_BATCH_ROWS,
         features=_text_batch_features(keep_attention_mask),
     )
     context = f"tokenization of '{split_name}' (blank documents)"

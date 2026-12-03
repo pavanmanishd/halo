@@ -78,7 +78,19 @@ truncates each document to `--max_length` (reserving the last slot for the appen
 `--pack_sequences` is set.
 
 `--mode text` encodes each map batch of documents in one tokenizer call, and a blank or non-string
-document is dropped from it. Packed rows then carry `input_ids` and `seq_lengths` alone: no
+document is dropped from it. Where the tokenizer admits it, the call goes through a chunk dictionary
+(`halo/data/pipeline/chunk_dictionary.py`): each document is cut before a space that follows a printable ASCII
+character and after a newline that precedes an ASCII letter or digit, where every allowlisted pre-tokenizer splits,
+except at a pair some vocabulary token spans (Gemma 4 keeps `>` and the space after it together). The batch's
+distinct chunks are encoded in one call, joined by a special token the backend splits on first, and each document's
+ids are gathered back from its chunks', identical to encoding it alone. A batch holds up to 8192 documents, so a
+worker encodes each chunk about once. At load a probe corpus (every cut pair in four contexts, whitespace runs,
+non-ASCII text, every added token mid-text) must encode the same both ways. A non-BPE model, a normalizer other than
+NFC or a space replacement, a pre-tokenizer other than an isolating regex split or a plain ByteLevel, an added token
+that holds or strips whitespace, or a failed probe keeps the plain call. GPT-OSS, Inkling 2, Mistral Small 4,
+Nemotron 3.5, Qwen3 and Gemma 4 all take the dictionary.
+
+Packed text rows carry `input_ids` and `seq_lengths` alone: no
 `attention_mask` is built for a column the packing step would remove. The batch's marker column is
 read once, so a split that marked no document is kept as the tokenize map wrote it: no filter pass
 over the ids.

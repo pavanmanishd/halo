@@ -22,6 +22,7 @@ from halo.data.conversation import (
     reject_image_content,
     resolve_json_value,
 )
+from halo.data.pipeline.chunk_dictionary import resolve_chunk_dictionary_encoder
 from halo.data.pipeline.rejected_rows import REJECTION_MARKER, build_rejection_row
 from halo.model_loading.tokenizer_backend import tokenize_text_batch
 from halo.models.introspection.context_window import is_bounded_length
@@ -157,6 +158,24 @@ def build_chat_row_processor(
     return process_row
 
 
+def _capped_ids(
+    lengths: np.ndarray, values: np.ndarray, cap: int | None, eos_id: int | None
+) -> tuple[np.ndarray, np.ndarray]:
+    """Concatenated rows of ``lengths`` ids cut to ``cap`` each, then closed by ``eos_id``."""
+    if cap is not None and len(lengths) and lengths.max() > cap:
+        within = np.arange(len(values)) - np.repeat(np.cumsum(lengths) - lengths, lengths)
+        values = values[within < cap]
+        lengths = np.minimum(lengths, cap)
+    if eos_id is None:
+        return lengths, values
+    lengths = lengths + 1
+    closed = np.full(int(lengths.sum()), eos_id, dtype=np.int32)
+    body = np.ones(len(closed), dtype=bool)
+    body[np.cumsum(lengths) - 1] = False
+    closed[body] = values
+    return lengths, closed
+
+
 def build_text_batch_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
@@ -166,14 +185,16 @@ def build_text_batch_processor(
     *,
     keep_attention_mask: bool,
 ) -> Callable[[dict[str, list[Any]]], pa.Table]:
-    """Batched row map for raw-text (pretraining) documents: one encoder call per batch, a trailing EOS per document so
-    packing keeps boundaries, the empty row marked in :data:`REJECTION_MARKER` for blank or non-string text.
+    """Batched row map for raw-text (pretraining) documents: one encoder call per batch, through the chunk dictionary
+    where the tokenizer admits one, a trailing EOS per document so packing keeps boundaries, the empty row marked in
+    :data:`REJECTION_MARKER` for blank or non-string text.
     ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split`` keeps it, ``bfd`` drops it);
     ``keep_attention_mask`` is false where packing drops the column anyway."""
     eos_id = tokenizer.eos_token_id
     add_eos = append_eos and eos_id is not None
     # Reserve the last slot for EOS before truncating, so an at/over-max_length doc keeps its EOS.
     cap = max_length - 1 if add_eos else max_length
+    encode_by_chunks = resolve_chunk_dictionary_encoder(tokenizer)
 
     def process_batch(batch: dict[str, list[Any]]) -> pa.Table:
         texts = batch.get(text_field)
@@ -185,17 +206,20 @@ def build_text_batch_processor(
             if isinstance(text, str) and text:
                 positions.append(position)
                 kept_texts.append(text)
-        rows = tokenize_text_batch(tokenizer, kept_texts)
-        if truncate:
-            rows = [ids[:cap] if len(ids) > cap else ids for ids in rows]
-        if add_eos:
-            rows = [[*ids, eos_id] for ids in rows]
+        if encode_by_chunks is not None:
+            kept_lengths, values = encode_by_chunks(kept_texts)
+        else:
+            rows = tokenize_text_batch(tokenizer, kept_texts)
+            kept_lengths = np.fromiter(map(len, rows), dtype=np.int64, count=len(rows))
+            # One conversion for the whole batch: assigning row by row makes numpy build a temporary per row.
+            values = np.fromiter(chain.from_iterable(rows), dtype=np.int32, count=int(kept_lengths.sum()))
+        kept_lengths, values = _capped_ids(
+            kept_lengths, values, cap if truncate else None, eos_id if add_eos else None
+        )
         lengths = np.zeros(len(texts), dtype=np.int32)
-        lengths[positions] = [len(ids) for ids in rows]
+        lengths[positions] = kept_lengths
         offsets = np.zeros(len(texts) + 1, dtype=np.int32)
         np.cumsum(lengths, out=offsets[1:])
-        # One conversion for the whole batch: assigning row by row makes numpy build a temporary per row.
-        values = np.fromiter(chain.from_iterable(rows), dtype=np.int32, count=int(offsets[-1]))
         columns = {"input_ids": pa.ListArray.from_arrays(offsets, pa.array(values))}
         if keep_attention_mask:
             # The width ``datasets`` infers for an all-ones mask, so an unpacked bake stays the same size.
