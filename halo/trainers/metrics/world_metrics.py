@@ -86,10 +86,19 @@ def _staged(numbers: list[float], device: torch.device) -> torch.Tensor:
 
 
 def _column(values: Sequence[Count], device: torch.device) -> torch.Tensor:
-    """``values`` as one float64 vector on ``device`` with no host sync."""
+    """``values`` as one float64 vector on ``device`` with no host sync. A row of scalars stacks in one dispatch, so a
+    column of a hundred metrics costs one launch, not one per metric."""
     numbers = [float(value) for value in values if not torch.is_tensor(value)]
     if len(numbers) == len(values):
         return _staged(numbers, device)
+    tensors = [value for value in values if torch.is_tensor(value)]
+    # Stacking promotes before the float64 cast, so mixed dtypes (an int64 count beside a bf16 value) take that path
+    # only when a float64 staged number lifts the promotion to float64.
+    same_dtype = numbers or len({value.dtype for value in tensors}) == 1
+    if same_dtype and all(value.dim() == 0 and value.device == device for value in tensors):
+        staged = iter(_staged(numbers, device).unbind()) if numbers else iter(())
+        stacked = torch.stack([next(staged) if not torch.is_tensor(value) else value for value in values])
+        return stacked.detach().to(dtype=torch.float64)
     staged = iter(_staged(numbers, device)) if numbers else iter(())
     return torch.stack(
         [
@@ -101,7 +110,9 @@ def _column(values: Sequence[Count], device: torch.device) -> torch.Tensor:
 
 def _compensated_sum(rows: torch.Tensor) -> torch.Tensor:
     """Each column summed with Neumaier's compensation, bit for bit what Python's float ``sum`` returns: its
-    compensation is added only when nonzero and finite."""
+    compensation is added only when nonzero and finite. A single row needs none."""
+    if rows.size(0) == 1:
+        return rows[0]
     total, compensation = torch.zeros_like(rows[0]), torch.zeros_like(rows[0])
     for row in rows:
         stepped = total + row
@@ -361,10 +372,18 @@ class WorldMetrics:
         self._record(key, "cov", (x * y).sum(), x.sum(), y.sum(), mask.sum())
 
     def moments(self, key: str, values: torch.Tensor, mask: torch.Tensor) -> None:
-        mask, values = mask.bool(), values.detach().double()
-        inside = torch.where(mask, values, 0.0)
-        low, high = torch.where(mask, values, math.inf).min(), torch.where(mask, values, -math.inf).max()
-        self._record(key, "moments", inside.sum(), (inside * inside).sum(), mask.sum(), low, high)
+        self.moments_many((key,), values.unsqueeze(0), mask)
+
+    def moments_many(self, keys: Sequence[str], values: torch.Tensor, mask: torch.Tensor) -> None:
+        """One ``moments`` record per ``key``, from its row of ``[keys, ...]`` ``values``, over the shared ``mask``: one
+        sweep for a whole sign's diagnostics, where a record per key launches a reduction per diagnostic."""
+        mask, numbers = mask.bool(), values.detach().double()
+        inside = torch.where(mask, numbers, 0.0)
+        low = torch.where(mask, numbers, math.inf).amin(dim=-1)
+        high = torch.where(mask, numbers, -math.inf).amax(dim=-1)
+        totals, squares, count = inside.sum(dim=-1), (inside * inside).sum(dim=-1), mask.sum()
+        for key, total, squared, low_one, high_one in zip(keys, totals, squares, low, high, strict=True):
+            self._record(key, "moments", total, squared, count, low_one, high_one)
 
     def percentile(self, key: str, value: Count, q: float) -> None:
         """One value of the population whose ``q``-th percentile (``q`` in [0, 100]) the key reports."""

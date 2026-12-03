@@ -525,19 +525,28 @@ class OfflineGRPOTrainer(
         samples."""
         # Count and every diagnostic travel in one CP sum, since each shard owns tokens of the same logical rows.
         keys = tuple(sample_values)
-        totals = torch.stack(
-            [mask.sum(dim=1, dtype=torch.float32)]
-            + [(sample_values[key].detach() * mask).sum(dim=1, dtype=torch.float32) for key in keys]
+        per_token = torch.stack([sample_values[key].detach() for key in keys])
+        totals = torch.cat(
+            [
+                mask.sum(dim=1, dtype=torch.float32).unsqueeze(0),
+                (per_token * mask).sum(dim=-1, dtype=torch.float32),
+            ]
         )
         totals = cp_sum_rows(totals, self.cp_config if self.parallelism_config.is_cp_mode else None)
         counts = totals[0].clamp(min=1)
         metrics = self._sign_metrics["train" if self.model.training else "eval"]
         positive = advantages.detach() >= 0
-        real = torch.ones_like(positive) if rows is None else rows
-        signs = {"positive": real & positive, "negative": real & ~positive}
-        for index, key in enumerate(keys, start=1):
-            for sign in self._SIGN_METRIC_KEYS[key]:
-                metrics.moments(f"{sign}/{key}", totals[index] / counts, signs[sign])
+        signs = (
+            {"positive": positive, "negative": ~positive}
+            if rows is None
+            else {"positive": rows & positive, "negative": rows & ~positive}
+        )
+        per_key = totals[1:] / counts
+        for sign, sign_mask in signs.items():
+            recorded = [index for index, key in enumerate(keys) if sign in self._SIGN_METRIC_KEYS[key]]
+            if recorded:
+                values = per_key if len(recorded) == len(keys) else per_key[recorded]
+                metrics.moments_many([f"{sign}/{keys[index]}" for index in recorded], values, sign_mask)
 
     def _score_reference_batch(self, batch) -> list[torch.Tensor]:
         if self.parallelism_config.is_cp_mode:
