@@ -162,7 +162,7 @@ def run(ctx) -> dict:
             for threshold in (THRESHOLD, CLIPPED_THRESHOLD):
                 record_check(
                     checks,
-                    f"matches_upstream[{kind}-{dtype}-{threshold}]",
+                    f"matches_upstream[{module_cls.__name__}-{kind}-{dtype}-{threshold}]",
                     lambda module_cls=module_cls,
                     upstream=upstream,
                     kind=kind,
