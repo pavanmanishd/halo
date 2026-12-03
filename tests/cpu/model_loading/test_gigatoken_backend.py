@@ -2,6 +2,7 @@
 """The gigatoken tokenizer backend. Equivalence-probe tests drive a fake backend, so the guard is pinned without the
 optional extra."""
 
+import logging
 import pickle
 
 import numpy as np
@@ -12,6 +13,7 @@ from PIL import Image
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
 from halo.distributed.tensor_parallel.hf_plan import is_input_embedding_tp_sharded
+from halo.model_loading import gigatoken_text
 from halo.model_loading import tokenizer_backend as tb
 from halo.model_loading.tokenizer_backend import (
     TOKENIZER_BACKENDS,
@@ -182,12 +184,15 @@ def test_tokenize_dataset_backend_parity(mode):
 class _FakeGigatoken:
     """``corrupt=None`` is a faithful backend."""
 
-    def __init__(self, corrupt=None):
+    def __init__(self, corrupt=None, load_error=None):
         self._corrupt = corrupt
+        self._load_error = load_error
         outer = self
 
         class Tokenizer:
             def __init__(self, hf):
+                if outer._load_error is not None:
+                    raise outer._load_error
                 self._hf = hf
 
             def as_hf(self):
@@ -230,6 +235,88 @@ def test_a_backend_that_diverges_on_special_tokens_is_rejected(monkeypatch):
     tokenizer = load_cached_tokenizer(MODEL_NAME)
     with pytest.raises(ValueError, match="diverges"):
         tb.resolve_tokenizer_backend(tokenizer, "gigatoken")
+
+
+def test_the_startup_probes_leave_the_backend_untruncated():
+    """The truncation probe enables the backend's own truncation; a batch encoder afterwards would silently cut every
+    document at the probe length."""
+    pytest.importorskip("gigatoken")
+    tokenizer = load_cached_tokenizer(MODEL_NAME)
+    tb.resolve_tokenizer_backend(tokenizer, "gigatoken")
+    assert tokenizer.backend_tokenizer.truncation is None
+    long_text = "word " * 40
+    assert len(tb.tokenize_text_batch(tokenizer, [long_text])[0]) == len(
+        tokenizer(long_text, add_special_tokens=False, truncation=False)["input_ids"]
+    )
+
+
+def test_a_tokenizer_the_bulk_encoder_cannot_load_keeps_the_hf_path(monkeypatch, caplog):
+    """An accelerator that cannot load the tokenizer is skipped, not fatal."""
+    monkeypatch.setattr(tb, "gigatoken", _FakeGigatoken(load_error=ValueError("unsupported tokenizer")))
+    tokenizer = load_cached_tokenizer(MODEL_NAME)
+    with caplog.at_level(logging.WARNING, logger=gigatoken_text.__name__):
+        assert gigatoken_text.resolve_text_tokenizer(tokenizer) is tokenizer
+    assert "HF tokenizer" in caplog.text
+
+
+def test_a_resolved_text_tokenizer_encodes_each_batch_through_the_bulk_encoder():
+    """The ids are the wrapped tokenizer's, batch for batch, including the shapes the probes do not reach."""
+    pytest.importorskip("gigatoken")
+    tokenizer = load_cached_tokenizer(MODEL_NAME)
+    resolved = gigatoken_text.resolve_text_tokenizer(tokenizer)
+    assert type(resolved) is GigatokenTokenizerProxy
+    texts = [
+        "A raw pretraining document.\n\nWith newlines, 12345 and 1,000.5.",
+        "",
+        "Ünïcodé — em—dashes… “quotes” and emoji 🚀🔥 中文 العربية",
+        "<|endoftext|> a literal special-token string <|im_start|>assistant",
+        "word " * 300,
+    ]
+    expected = [tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts]
+    assert tb.tokenize_text_batch(resolved, texts) == expected
+
+
+def test_a_bulk_encoder_that_diverges_is_dropped_for_the_hf_batch_encoder(caplog):
+    """The HF ids are what a bake emits, so a bulk encoder that would change one must lose to them."""
+    pytest.importorskip("gigatoken")
+    tokenizer = load_cached_tokenizer(MODEL_NAME)
+    resolved = gigatoken_text.resolve_text_tokenizer(tokenizer)
+
+    class _CorruptBulk:
+        def encode_batch_list(self, texts, parallel=False):
+            return [[] for _ in texts]
+
+    object.__setattr__(resolved, "_bulk", _CorruptBulk())
+    texts = ["Two plus two is four.", "A second document with more words in it."]
+    with caplog.at_level(logging.WARNING, logger=tb.__name__):
+        rows = tb.tokenize_text_batch(resolved, texts)
+    assert rows == [tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts]
+    assert resolved._bulk_disabled
+    assert "diverges" in caplog.text
+
+
+def test_a_text_bake_takes_the_bulk_encoder(monkeypatch, tmp_path):
+    """The default hf backend upgrades when the extra verifies, with no config change and no id change."""
+    pytest.importorskip("gigatoken")
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf_datasets"))
+    tokenizer = load_cached_tokenizer(MODEL_NAME)
+    original = GigatokenTokenizerProxy.encode_texts
+    seen = []
+
+    def recording(self, texts):
+        seen.append(len(texts))
+        return original(self, texts)
+
+    monkeypatch.setattr(GigatokenTokenizerProxy, "encode_texts", recording)
+    dataset = Dataset.from_dict({"text": ["A raw pretraining document.", "Another one. 🚀"]})
+    config = PreprocessingConfig(model_name_or_path=MODEL_NAME, max_length=512, mode="text", num_proc=1)
+    tokenized = tokenize_dataset(dataset, tokenizer, config)
+    assert seen, "a text bake did not reach the bulk encoder"
+    expected = [
+        tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] + [tokenizer.eos_token_id]
+        for text in dataset["text"]
+    ]
+    assert tokenized["input_ids"] == expected
 
 
 if __name__ == "__main__":

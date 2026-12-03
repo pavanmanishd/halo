@@ -1,6 +1,7 @@
 """Pluggable text→ids backend for dataset tokenization: ``hf`` (default), or ``gigatoken`` (optional extra), a proxy
-encoding through gigatoken's Rust encoder after verifying on a probe set that both produce identical ids. The hf path
-encodes a whole batch of documents through the tokenizer's fast backend in one call."""
+encoding through gigatoken's Rust encoder after verifying on a probe set that both produce identical ids. Both paths
+encode a whole batch of documents in one call; a raw-text bake takes the Rust bulk encoder behind either backend once
+it has verified (``halo.model_loading.gigatoken_text``)."""
 
 from __future__ import annotations
 
@@ -30,6 +31,20 @@ _PROBE_TEXTS = (
 _MAX_SPECIAL_TOKEN_PROBES = 8
 # Shorter than every probe, so the comparison truncates; production paths encode with truncation=True.
 _TRUNCATION_PROBE_LENGTH = 4
+# The documents of a map worker's first batch the bulk encoder re-encodes through HF before it is trusted.
+_BULK_EQUIVALENCE_PROBES = 16
+# An accelerator that cannot load the tokenizer or diverges from it is skipped, not fatal: the bake can do without it.
+GIGATOKEN_FALLBACK_ERRORS = (ValueError, TypeError, RuntimeError, OSError)
+
+
+def _first_bulk_mismatch(tokenizer: PreTrainedTokenizer, texts: Sequence[str], rows: list[list[int]]) -> str | None:
+    """The first of the batch's leading probes whose Rust ids differ from the HF batch encoder's, or None."""
+    probes = texts[:_BULK_EQUIVALENCE_PROBES]
+    expected = tokenize_text_batch(tokenizer, probes)
+    for text, want, got in zip(probes, expected, rows[: len(probes)], strict=True):
+        if want != got:
+            return text
+    return None
 
 
 def _rebuild_proxy(tokenizer: Any) -> GigatokenTokenizerProxy:
@@ -37,13 +52,16 @@ def _rebuild_proxy(tokenizer: Any) -> GigatokenTokenizerProxy:
     proxy = GigatokenTokenizerProxy.__new__(GigatokenTokenizerProxy)
     object.__setattr__(proxy, "_wrapped", tokenizer)
     object.__setattr__(proxy, "_compat", None)
+    object.__setattr__(proxy, "_bulk", None)
+    object.__setattr__(proxy, "_bulk_verified", False)
+    object.__setattr__(proxy, "_bulk_disabled", False)
     return proxy
 
 
 class GigatokenTokenizerProxy:
-    """Stand-in for an HF tokenizer encoding via gigatoken. Only ``__call__`` reaches Rust; ``__class__`` reports the
-    wrapped type so ``isinstance`` checks behave. The backend is dropped on pickling and rebuilt lazily in map
-    workers."""
+    """Stand-in for an HF tokenizer encoding via gigatoken. ``__call__`` encodes one text, ``encode_texts`` a whole
+    batch through the Rust encoder's own loop; ``__class__`` reports the wrapped type so ``isinstance`` checks behave.
+    The backend is dropped on pickling and rebuilt lazily in map workers."""
 
     def __init__(self, tokenizer: PreTrainedTokenizer) -> None:
         if gigatoken is None:
@@ -53,23 +71,62 @@ class GigatokenTokenizerProxy:
             )
         object.__setattr__(self, "_wrapped", tokenizer)
         object.__setattr__(self, "_compat", gigatoken.Tokenizer(tokenizer).as_hf())
+        object.__setattr__(self, "_bulk", None)
+        object.__setattr__(self, "_bulk_verified", False)
+        object.__setattr__(self, "_bulk_disabled", False)
 
     def __call__(self, text: Any = None, **kwargs: Any) -> Any:
         if self._compat is None:
             object.__setattr__(self, "_compat", gigatoken.Tokenizer(self._wrapped).as_hf())
         return self._compat(text, **kwargs)
 
+    def encode_texts(self, texts: Sequence[str]) -> list[list[int]] | None:
+        """Each text's ids from one Rust batch call, or None where the bulk encoder failed to load or diverged from
+        the HF tokenizer; the caller then keeps the HF path, whose ids the check compared against."""
+        if self._bulk_disabled:
+            return None
+        try:
+            bulk = self._bulk_tokenizer()
+            rows = bulk.encode_batch_list(list(texts), parallel=False)
+        except GIGATOKEN_FALLBACK_ERRORS as exc:
+            object.__setattr__(self, "_bulk_disabled", True)
+            logger.warning(
+                "Baking text rows with the HF tokenizer: the gigatoken bulk encoder does not reproduce %s (%s: %s)",
+                self._wrapped.name_or_path,
+                type(exc).__name__,
+                exc,
+            )
+            return None
+        if not self._bulk_verified:
+            mismatch = _first_bulk_mismatch(self._wrapped, texts, rows)
+            if mismatch is not None:
+                object.__setattr__(self, "_bulk_disabled", True)
+                logger.warning(
+                    "The gigatoken bulk encoder diverges from %s on %r; this worker bakes text rows with the HF "
+                    "tokenizer.",
+                    self._wrapped.name_or_path,
+                    mismatch[:80],
+                )
+                return None
+            object.__setattr__(self, "_bulk_verified", True)
+        return rows
+
+    def _bulk_tokenizer(self) -> Any:
+        if self._bulk is None:
+            object.__setattr__(self, "_bulk", gigatoken.Tokenizer(self._wrapped))
+        return self._bulk
+
     @property  # type: ignore[misc]
     def __class__(self) -> type:
         return type(self._wrapped)
 
     def __getattr__(self, name: str) -> Any:
-        if name in ("_wrapped", "_compat"):
+        if name in ("_wrapped", "_compat", "_bulk", "_bulk_verified", "_bulk_disabled"):
             raise AttributeError(name)
         return getattr(self._wrapped, name)
 
     def __setattr__(self, name: str, value: Any) -> None:
-        if name in ("_wrapped", "_compat"):
+        if name in ("_wrapped", "_compat", "_bulk", "_bulk_verified", "_bulk_disabled"):
             object.__setattr__(self, name, value)
         else:
             setattr(self._wrapped, name, value)
@@ -104,19 +161,34 @@ def _equivalence_probes(tokenizer: PreTrainedTokenizer) -> list[str]:
 
 def _verify_backend_equivalence(tokenizer: PreTrainedTokenizer, proxy: GigatokenTokenizerProxy) -> None:
     """Raise if the proxy and the HF tokenizer disagree on any probe's token IDs, untruncated or truncated."""
-    for text in _equivalence_probes(tokenizer):
-        for add_special_tokens in (False, True):
-            for extra in ({}, {"truncation": True, "max_length": _TRUNCATION_PROBE_LENGTH}):
-                expected = tokenizer(text, add_special_tokens=add_special_tokens, **extra)["input_ids"]
-                actual = list(proxy(text, add_special_tokens=add_special_tokens, **extra)["input_ids"])
-                if expected != actual:
-                    raise ValueError(
-                        f"gigatoken backend diverges from the HF tokenizer "
-                        f"({tokenizer.name_or_path}) on probe {text[:60]!r} "
-                        f"(add_special_tokens={add_special_tokens}, {extra or 'untruncated'}): "
-                        f"{expected[:10]}... != {actual[:10]}... "
-                        f"This tokenizer is not gigatoken-compatible; use tokenizer_backend='hf'."
-                    )
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    truncation, padding = (backend.truncation, backend.padding) if backend is not None else (None, None)
+    try:
+        for text in _equivalence_probes(tokenizer):
+            for add_special_tokens in (False, True):
+                for extra in ({}, {"truncation": True, "max_length": _TRUNCATION_PROBE_LENGTH}):
+                    expected = tokenizer(text, add_special_tokens=add_special_tokens, **extra)["input_ids"]
+                    actual = list(proxy(text, add_special_tokens=add_special_tokens, **extra)["input_ids"])
+                    if expected != actual:
+                        raise ValueError(
+                            f"gigatoken backend diverges from the HF tokenizer "
+                            f"({tokenizer.name_or_path}) on probe {text[:60]!r} "
+                            f"(add_special_tokens={add_special_tokens}, {extra or 'untruncated'}): "
+                            f"{expected[:10]}... != {actual[:10]}... "
+                            f"This tokenizer is not gigatoken-compatible; use tokenizer_backend='hf'."
+                        )
+    finally:
+        # The truncation probe leaves the backend's own truncation enabled at the probe length, which a batch encoder
+        # reads; the padding state goes back too, so probing leaves the tokenizer exactly as it found it.
+        if backend is not None:
+            if truncation is None:
+                backend.no_truncation()
+            else:
+                backend.enable_truncation(**truncation)
+            if padding is None:
+                backend.no_padding()
+            else:
+                backend.enable_padding(**padding)
 
 
 def resolve_tokenizer_backend(tokenizer: PreTrainedTokenizer, backend: str) -> PreTrainedTokenizer:
@@ -146,14 +218,17 @@ def install_processor_backend(processor: Any, backend: str) -> Any:
 
 
 def tokenize_text_batch(tokenizer: PreTrainedTokenizer, texts: Sequence[str]) -> list[list[int]]:
-    """Each text's ids, untruncated and with no added special tokens: one fast-backend call per batch where the
-    tokenizer has one, else one call per text, since a duck-typed tokenizer need not accept a batch."""
+    """Each text's ids, untruncated and with no added special tokens: one bulk encoder call per batch, else one
+    fast-backend call, else one call per text, since a duck-typed tokenizer need not accept a batch."""
     # type(), not isinstance(): the proxy spoofs __class__ and its backend is the wrapped HF one, not its own encoder.
-    if type(tokenizer) is not GigatokenTokenizerProxy:
-        backend = getattr(tokenizer, "backend_tokenizer", None)
-        if backend is not None:
-            encode = getattr(backend, "encode_batch_fast", None) or backend.encode_batch
-            return [encoding.ids for encoding in encode(list(texts), add_special_tokens=False)]
+    if type(tokenizer) is GigatokenTokenizerProxy:
+        rows = tokenizer.encode_texts(texts)
+        if rows is not None:
+            return rows
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is not None:
+        encode = getattr(backend, "encode_batch_fast", None) or backend.encode_batch
+        return [encoding.ids for encoding in encode(list(texts), add_special_tokens=False)]
     return [tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts]
 
 
