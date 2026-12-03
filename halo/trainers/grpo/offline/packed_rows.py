@@ -14,18 +14,12 @@ from halo.trainers.grpo.logprob_scoring import rows_forward_densely
 
 logger = logging.getLogger(__name__)
 
-# The one setting that takes a run off the packed forward, shared by every refusal.
-_ONE_ROW_REMEDY = (
-    "set per_device_train_batch_size: 1 and raise gradient_accumulation_steps to keep the optimizer step's rows, "
-    "which scores each row through its own forward"
-)
-
 
 def resolve_packed_train_rows(args, parallelism_config, model) -> bool:
-    """Whether this run's training micro-batches flatten into one varlen call, decided once at construction. A one-row
-    micro-batch has no padding to skip and CP and PP drive their own forwards, so neither packs. A family that cannot
-    pack keeps the per-row forward it already takes where it forwards each row alone anyway, and raises where the
-    padded rectangle is the only alternative."""
+    """Whether this run's training micro-batches flatten into one varlen call, decided once at construction from
+    ``per_device_train_batch_size``, so a trailing one-row micro-batch of a larger batch still takes the packed call. A
+    batch of one has no padding to skip and CP and PP drive their own forwards, so neither packs. A family that cannot
+    keep its flattened rows apart keeps the padded multi-row forward, which is where the run stood before packing."""
     if args.per_device_train_batch_size <= 1 or parallelism_config.is_cp_mode or parallelism_config.is_pp_mode:
         return False
     refusal = _train_row_refusal(model)
@@ -34,7 +28,13 @@ def resolve_packed_train_rows(args, parallelism_config, model) -> bool:
         return True
     if rows_forward_densely(model, args.per_device_train_batch_size):
         return False
-    raise ValueError(refusal)
+    if is_global_main_process():
+        logger.info(
+            "Keeping the padded multi-row training forward at per_device_train_batch_size=%d instead of packing: %s",
+            args.per_device_train_batch_size,
+            refusal,
+        )
+    return False
 
 
 def _train_row_refusal(model) -> str | None:
@@ -53,12 +53,11 @@ def _train_row_refusal(model) -> str | None:
             varlen_rows=True,
         )
     except ValueError as exc:
-        return f"{exc} Offline GRPO packs every training micro-batch of several rows by default: {_ONE_ROW_REMEDY}."
+        return str(exc)
     if has_live_attention_sinks(model) and attn_impl != "flash_attention_4":
         return (
-            f"Offline GRPO's packed training micro-batch runs attn_implementation={attn_impl!r}, whose varlen call "
-            f"carries no attention sinks, so model_type={model_type!r}'s live sinks would leave every score. Set "
-            f"reset_sinks: true, use flash_attention_4, or {_ONE_ROW_REMEDY}."
+            f"attn_implementation={attn_impl!r}'s varlen call carries no attention sinks, so "
+            f"model_type={model_type!r}'s live sinks would leave every score."
         )
     return None
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Offline GRPO's packed training micro-batch on a CPU model: the scorer that flattens a batch scores and trains each
-row as the padded forward does, the gathered positions come off the collated mask, and the runs that cannot pack are
-decided loudly before the first step."""
+row as the padded forward does, the gathered positions come off the collated mask, and a run whose family cannot pack
+keeps the padded forward with one rank-0 line saying why."""
 
 from types import SimpleNamespace
 
@@ -17,7 +17,7 @@ from halo.trainers.grpo.offline.packed_rows import resolve_packed_train_rows
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from halo.trainers.grpo.packed_forward import build_packed_rows
 from tests.common.length_deal import ragged_round, single_process_accelerator, stacked, tiny_llama
-from tests.common.offline_grpo import ROW_POSITION_FAMILIES
+from tests.common.offline_grpo import ROW_POSITION_FAMILIES, make_offline_tokenizer, offline_grpo_dataset
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, TINY_MOE_FAMILIES, tiny_family_model
 
 _VOCAB = 64
@@ -171,15 +171,32 @@ def test_a_multi_row_batch_packs_and_a_dense_backend_only_warns_about_its_mask(c
     assert "as wide as the whole micro-batch" in caplog.text
 
 
-def test_a_family_whose_dense_rows_cross_documents_refuses_the_multi_row_batch():
+def test_a_family_whose_dense_rows_cross_documents_keeps_the_padded_forward(caplog):
     """gpt-oss builds its mask without position_ids, so a flattened row attends across its documents on a dense
-    backend; FA4 reads them off its varlen set."""
+    backend; FA4 reads them off its varlen set. The packed path is an optimization, so the run goes on padded."""
     model = tiny_family_model(TINY_MOE_FAMILIES["gpt_oss"])
     model.config._attn_implementation = "sdpa"
-    with pytest.raises(ValueError, match="per_device_train_batch_size: 1"):
-        resolve_packed_train_rows(_args(), ParallelismConfig(), model)
+    with caplog.at_level("INFO", logger="halo.trainers.grpo.offline.packed_rows"):
+        assert not resolve_packed_train_rows(_args(), ParallelismConfig(), model)
+    assert "Keeping the padded multi-row training forward" in caplog.text
     model.config._attn_implementation = "flash_attention_4"
     assert resolve_packed_train_rows(_args(), ParallelismConfig(), model)
+
+
+def test_a_dense_leak_family_constructs_with_the_padded_forward(tmp_path, monkeypatch):
+    model = tiny_family_model(TINY_MOE_FAMILIES["gpt_oss"])
+    model.config._attn_implementation = "sdpa"
+    args = _args(output_dir=str(tmp_path), max_prompt_length=16, dataset_num_proc=1, remove_unused_columns=False)
+    monkeypatch.setattr(OfflineGRPOTrainer, "_configure_distributed_modes", lambda self: None)
+    trainer = OfflineGRPOTrainer(
+        model=model,
+        args=args,
+        train_dataset=offline_grpo_dataset(2),
+        processing_class=make_offline_tokenizer(),
+        parallelism_config=ParallelismConfig(),
+    )
+
+    assert not trainer._packs_microbatches
 
 
 @pytest.mark.parametrize("name", ["mistral4", "deepseek_v4"], ids=["position_scaled", "row_indexed"])
