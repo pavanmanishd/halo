@@ -79,6 +79,13 @@ from halo.trainers.grpo.offline.offline_rules import (
 from halo.trainers.grpo.offline.packed_rows import resolve_packed_train_rows
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
+from halo.trainers.grpo.offline.row_graphs import (
+    RowStepGraphMixin,
+    RowStepGraphs,
+    RowStepInputs,
+    dataset_row_lengths,
+    resolve_row_step_graphs,
+)
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
@@ -90,6 +97,7 @@ class OfflineGRPOTrainer(
     GroupedLoaderMixin,
     OfflineGRPOReferenceMixin,
     DistributedTrainerMixin,
+    RowStepGraphMixin,
     Trainer,
 ):
     """Full fine-tuning freezes run-start per-token reference scores in each checkpoint; PEFT scores its base with
@@ -291,6 +299,7 @@ class OfflineGRPOTrainer(
         self._cache_group_ids(train_dataset, eval_dataset)
         self._configure_distributed_modes()
         self._configure_packed_train_rows()
+        self._configure_row_step_graphs(train_dataset)
         self._reject_unreproducible_chunked_head()
         self._verify_full_logits_fit(self._loss_logits_width())
         if self._packs_microbatches:
@@ -326,6 +335,41 @@ class OfflineGRPOTrainer(
                 f"Packed training micro-batches: each rank's {self.args.per_device_train_batch_size}-row batch "
                 f"reaches the backbone as one varlen call."
             )
+
+    def _configure_row_step_graphs(self, train_dataset) -> None:
+        """Replay each one-row training step from a CUDA graph captured at the first step, when the step can be."""
+        if self.args.per_device_train_batch_size != 1:
+            return
+        refusal = resolve_row_step_graphs(self.args, self.model, self.beta, self._packs_microbatches)
+        if refusal is None and not isinstance(train_dataset, datasets.Dataset):
+            refusal = "the training split is not a map-style datasets.Dataset"
+        if refusal is not None:
+            if is_global_main_process():
+                logger.info(f"Keeping the eager one-row training step: {refusal}")
+            return
+        self._row_step_graphs = RowStepGraphs(
+            dataset_row_lengths(train_dataset), self.padding_value, self._live_min_log_prob is not None
+        )
+
+    def _row_step(self, model, inputs: RowStepInputs) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """The graphed step's forward and backward over a right-padded row: causal attention keeps every real token's
+        score, and the mask leaves the prompt and padding out of the loss."""
+        with (
+            self.compute_loss_context_manager(),
+            peft_bf16_autocast(self._peft_has_been_casted_to_bf16, self.accelerator.device),
+        ):
+            logps = self._get_per_token_logps(model, inputs.input_ids, None, inputs.input_ids.size(1) - 1)
+            loss, sample_values = self._policy_loss(
+                logps,
+                inputs.loss_mask,
+                inputs.advantages,
+                inputs.group_sizes,
+                None,
+                inputs.normalizer,
+                inputs.min_log_prob,
+            )
+        self.accelerator.backward(loss)
+        return loss.detach(), {key: value.detach() for key, value in sample_values.items()}
 
     def _warm_packed_train_rows(self) -> None:
         """COLLECTIVE. A two-row packed forward and backward through this trainer's own scorer, so the varlen attention
@@ -405,21 +449,23 @@ class OfflineGRPOTrainer(
             else:
                 with torch.no_grad(), self._reference_policy() as reference:
                     ref_logps = self._get_per_token_logps(reference, input_ids, attention_mask, logits_to_keep)
-        per_token_loss, sample_values = self._token_objective(
-            logps, advantages, ref_logps, self._live_min_log_prob
-        )  # [B, T]
+        loss, sample_values = self._policy_loss(
+            logps, completion_mask, advantages, inputs["group_size"], ref_logps, normalizer, self._live_min_log_prob
+        )
+        self._record_sign_metrics(sample_values, advantages, completion_mask)
+        return loss
 
+    def _policy_loss(self, logps, completion_mask, advantages, group_sizes, ref_logps, normalizer, min_log_prob):
+        per_token_loss, sample_values = self._token_objective(logps, advantages, ref_logps, min_log_prob)
         loss = offline_loss(
             per_token_loss,
             completion_mask,
-            inputs["group_size"],
+            group_sizes,
             loss_type=self.loss_type,
             max_completion_length=self.max_completion_length,
             normalizer=normalizer,
         )
-
-        self._record_sign_metrics(sample_values, advantages, completion_mask)
-        return loss
+        return loss, sample_values
 
     def _compute_cp_loss_inner(self, model, inputs, normalizer=None):
         """Reduce only each logical row's token sums. The scorer shifts the target at every shard boundary; reference

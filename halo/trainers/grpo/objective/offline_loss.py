@@ -18,7 +18,7 @@ PG_FORMULATIONS: tuple[str, ...] = get_args(OfflineGRPOConfig.__annotations__["p
 
 
 def clamp_negative_advantage_logps(
-    token_logps: torch.Tensor, advantages: torch.Tensor, min_log_prob: float | None
+    token_logps: torch.Tensor, advantages: torch.Tensor, min_log_prob: float | torch.Tensor | None
 ) -> torch.Tensor:
     """Floored on negative-advantage rows. Below the floor the clamp passes no gradient, so such a row stops pushing a
     token it already rates that unlikely further toward zero probability."""
