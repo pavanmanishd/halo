@@ -2,6 +2,7 @@
 ``load_from_disk``-only route reads just ``save_to_disk`` directories."""
 
 import json
+import time
 
 import pytest
 from datasets import Dataset
@@ -54,6 +55,43 @@ def test_a_missing_data_file_raises_a_named_error(tmp_path):
     """Fail loud and say which forms are legal: a silent empty dataset trains on nothing."""
     with pytest.raises(FileNotFoundError, match="save_to_disk"):
         load_dataset_from_source(str(tmp_path / "absent.jsonl"))
+
+
+def test_a_parquet_file_is_read_without_a_cache_copy(tmp_path):
+    """The whole bake reads the file once, so the rows must come straight from it and keep its order."""
+    rows = [{"text": f"doc {index}"} for index in range(5)]
+    path = tmp_path / "rows.parquet"
+    Dataset.from_list(rows).to_parquet(str(path))
+
+    train = load_dataset_from_source(str(path))["train"]
+
+    assert train["text"] == [row["text"] for row in rows]
+    assert train.split == "train"
+    assert train.cache_files == [], "a direct read writes no datasets cache file to read back"
+
+
+def test_editing_a_parquet_file_at_the_same_path_re_keys_it(tmp_path):
+    """The fingerprint stands in for the rows, so the maps keyed on it must not survive an edit."""
+    path = tmp_path / "rows.parquet"
+    Dataset.from_list([{"text": "before"}]).to_parquet(str(path))
+    before = load_dataset_from_source(str(path))["train"]
+
+    time.sleep(0.01)
+    Dataset.from_list([{"text": "after"}]).to_parquet(str(path))
+    after = load_dataset_from_source(str(path))["train"]
+
+    assert after["text"] == ["after"]
+    assert after._fingerprint != before._fingerprint
+
+
+def test_a_parquet_glob_still_reads_every_matched_file(tmp_path):
+    """A glob names several files, which only ``load_dataset`` expands; it must not take the single-file read."""
+    for index in range(2):
+        Dataset.from_list([{"text": str(index)}]).to_parquet(str(tmp_path / f"part-{index}.parquet"))
+
+    train = load_dataset_from_source(str(tmp_path / "*.parquet"))["train"]
+
+    assert sorted(train["text"]) == ["0", "1"]
 
 
 if __name__ == "__main__":

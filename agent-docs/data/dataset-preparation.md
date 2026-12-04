@@ -14,6 +14,10 @@ The pipeline loads the input from S3, the HuggingFace Hub or a local path and to
 processor. It then optionally packs the rows (text SFT only) and shards them Megatron-LM style, and saves the result
 to S3, the Hub or a local path.
 
+A lone local parquet file is read straight into Arrow rather than through the datasets builder, which copies every
+row into `HF_DATASETS_CACHE` first; the file's size and mtime key the fingerprint the maps read, so an edit at the
+same path re-keys them.
+
 > [!WARNING]
 > **`--max_length` must equal the training config's `max_length` exactly**
 >
