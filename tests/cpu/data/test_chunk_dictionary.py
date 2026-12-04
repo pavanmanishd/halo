@@ -3,11 +3,14 @@ every track tokenizer, and the load-time probe refuses a cut set the tokenizer d
 
 import copy
 import functools
+import logging
 
 import pytest
 from tokenizers import AddedToken, normalizers
 
+from halo.data.pipeline import chunk_dictionary
 from halo.data.pipeline.chunk_dictionary import (
+    _find_separator,
     encode_by_chunk_dictionary,
     find_chunk_dictionary_mismatch,
     resolve_chunk_dictionary_encoder,
@@ -105,6 +108,44 @@ def test_an_added_token_holding_whitespace_is_refused():
     tokenizer = copy.deepcopy(_tokenizer(QWEN3_0_6B))
     tokenizer.add_tokens([AddedToken("two words", normalized=False)])
     assert resolve_chunk_dictionary_encoder(tokenizer) is None
+
+
+def test_a_single_word_separator_cannot_join_chunks():
+    """A ``single_word`` token only splits beside a non-word character, and a join puts it against whatever the chunk
+    ends with; the backend then leaves it inside a token and the join's segment count stops matching."""
+    tokenizer = copy.deepcopy(_tokenizer(QWEN3_0_6B))
+    backend = tokenizer.backend_tokenizer
+    added = backend.get_added_tokens_decoder()
+    backend.add_tokens(
+        [
+            AddedToken(
+                token.content,
+                single_word=True,
+                lstrip=token.lstrip,
+                rstrip=token.rstrip,
+                normalized=token.normalized,
+                special=token.special,
+            )
+            for token in added.values()
+        ]
+    )
+
+    assert _find_separator(backend) is None
+    assert resolve_chunk_dictionary_encoder(tokenizer) is None
+
+
+def test_a_probe_that_cannot_split_its_separator_falls_back(monkeypatch, caplog):
+    """A join the backend no longer splits raises; resolving an encoder is a probe, so it must answer None rather than
+    take the whole bake down with it."""
+    tokenizer = _tokenizer(QWEN3_0_6B)
+
+    def raise_on_join(*args, **kwargs):
+        raise RuntimeError("Joining 3 chunks with '<|endoftext|>' split them into 2 segments")
+
+    monkeypatch.setattr(chunk_dictionary, "find_chunk_dictionary_mismatch", raise_on_join)
+    with caplog.at_level(logging.WARNING, logger=chunk_dictionary.__name__):
+        assert resolve_chunk_dictionary_encoder(tokenizer) is None
+    assert "cannot split" in caplog.text
 
 
 def test_a_normalizer_outside_the_allowlist_is_refused():

@@ -253,6 +253,14 @@ def test_invalid_mode_rejected_by_the_config():
         PreprocessingConfig(model_name_or_path="m", mode="txt")
 
 
+def test_a_zero_max_length_is_rejected_by_the_config():
+    """A budget of 0 leaves the batch encoder a negative cap, which the per-row path never had to survive."""
+    with pytest.raises(ValueError, match="max_length=0 is invalid"):
+        PreprocessingConfig(model_name_or_path="m", mode="text", max_length=0)
+    with pytest.raises(ValueError, match="max_length=-4 is invalid"):
+        PreprocessingConfig(model_name_or_path="m", max_length=-4)
+
+
 def test_mode_inapplicable_knobs_rejected_both_directions():
     """A knob set outside the mode that consumes it is silently ignored. Applicability is declared on the fields, so
     this covers new knobs."""

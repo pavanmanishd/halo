@@ -2,7 +2,7 @@
 text corpus."""
 
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from itertools import chain
 from typing import Any
 
@@ -34,6 +34,13 @@ _TEXT_RENDER_KNOBS = (
     "interleaved_thinking",
     *TEMPLATE_COLUMN_KNOBS,
 )
+
+# Documents an encode hands the per-text fallback at a time: it builds a Python id list per document, and a batch's
+# worth at once is hundreds of megabytes at 4096 documents.
+_FALLBACK_ROWS = 256
+
+# Rows the cap and EOS pass holds at a time, bounding its index temporaries.
+_CAP_ROWS = 256
 
 
 def text_render_kwargs(args) -> dict[str, Any]:
@@ -161,19 +168,46 @@ def build_chat_row_processor(
 def _capped_ids(
     lengths: np.ndarray, values: np.ndarray, cap: int | None, eos_id: int | None
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Concatenated rows of ``lengths`` ids cut to ``cap`` each, then closed by ``eos_id``."""
-    if cap is not None and len(lengths) and lengths.max() > cap:
-        within = np.arange(len(values)) - np.repeat(np.cumsum(lengths) - lengths, lengths)
-        values = values[within < cap]
-        lengths = np.minimum(lengths, cap)
-    if eos_id is None:
-        return lengths, values
-    lengths = lengths + 1
-    closed = np.full(int(lengths.sum()), eos_id, dtype=np.int32)
-    body = np.ones(len(closed), dtype=bool)
-    body[np.cumsum(lengths) - 1] = False
-    closed[body] = values
-    return lengths, closed
+    """Concatenated rows of ``lengths`` ids cut to ``cap`` each, then closed by ``eos_id``, in sub-batches so the
+    index temporaries stay small however many tokens the batch holds."""
+    starts = np.cumsum(lengths) - lengths
+    closed_lengths = np.minimum(lengths, cap) if cap is not None else lengths
+    closed_lengths = closed_lengths + 1 if eos_id is not None else closed_lengths
+    closed = np.empty(int(closed_lengths.sum()), dtype=np.int32)
+    written = 0
+    for row in range(0, len(lengths), _CAP_ROWS):
+        first, last = row, min(row + _CAP_ROWS, len(lengths))
+        row_lengths = lengths[first:last]
+        kept = values[starts[first] : starts[last - 1] + row_lengths[-1]]
+        if cap is not None and row_lengths.max() > cap:
+            within = np.arange(len(kept), dtype=np.int32) - np.repeat(
+                np.cumsum(row_lengths, dtype=np.int32) - row_lengths, row_lengths
+            )
+            kept = kept[within < cap]
+        if eos_id is not None:
+            row_closed_lengths = closed_lengths[first:last]
+            terminators = np.full(int(row_closed_lengths.sum()), eos_id, dtype=np.int32)
+            body = np.ones(len(terminators), dtype=bool)
+            body[np.cumsum(row_closed_lengths) - 1] = False
+            terminators[body] = kept
+            kept = terminators
+        closed[written : written + len(kept)] = kept
+        written += len(kept)
+    return closed_lengths, closed
+
+
+def _fallback_ids(tokenizer: PreTrainedTokenizer, texts: Sequence[str]) -> tuple[np.ndarray, np.ndarray]:
+    """Each text's id count and the batch's ids, from the plain text encoder in document sub-batches: its id lists are
+    Python ints, which a whole batch's worth at once would hold for the length of the encode."""
+    lengths = np.zeros(len(texts), dtype=np.int64)
+    parts = []
+    for start in range(0, len(texts), _FALLBACK_ROWS):
+        rows = tokenize_text_batch(tokenizer, texts[start : start + _FALLBACK_ROWS])
+        sub_lengths = lengths[start : start + len(rows)]
+        sub_lengths[:] = np.fromiter(map(len, rows), dtype=np.int64, count=len(rows))
+        # One conversion per sub-batch: assigning row by row makes numpy build a temporary per row.
+        parts.append(np.fromiter(chain.from_iterable(rows), dtype=np.int32, count=int(sub_lengths.sum())))
+    return lengths, np.concatenate(parts) if parts else np.zeros(0, dtype=np.int32)
 
 
 def build_text_batch_processor(
@@ -200,10 +234,7 @@ def build_text_batch_processor(
     encode_by_chunks = None if encode_bulk is not None else resolve_chunk_dictionary_encoder(tokenizer)
 
     def process_batch(batch: dict[str, list[Any]]) -> pa.Table:
-        texts = batch.get(text_field)
-        if texts is None:
-            # A wrong ``text_field`` marks every row rejected, as the per-row map did, so the split's error names it.
-            texts = [None] * len(next(iter(batch.values())))
+        texts = batch[text_field]
         positions, kept_texts = [], []
         for position, text in enumerate(texts):
             if isinstance(text, str) and text:
@@ -215,10 +246,7 @@ def build_text_batch_processor(
         elif encode_by_chunks is not None:
             kept_lengths, values = encode_by_chunks(tokenizer, kept_texts)
         else:
-            rows = tokenize_text_batch(tokenizer, kept_texts)
-            kept_lengths = np.fromiter(map(len, rows), dtype=np.int64, count=len(rows))
-            # One conversion for the whole batch: assigning row by row makes numpy build a temporary per row.
-            values = np.fromiter(chain.from_iterable(rows), dtype=np.int32, count=int(kept_lengths.sum()))
+            kept_lengths, values = _fallback_ids(tokenizer, kept_texts)
         kept_lengths, values = _capped_ids(
             kept_lengths, values, cap if truncate else None, eos_id if add_eos else None
         )

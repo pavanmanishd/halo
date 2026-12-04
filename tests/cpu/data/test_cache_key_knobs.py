@@ -3,14 +3,17 @@
 variables and reach the file name only through ``_closure_fingerprint``. A knob invisible to the key makes two
 distinct runs silently share stale tokens."""
 
-import logging
+import copy
 
 import pytest
 from datasets import Dataset
+from tokenizers import normalizers
 
-from halo.data.pipeline import map_cache_key
-from halo.data.pipeline.map_cache_key import _closure_fingerprint, map_cache_file_name
+from halo.data.pipeline.coordinated_map import scratch_dataset_maps
+from halo.data.pipeline.map_cache_key import _closure_fingerprint, kwargs_fingerprint, map_cache_file_name
 from halo.data.pipeline.text_rows import build_chat_row_processor
+from tests.common.models import QWEN3_0_6B
+from tests.common.tokenizers import load_cached_tokenizer
 
 
 class _MockTokenizer:
@@ -106,28 +109,24 @@ def test_irrelevant_captured_object_does_not_change_cache_name():
     )
 
 
-def test_a_scratch_map_key_skips_the_tokenizer_content_hash(monkeypatch, caplog):
-    """A map under scratch_dataset_maps writes into a directory the run discards, so its name must not parse a large
-    tokenizer's serialized state; with caching on, the hash is still attempted."""
+def test_a_scratch_map_name_skips_the_tokenizer_content_hash(tmp_path):
+    """A map under scratch_dataset_maps writes into a directory the run discards, so its name may skip the content hash
+    and still tell two tokenizers of one path apart outside it; the skip must end with the block."""
+    first = load_cached_tokenizer(QWEN3_0_6B)
+    second = copy.deepcopy(first)
+    second.backend_tokenizer.normalizer = normalizers.Lowercase()
+    assert len(first) == len(second), "the fixture must differ in content alone"
 
-    class _Backend:
-        def to_str(self):
-            raise AssertionError("a scratch map parsed the tokenizer's serialized state")
+    reusable = (kwargs_fingerprint({"tokenizer": first}), kwargs_fingerprint({"tokenizer": second}))
+    assert reusable[0] != reusable[1], "a reusable map stopped separating two tokenizers of one path"
 
-    class _Tokenizer:
-        name_or_path = "org/mock-model"
-        vocab_size = 32000
-        backend_tokenizer = _Backend()
+    with scratch_dataset_maps(str(tmp_path / "scratch")):
+        scratch = (kwargs_fingerprint({"tokenizer": first}), kwargs_fingerprint({"tokenizer": second}))
+    assert scratch[0] == scratch[1], "a scratch map name still parsed the tokenizer's serialized state"
 
-    monkeypatch.setattr(map_cache_key.datasets, "is_caching_enabled", lambda: False)
-    with caplog.at_level(logging.WARNING, logger=map_cache_key.__name__):
-        assert map_cache_key._tokenizer_content_sig(_Tokenizer()) is None
-    assert "cannot hash" not in caplog.text, "a scratch map still read the tokenizer's serialized state"
-
-    monkeypatch.setattr(map_cache_key.datasets, "is_caching_enabled", lambda: True)
-    with caplog.at_level(logging.WARNING, logger=map_cache_key.__name__):
-        assert map_cache_key._tokenizer_content_sig(_Tokenizer()) is None
-    assert "cannot hash" in caplog.text, "a reusable map stopped hashing the tokenizer's content"
+    assert (kwargs_fingerprint({"tokenizer": first}), kwargs_fingerprint({"tokenizer": second})) == reusable, (
+        "the content hash stayed off after the scratch block"
+    )
 
 
 if __name__ == "__main__":

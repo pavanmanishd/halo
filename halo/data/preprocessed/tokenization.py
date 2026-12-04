@@ -2,7 +2,6 @@
 
 import functools
 import logging
-from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -129,17 +128,14 @@ def _drop_rejected_rows(
     stage: str,
     cause: str,
     context: str,
-    filter_fn: Callable = is_valid_example,
-    filter_kwargs: dict[str, Any] | None = None,
 ) -> Dataset:
     """A split whose map marked rows dropped, filtered down to the ones it kept."""
     original_len = len(tokenized)
     tokenized = coordinated_filter(
         tokenized,
-        filter_fn,
+        is_valid_example,
         desc=f"filtering {split_name}",
         num_proc=resolve_map_num_proc(config.num_proc),
-        **(filter_kwargs or {}),
     )
     filtered_len = len(tokenized)
 

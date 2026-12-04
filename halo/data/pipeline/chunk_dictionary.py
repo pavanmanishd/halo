@@ -109,7 +109,8 @@ def _overlaps(separator: str, other: str) -> bool:
 def _find_separator(backend: Any) -> tuple[str, int] | None:
     """A special token the backend splits text on before anything else runs, so each chunk between two of them encodes
     exactly as it would alone; None when every special token could merge into a neighbouring match or is the id an
-    unknown character encodes to."""
+    unknown character encodes to. A ``single_word`` token only splits beside a non-word character, which a join cannot
+    promise, so it never separates chunks."""
     added = backend.get_added_tokens_decoder()
     contents = [token.content for token in added.values()]
     unknown = getattr(backend.model, "unk_token", None)
@@ -118,6 +119,7 @@ def _find_separator(backend: Any) -> tuple[str, int] | None:
             (token.content, token_id)
             for token_id, token in added.items()
             if token.special
+            and not token.single_word
             and not token.normalized
             and token.content.isascii()
             and token.content != unknown
@@ -258,7 +260,15 @@ def resolve_chunk_dictionary_encoder(
         cut_pairs=_cut_pairs(backend, normalizers, pre_tokenizers),
         separator=separator,
     )
-    mismatch = find_chunk_dictionary_mismatch(tokenizer, encoder)
+    try:
+        mismatch = find_chunk_dictionary_mismatch(tokenizer, encoder)
+    except RuntimeError as exc:
+        logger.warning(
+            "The chunk dictionary cannot split %s's text on its separator (%s); raw-text batches encode without it.",
+            tokenizer.name_or_path,
+            exc,
+        )
+        return None
     if mismatch is not None:
         logger.warning(
             "The chunk dictionary diverges from %s's batch encoder on %r; raw-text batches encode without it.",

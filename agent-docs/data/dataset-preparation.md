@@ -92,13 +92,14 @@ call: one Rust encode per batch into numpy buffers, with the Rust handle built o
 copy-on-write by the fork, and every call sequential so a child never reaches the parent's thread pool. Every batch's
 first and last documents and an evenly spaced sample of the rest are re-checked against the HF batch encoder, so a
 divergence anywhere in the corpus returns the worker to HF for the rest of the bake. Otherwise,
-where the tokenizer admits it, the call goes through a chunk dictionary
+where the tokenizer admits it and gigatoken is not in play, the call goes through a chunk dictionary
 (`halo/data/pipeline/chunk_dictionary.py`): each document is cut before a space that follows a printable ASCII
 character and after a newline that precedes an ASCII letter or digit, where every allowlisted pre-tokenizer splits,
 except at a pair some vocabulary token spans (Gemma 4 keeps `>` and the space after it together). The batch's
 distinct chunks are encoded in one call, joined by a special token the backend splits on first, and each document's
 ids are gathered back from its chunks', identical to encoding it alone. A batch holds 4096 documents: a bigger batch
-repeats fewer chunks, a smaller one lets a worker write a batch while it encodes the next. At load a probe corpus
+repeats fewer chunks, and a smaller one keeps a batch's ids and index temporaries small, since a worker encodes its
+batches one after another. At load a probe corpus
 (every cut pair in four contexts, whitespace runs, non-ASCII text, every added token mid-text) must encode the same
 both ways. A non-BPE model, a normalizer other than
 NFC or a space replacement, a pre-tokenizer other than an isolating regex split or a plain ByteLevel, an added token
