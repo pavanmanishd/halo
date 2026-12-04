@@ -27,10 +27,12 @@ encoder behind the `hf` backend, and the bake's tokenizer and input loads overla
 
 ## Result
 
-Not measured on this commit yet, so the manifest's block stays empty. Numbers go in only from `compare.py report` of
-the run on this commit, and the first two points are queued: `inkling2-mini-sft-lora-1gpu` on one H200 at 1,024 and
-4,096 tokens, base f08583f6 and this branch in the same job, 3 interleaved repeats a side. The tokenization row
-`inkling2-small-tokenization-cpu16` is queued beside it on 16 pinned CPUs.
+`inkling2-mini-sft-lora-1gpu` on one H200, base f08583f6 and this branch's code in the same job, 3 interleaved
+repeats a side: tokens per second per GPU go from 2397.6 to 2938.5 over the 9 points both sides fit, a gain of
+1.2256. Every point is outside noise and every check passed on every repeat: finite_loss, batch_digests, order,
+data, step1_loss, loss_band, loss_mean. Peak memory is the same on both sides at every point. At 32,768 tokens
+neither side fits one row on the card. The manifest holds the full block as `compare.py report` printed it, with
+each point.
 
 ## How to reproduce
 
@@ -55,10 +57,10 @@ each with its own `--root`: the last line of both holds the same `batch_digests_
 
 ## Limits
 
-The row's first two points, 1,024 and 4,096 tokens on Inkling-2-Mini LoRA on one H200, are what the queued run
-covers; the rest of the sweep is not measured yet. The L2-clip kernels serve the
-release's three head-norm classes; the softcapped combine reads its two bounds off the release's activation modules
-and refuses a module that does not carry them.
+The gain is smallest at batch 1 on short rows: 1,024 and 2,048 tokens at batch 1 gain about 10%, where the larger
+points gain 24 to 27%. At 32,768 tokens neither the base nor this branch fits a row on one H200, so that length is
+not measured. The L2-clip kernels serve the release's three head-norm classes; the softcapped combine reads its two
+bounds off the release's activation modules and refuses a module that does not carry them.
 
 ## Acknowledgment
 
