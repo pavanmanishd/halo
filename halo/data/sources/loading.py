@@ -5,6 +5,7 @@ import os
 import pickle
 from collections.abc import Mapping
 
+import pyarrow.parquet as pq
 from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
 
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
@@ -58,6 +59,16 @@ _DEFAULT_DATA_SEED = 42
 _UNDECLARED = object()
 
 
+def _load_parquet_file(path: str) -> DatasetDict:
+    """A lone local parquet file read straight into Arrow. ``load_dataset`` writes every row into a cache file of its
+    own first, which a reader that opens the file once pays to write and again to read back. The file's size and mtime
+    key the fingerprint, so an edit at the same path re-keys every map that reads it."""
+    table = pq.read_table(path)
+    stat = os.stat(path)
+    fingerprint = hashlib.md5(f"{os.path.abspath(path)}:{stat.st_size}:{stat.st_mtime_ns}".encode()).hexdigest()
+    return DatasetDict({"train": Dataset(table, split="train", fingerprint=fingerprint)})
+
+
 def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
     """S3 URI, Hub (``id:config`` suffix) or local path, auto-detected."""
     source_type, _bucket, key = parse_dataset_source(path)
@@ -90,6 +101,8 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
         if is_global_main_process():
             logger.info(f"Loading dataset from local {'file' if builder else 'path'}: {key}")
         try:
+            if builder == "parquet" and os.path.isfile(key):
+                return _load_parquet_file(key)
             if builder is not None:
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)

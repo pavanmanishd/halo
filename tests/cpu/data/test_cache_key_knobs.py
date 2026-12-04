@@ -3,11 +3,17 @@
 variables and reach the file name only through ``_closure_fingerprint``. A knob invisible to the key makes two
 distinct runs silently share stale tokens."""
 
+import copy
+
 import pytest
 from datasets import Dataset
+from tokenizers import normalizers
 
-from halo.data.pipeline.map_cache_key import _closure_fingerprint, map_cache_file_name
+from halo.data.pipeline.coordinated_map import scratch_dataset_maps
+from halo.data.pipeline.map_cache_key import _closure_fingerprint, kwargs_fingerprint, map_cache_file_name
 from halo.data.pipeline.text_rows import build_chat_row_processor
+from tests.common.models import QWEN3_0_6B
+from tests.common.tokenizers import load_cached_tokenizer
 
 
 class _MockTokenizer:
@@ -100,6 +106,26 @@ def test_irrelevant_captured_object_does_not_change_cache_name():
     )
     assert fp_a != _closure_fingerprint(make(4096, {"input_ids": None})), (
         "the control is inert: the fingerprint ignored the output-affecting scalar too"
+    )
+
+
+def test_a_scratch_map_name_skips_the_tokenizer_content_hash(tmp_path):
+    """A map under scratch_dataset_maps writes into a directory the run discards, so its name may skip the content hash
+    and still tell two tokenizers of one path apart outside it; the skip must end with the block."""
+    first = load_cached_tokenizer(QWEN3_0_6B)
+    second = copy.deepcopy(first)
+    second.backend_tokenizer.normalizer = normalizers.Lowercase()
+    assert len(first) == len(second), "the fixture must differ in content alone"
+
+    reusable = (kwargs_fingerprint({"tokenizer": first}), kwargs_fingerprint({"tokenizer": second}))
+    assert reusable[0] != reusable[1], "a reusable map stopped separating two tokenizers of one path"
+
+    with scratch_dataset_maps(str(tmp_path / "scratch")):
+        scratch = (kwargs_fingerprint({"tokenizer": first}), kwargs_fingerprint({"tokenizer": second}))
+    assert scratch[0] == scratch[1], "a scratch map name still parsed the tokenizer's serialized state"
+
+    assert (kwargs_fingerprint({"tokenizer": first}), kwargs_fingerprint({"tokenizer": second})) == reusable, (
+        "the content hash stayed off after the scratch block"
     )
 
 

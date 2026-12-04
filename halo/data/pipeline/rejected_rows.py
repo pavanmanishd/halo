@@ -15,6 +15,9 @@ _HIGH_REJECTION_WARN_FRACTION = 0.5
 # The fields of a content part that hold what a template writes as text.
 _PART_TEXT_FIELDS = ("text", "thinking")
 
+# The boolean column the text batch encoder marks a dropped document with, so dropping it reads one scalar per row.
+REJECTION_MARKER = "rejected"
+
 
 def build_rejection_row(tokenizer=None, **tokenizer_kwargs) -> dict[str, list]:
     """The typed row a tokenizing map emits for a dropped row, each column a one-element list of the real type. Never

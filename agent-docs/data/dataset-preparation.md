@@ -14,6 +14,10 @@ The pipeline loads the input from S3, the HuggingFace Hub or a local path and to
 processor. It then optionally packs the rows (text SFT only) and shards them Megatron-LM style, and saves the result
 to S3, the Hub or a local path.
 
+A lone local parquet file is read straight into Arrow rather than through the datasets builder, which copies every
+row into `HF_DATASETS_CACHE` first; the file's size and mtime key the fingerprint the maps read, so an edit at the
+same path re-keys them. The tokenizer is loaded once per process, so a bake that loads it again reuses that instance.
+
 > [!WARNING]
 > **`--max_length` must equal the training config's `max_length` exactly**
 >
@@ -77,12 +81,46 @@ Over-length rows are dropped in `chat` and `--is_vlm` mode. `--mode text` instea
 truncates each document to `--max_length` (reserving the last slot for the appended EOS), unless
 `--pack_sequences` is set.
 
+`--mode text` encodes documents in batches of 4096 in one tokenizer call, through contiguous spans of about equal
+UTF-8 bytes, two per worker so a worker that draws short content takes another span instead of idling
+(`halo/data/pipeline/text_encode.py`). The forked workers inherit the tokenizer and the memory-mapped text column
+instead of unpickling either; each writes one Arrow file of its span's `input_ids`, and the load rank maps the files
+back in order, so the rows match a map at any worker count with no map shards, per-shard copies or concatenation. A blank or non-string document is dropped inside the worker that meets it. With the
+`gigatoken` extra installed, a tokenizer whose Rust encoder reproduces the HF one at startup, every special and added
+token included, takes gigatoken's bulk
+call: one Rust encode per batch into numpy buffers, with the Rust handle built on a thread as soon as the tokenizer
+loads, read straight from the tokenizer's own `tokenizer.json` where the directory holds one, and then inherited
+copy-on-write by the fork, and every call sequential so a child never reaches the parent's thread pool. Every batch's
+first and last documents and an evenly spaced sample of the rest are re-checked against the HF batch encoder, so a
+divergence anywhere in the corpus returns the worker to HF for the rest of the bake. Otherwise,
+where the tokenizer admits it and gigatoken is not in play, the call goes through a chunk dictionary
+(`halo/data/pipeline/chunk_dictionary.py`): each document is cut before a space that follows a printable ASCII
+character and after a newline that precedes an ASCII letter or digit, where every allowlisted pre-tokenizer splits,
+except at a pair some vocabulary token spans (Gemma 4 keeps `>` and the space after it together). The batch's
+distinct chunks are encoded in one call, joined by a special token the backend splits on first, and each document's
+ids are gathered back from its chunks', identical to encoding it alone. A batch holds 4096 documents: a bigger batch
+repeats fewer chunks, and a smaller one keeps a batch's ids and index temporaries small, since a worker encodes its
+batches one after another. At load a probe corpus
+(every cut pair in four contexts, whitespace runs, non-ASCII text, every added token mid-text) must encode the same
+both ways. A non-BPE model, a normalizer other than
+NFC or a space replacement, a pre-tokenizer other than an isolating regex split or a plain ByteLevel, an added token
+that holds or strips whitespace, or a failed probe keeps the plain call. GPT-OSS, Inkling 2, Mistral Small 4,
+Nemotron 3.5, Qwen3 and Gemma 4 all take the dictionary.
+
+Packed text rows carry `input_ids` and `seq_lengths` alone: no
+`attention_mask` is built for a column the packing step would remove. The worker drops each rejected document from
+its span's file, so no filter pass reads the ids; the parent logs the count and raises if every row was dropped.
+
 If dropping empties a split the script raises and names the usual cause: a wrong
 `--conversation_field`, or an `--assistant_message_template` that does not match the rendered
 assistant turn. The same two causes are caught again after the label bake, where a probe of the first
 and last 64 rows raises when every label is `-100`.
 
-`--tokenizer_backend gigatoken`, from the optional extra `halo[gigatoken]`, encodes text to ids with the [gigatoken](https://github.com/marcelroed/gigatoken) Rust encoder, while chat templating and decoding stay on the model's tokenizer (`halo/model_loading/tokenizer_backend.py`). Tokenization ran about 6× faster on UltraChat 200K with Qwen3-0.6B. Token IDs are verified against the HF tokenizer at startup, and any divergence raises. VLM mode swaps the processor's inner tokenizer the same way, but image processing dominates there, so the gain is small. Training takes the same choice through its own `tokenizer_backend` field ([Configuration Reference](../reference/configuration-reference.md#commonscriptarguments)).
+A bake reads its tokenizer and its input dataset at the same time, on two threads: neither load needs the other and
+neither uses more than one core, so the bake waits for the longer one instead of their sum. A text bake also starts the
+gigatoken handle here (below), so its build overlaps the input read rather than the first encode.
+
+`--tokenizer_backend gigatoken`, from the optional extra `halo[gigatoken]`, encodes text to ids with the [gigatoken](https://github.com/marcelroed/gigatoken) Rust encoder, while chat templating and decoding stay on the model's tokenizer (`halo/model_loading/tokenizer_backend.py`). Tokenization ran about 6× faster on UltraChat 200K with Qwen3-0.6B. Token IDs are verified against the HF tokenizer at startup, and any divergence raises. A `--mode text` bake takes the encoder's bulk batch call even with the default `hf` backend once the installed extra reproduces the tokenizer on those probes, and each span worker re-checks its first batch's leading documents against the HF batch encoder, returning to it for good on a mismatch. VLM mode swaps the processor's inner tokenizer the same way, but image processing dominates there, so the gain is small. Training takes the same choice through its own `tokenizer_backend` field ([Configuration Reference](../reference/configuration-reference.md#commonscriptarguments)).
 
 With `--train_on_completions_only` the completion-only `labels` are baked into the saved dataset under the span policy the artifact's own runtime collator applies (`mask_batch_to_completion_spans`): marker tokens trained, each turn's terminator bounded by the next marker start and the next turn of another role, and a span restarting after a block the template writes into the model's own turn (Gemma 4's tool reply, [Collators](collators.md#eos-pad-and-the-response-template)).
 
@@ -187,7 +225,7 @@ artifact would carry `is_vlm: true` over rows holding no pixels, which training 
 | `--min_pixels` / `--max_pixels` | `None` | VLM image pixel bounds; refused without `--is_vlm` and on a processor that does not resize by pixel count (Gemma 4) |
 | `--num_shards` | `1` | `1` writes an unsharded dataset that trains at any data-parallel size. Above `1` see [Sharded loading](#sharded-loading) |
 | `--num_proc` | `HALO_DATASET_NUM_PROC` | Processes for dataset map. With neither set, every CPU the process may use but two, since the tool runs alone ([`HALO_DATASET_NUM_PROC`](../reference/configuration-reference.md#environment-variables)) |
-| `--tokenizer_backend` | `hf` | `hf` = the model's tokenizer; `gigatoken` = Rust bulk encoder (see above) |
+| `--tokenizer_backend` | `hf` | `hf` = the model's tokenizer; `gigatoken` = Rust encoder. A text bake uses the Rust bulk encoder under either value once the installed extra verifies (see above) |
 | `--test_size` | `None` | Test split fraction (e.g. `0.01`), cut from `train` at a fixed seed; the split's index files go to `HF_DATASETS_CACHE`, so a read-only input works. Refused when the input already carries a `test`/`validation` split — point `--input` at the train split alone. Without it (and without a `test` or `validation` split in the input) the output is train-only: an unsharded one trains with the first 100 train rows warned in as a placeholder test split, and `--num_shards` above `1` is refused before tokenization, since training rejects a sharded dataset with no test split |
 | `--pad_token` / `--eos_token` / `--bos_token` | `None` | Override pad / EOS / BOS token. Recorded in `metadata.json` and re-checked at training time |
 | `--chat_template` | `None` | Override chat template (Jinja2 string, or a path to a `.jinja`/`.jinja2`/`.j2` file), applied whatever template the tokenizer ships. The resolved text is recorded and re-checked; training applies it over a shipped template only with `force_chat_template: true` |
@@ -265,17 +303,19 @@ A second run to an output exits before the input loads while another bakes it wi
 (the lock sits beside the scratch directory). Bakes of one output from hosts with different caches are not
 serialized.
 
-Each tokenize, filter, label and pack step writes a full copy of the corpus. The tool writes them to a
-scratch directory under `HF_DATASETS_CACHE`, removed when the bake ends, so peak disk there is those
-copies, plus the baked dataset for an S3 or Hub output. The directory is named after `--output`, so a rerun to the same
-output first removes the copies a killed bake left there. Completion-only labels are stored at the integer
-width of `input_ids` (`int32`).
+Each chat or VLM tokenize and label map writes a full copy of the corpus, and a filter writes one index per
+kept row. The text tokenize and the pack each write their rows once, one Arrow file per span. The tool writes them
+to a scratch directory under `HF_DATASETS_CACHE`, removed when the bake
+ends, so peak disk there is those copies, plus the baked dataset for an S3 or Hub output. The directory
+is named after `--output`, so a rerun to the same output first removes the copies a killed bake left
+there. Completion-only labels are stored at the integer width of `input_ids` (`int32`).
 
 A map's callable is pickled once per map, not per worker task (`_PickledOnceCallable`,
 `halo/data/pipeline/coordinated_map.py`), so a 190-worker bake of `HuggingFaceH4/ultrachat_200k` takes 69 s as chat
-rows and 50 s as packed text.
+rows and 50 s as packed text. The text tokenize and the pack pickle nothing: their span workers inherit the corpus.
 
-The pack runs on the `--num_proc` workers too. TRL packs each 1000-row batch on its own, so every worker
+The pack runs on the `--num_proc` forked workers too, one contiguous run of whole 1000-row batches each, and each
+writes one Arrow file the load rank maps back in order. TRL packs each 1000-row batch on its own, so every worker
 packs whole batches and the artifact holds the same rows at any worker count. Packed rows store no
 `attention_mask` (the packing collator builds its own and drops it), so a packed full-sequence text artifact
 holds `input_ids` and `seq_lengths` alone, about 4 bytes per token.
