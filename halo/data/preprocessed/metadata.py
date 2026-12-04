@@ -180,6 +180,8 @@ class PreprocessingConfig:
         modes, strategies = get_args(_PreprocessingMode), get_args(_PackingStrategy)
         if self.mode not in modes:
             raise ValueError(f"Invalid preprocessing mode '{self.mode}'. Expected one of {list(modes)}.")
+        if self.max_length < 1:
+            raise ValueError(f"max_length={self.max_length} is invalid: a row's token budget is at least 1.")
         if self.pack_sequences and self.packing_strategy not in strategies:
             raise ValueError(
                 f"Invalid packing_strategy '{self.packing_strategy}'. TRL pack_dataset only accepts {list(strategies)}."

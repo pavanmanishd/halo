@@ -3,6 +3,7 @@ rank-stable identity, the render-library versions and, for a map that types ``Js
 source. The source fold follows bare-name globals only, so a helper reached as an attribute or a method drops out of
 the key and editing it would serve stale rows."""
 
+import contextlib
 import functools
 import hashlib
 import importlib.metadata
@@ -40,6 +41,11 @@ _SCALAR_TYPES = (str, int, float, bool, type(None))
 # Per-call state a fast tokenizer's serialized backend carries (any call with ``truncation=``/``padding=``
 # rewrites it): hashed, it would key on the last call and split the writer rank from its peers.
 _MUTABLE_BACKEND_STATE_KEYS = ("padding", "truncation")
+
+_JSON_VALUES = json.JSONDecoder()
+
+# Set inside :func:`scratch_map_names`.
+_scratch_names = False
 
 _unfingerprintable_warned: set[tuple[str, str]] = set()
 
@@ -84,17 +90,42 @@ def _template_sig(chat_template: Any) -> str | None:
     return None
 
 
+@contextlib.contextmanager
+def scratch_map_names():
+    """Map names inside the block key into a directory the run discards, so they skip the tokenizer content hash: no
+    later run can reach the name, and the identity's path, vocab and specials still separate tokenizers within it."""
+    global _scratch_names
+    held, _scratch_names = _scratch_names, True
+    try:
+        yield
+    finally:
+        _scratch_names = held
+
+
+def _backend_content_bytes(backend: Any) -> bytes:
+    """A fast backend's serialization with the two per-call keys nulled: a call rewrites them, so hashing them would
+    key on whichever call ran last rather than on the tokenizer's content."""
+    raw = backend.to_str()
+    head_end = raw.find('"added_tokens"')
+    for key in _MUTABLE_BACKEND_STATE_KEYS:
+        marker = f'"{key}":'
+        start = raw.index(marker, 0, head_end) + len(marker)
+        _, end = _JSON_VALUES.raw_decode(raw, start)
+        raw = f"{raw[:start]}null{raw[end:]}"
+    return raw.encode()
+
+
 def _tokenizer_content_sig(val: Any) -> str | None:
-    """Content hash of what a tokenizer does to text: its fast backend's state minus the per-call keys, else its
-    vocab. ``None`` when neither is readable, warned once per type when reading raised: the ``name_or_path``
-    fallback then misses the cache on every resume leg and reuses it across a same-path content change."""
+    """Content hash of what a tokenizer does to text: its fast backend's own serialization, else its vocab. ``None``
+    when neither is readable, warned once per type when reading raised: the ``name_or_path`` fallback then misses the
+    cache on every resume leg and reuses it across a same-path content change. A map inside
+    :func:`scratch_map_names` skips the hash, its name being unreachable for any later run."""
+    if _scratch_names:
+        return None
     try:
         backend = getattr(val, "backend_tokenizer", None)
         if backend is not None:
-            state = json.loads(backend.to_str())
-            for key in _MUTABLE_BACKEND_STATE_KEYS:
-                state.pop(key, None)
-            return hashlib.md5(json.dumps(state, sort_keys=True).encode()).hexdigest()[:16]
+            return hashlib.md5(_backend_content_bytes(backend)).hexdigest()[:16]
         get_vocab = getattr(val, "get_vocab", None)
         if callable(get_vocab):
             return hashlib.md5(json.dumps(sorted(get_vocab().items())).encode()).hexdigest()[:16]
