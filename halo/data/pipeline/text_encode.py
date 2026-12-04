@@ -78,7 +78,9 @@ def coordinated_text_encode(
     if not len(dataset) or text_field not in dataset.column_names:
         return Dataset.from_dict({})
     texts = dataset.with_format("arrow", columns=[text_field])[:][text_field]
-    spans = _byte_balanced_spans(texts, max(1, min(num_proc, len(texts))))
+    # Twice the workers, so a worker that draws short content takes another span instead of leaving the rest idle.
+    span_count = min(len(texts), 2 * num_proc if num_proc > 1 else 1)
+    spans = _byte_balanced_spans(texts, max(1, span_count))
     cache_file_name = map_cache_file_name("map", process, dataset, desc, {"batched": True, "batch_size": _BATCH_ROWS})
 
     def write(index: int, path: str) -> None:

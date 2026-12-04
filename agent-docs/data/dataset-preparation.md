@@ -77,11 +77,11 @@ Over-length rows are dropped in `chat` and `--is_vlm` mode. `--mode text` instea
 truncates each document to `--max_length` (reserving the last slot for the appended EOS), unless
 `--pack_sequences` is set.
 
-`--mode text` encodes documents in batches of 4096 in one tokenizer call, through one forked worker per contiguous
-span of about equal UTF-8 bytes (`halo/data/pipeline/text_encode.py`). The workers inherit the tokenizer and the
-memory-mapped text column instead of unpickling either; each writes one Arrow file of its span's `input_ids`, and the
-load rank maps the files back in order, so the rows match a map at any worker count with no map shards, per-shard
-copies or concatenation. A blank or non-string document is dropped inside the worker that meets it. With the
+`--mode text` encodes documents in batches of 4096 in one tokenizer call, through contiguous spans of about equal
+UTF-8 bytes, two per worker so a worker that draws short content takes another span instead of idling
+(`halo/data/pipeline/text_encode.py`). The forked workers inherit the tokenizer and the memory-mapped text column
+instead of unpickling either; each writes one Arrow file of its span's `input_ids`, and the load rank maps the files
+back in order, so the rows match a map at any worker count with no map shards, per-shard copies or concatenation. A blank or non-string document is dropped inside the worker that meets it. With the
 `gigatoken` extra installed, a tokenizer whose Rust encoder reproduces the HF one at startup takes gigatoken's bulk
 call: one Rust encode per batch into numpy buffers, with the Rust handle built on a thread while the HF batch encoder is verified and then inherited
 copy-on-write by the fork, and every call sequential so a child never reaches the parent's thread pool. Each worker re-checks its

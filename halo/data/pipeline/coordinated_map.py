@@ -371,8 +371,9 @@ def run_coordinated_spans(
     write: Callable[[int, str], None],
     check: Callable[[], None] | None = None,
 ) -> Dataset:
-    """COLLECTIVE: each span ``write``s one Arrow file from a forked worker that inherits it, and every rank maps the
-    files back in order. A manifest written last names the set, so a rank at another worker count reuses it."""
+    """COLLECTIVE: each span ``write``s one Arrow file from a forked worker that inherits it, at most ``num_proc`` such
+    workers (a caller may split into more spans than workers), and every rank maps the files back in order. A manifest
+    written last names the set, so a rank at another worker count reuses it."""
     stem = cache_file_name.removesuffix(".arrow")
 
     def build(**_operation_kwargs) -> Dataset:
@@ -390,7 +391,9 @@ def run_coordinated_spans(
             else:
                 context = multiprocessing.get_context("fork")
                 writer = _SpanWriter(tuple(spans), tuple(paths), write)
-                with context.Pool(len(spans), initializer=_adopt_span_writer, initargs=(writer,)) as pool:
+                with context.Pool(
+                    min(num_proc, len(spans)), initializer=_adopt_span_writer, initargs=(writer,)
+                ) as pool:
                     for _ in pool.imap_unordered(_write_span, range(len(spans))):
                         pass
             partial = f"{manifest}.tmp-{os.getpid()}"
