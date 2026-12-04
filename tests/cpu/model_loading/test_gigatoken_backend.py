@@ -184,9 +184,10 @@ def test_tokenize_dataset_backend_parity(mode):
 class _FakeGigatoken:
     """``corrupt=None`` is a faithful backend."""
 
-    def __init__(self, corrupt=None, load_error=None):
+    def __init__(self, corrupt=None, load_error=None, bulk_corrupt=None):
         self._corrupt = corrupt
         self._load_error = load_error
+        self._bulk_corrupt = bulk_corrupt
         outer = self
 
         class Tokenizer:
@@ -203,6 +204,12 @@ class _FakeGigatoken:
                     return out
 
                 return _encode
+
+            def encode_batch_list(self, texts, parallel=False):
+                rows = [self._hf(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts]
+                if outer._bulk_corrupt is not None:
+                    rows = [outer._bulk_corrupt(ids) for ids in rows]
+                return rows
 
         self.Tokenizer = Tokenizer
 
@@ -257,6 +264,16 @@ def test_a_tokenizer_the_bulk_encoder_cannot_load_keeps_the_hf_path(monkeypatch,
     with caplog.at_level(logging.WARNING, logger=gigatoken_text.__name__):
         assert gigatoken_text.resolve_text_tokenizer(tokenizer) is tokenizer
     assert "HF tokenizer" in caplog.text
+
+
+def test_a_bulk_encoder_that_diverges_on_the_startup_probes_keeps_the_hf_path(monkeypatch, caplog):
+    """The startup probe runs the encoder a bake will use, so a Rust encoder that shifts one id never becomes the
+    tokenizer's batch encoder."""
+    monkeypatch.setattr(tb, "gigatoken", _FakeGigatoken(bulk_corrupt=lambda ids: ids[:-1]))
+    tokenizer = load_cached_tokenizer(MODEL_NAME)
+    with caplog.at_level(logging.WARNING, logger=gigatoken_text.__name__):
+        assert gigatoken_text.resolve_text_tokenizer(tokenizer) is tokenizer
+    assert "bulk encoder diverges" in caplog.text
 
 
 def test_a_resolved_text_tokenizer_encodes_each_batch_through_the_bulk_encoder():

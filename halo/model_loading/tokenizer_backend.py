@@ -61,23 +61,23 @@ def _rebuild_proxy(tokenizer: Any) -> GigatokenTokenizerProxy:
 class GigatokenTokenizerProxy:
     """Stand-in for an HF tokenizer encoding via gigatoken. ``__call__`` encodes one text, ``encode_texts`` a whole
     batch through the Rust encoder's own loop; ``__class__`` reports the wrapped type so ``isinstance`` checks behave.
-    The backend is dropped on pickling and rebuilt lazily in map workers."""
+    Both Rust handles are dropped on pickling and rebuilt lazily in map workers."""
 
-    def __init__(self, tokenizer: PreTrainedTokenizer) -> None:
+    def __init__(self, tokenizer: PreTrainedTokenizer, bulk: Any = None) -> None:
         if gigatoken is None:
             raise ImportError(
                 "tokenizer_backend='gigatoken' requires the gigatoken package. "
                 "Install the extra: uv pip install 'halo[gigatoken]'."
             )
         object.__setattr__(self, "_wrapped", tokenizer)
-        object.__setattr__(self, "_compat", gigatoken.Tokenizer(tokenizer).as_hf())
-        object.__setattr__(self, "_bulk", None)
+        object.__setattr__(self, "_compat", None)
+        object.__setattr__(self, "_bulk", bulk)
         object.__setattr__(self, "_bulk_verified", False)
         object.__setattr__(self, "_bulk_disabled", False)
 
     def __call__(self, text: Any = None, **kwargs: Any) -> Any:
         if self._compat is None:
-            object.__setattr__(self, "_compat", gigatoken.Tokenizer(self._wrapped).as_hf())
+            object.__setattr__(self, "_compat", self._bulk_tokenizer().as_hf())
         return self._compat(text, **kwargs)
 
     def encode_texts(self, texts: Sequence[str]) -> list[list[int]] | None:
@@ -138,7 +138,8 @@ class GigatokenTokenizerProxy:
         return (_rebuild_proxy, (self._wrapped,))
 
 
-def _equivalence_probes(tokenizer: PreTrainedTokenizer) -> list[str]:
+def equivalence_probes(tokenizer: PreTrainedTokenizer) -> list[str]:
+    """Texts every gigatoken path must reproduce the HF tokenizer on: scripts, whitespace, specials, rendered chat."""
     probes = list(_PROBE_TEXTS)
     special_tokens = [tok for tok in tokenizer.all_special_tokens if isinstance(tok, str)]
     if special_tokens:
@@ -164,7 +165,7 @@ def _verify_backend_equivalence(tokenizer: PreTrainedTokenizer, proxy: Gigatoken
     backend = getattr(tokenizer, "backend_tokenizer", None)
     truncation, padding = (backend.truncation, backend.padding) if backend is not None else (None, None)
     try:
-        for text in _equivalence_probes(tokenizer):
+        for text in equivalence_probes(tokenizer):
             for add_special_tokens in (False, True):
                 for extra in ({}, {"truncation": True, "max_length": _TRUNCATION_PROBE_LENGTH}):
                     expected = tokenizer(text, add_special_tokens=add_special_tokens, **extra)["input_ids"]
