@@ -36,7 +36,7 @@ from halo.data.vlm_render import (
     run_vlm_processor,
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
-from halo.model_loading.gigatoken_text import resolve_text_tokenizer
+from halo.model_loading.gigatoken_text import TextTokenizerBuilder
 from halo.model_loading.model_preparation import find_generation_config
 from halo.model_loading.tokenizer_backend import (
     install_processor_backend,
@@ -173,8 +173,9 @@ def _tokenize_text(
     """The raw-text pass: forked span workers encode documents in batches and drop the blank or non-string ones, and
     the load rank maps their Arrow files back in order. Packed rows carry no attention_mask, which packing would
     have dropped from a second full copy."""
+    builder = TextTokenizerBuilder(tokenizer)
     verify_text_batch_encoding(tokenizer)
-    tokenizer = resolve_text_tokenizer(tokenizer)
+    tokenizer = builder.resolve()
     tokenized = coordinated_text_encode(
         dataset,
         build_text_batch_processor(

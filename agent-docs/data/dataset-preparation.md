@@ -83,8 +83,8 @@ memory-mapped text column instead of unpickling either; each writes one Arrow fi
 load rank maps the files back in order, so the rows match a map at any worker count with no map shards, per-shard
 copies or concatenation. A blank or non-string document is dropped inside the worker that meets it. With the
 `gigatoken` extra installed, a tokenizer whose Rust encoder reproduces the HF one at startup takes gigatoken's bulk
-call: one Rust encode per batch into numpy buffers, with the Rust handle built once before the fork and inherited
-copy-on-write, and every call sequential so a child never reaches the parent's thread pool. Each worker re-checks its
+call: one Rust encode per batch into numpy buffers, with the Rust handle built on a thread while the HF batch encoder is verified and then inherited
+copy-on-write by the fork, and every call sequential so a child never reaches the parent's thread pool. Each worker re-checks its
 first batch's leading documents against the HF batch encoder and returns to it for good on a mismatch. Otherwise,
 where the tokenizer admits it, the call goes through a chunk dictionary
 (`halo/data/pipeline/chunk_dictionary.py`): each document is cut before a space that follows a printable ASCII

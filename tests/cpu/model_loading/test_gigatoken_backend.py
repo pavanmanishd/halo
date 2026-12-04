@@ -262,7 +262,7 @@ def test_a_tokenizer_the_bulk_encoder_cannot_load_keeps_the_hf_path(monkeypatch,
     monkeypatch.setattr(tb, "gigatoken", _FakeGigatoken(load_error=ValueError("unsupported tokenizer")))
     tokenizer = load_cached_tokenizer(MODEL_NAME)
     with caplog.at_level(logging.WARNING, logger=gigatoken_text.__name__):
-        assert gigatoken_text.resolve_text_tokenizer(tokenizer) is tokenizer
+        assert gigatoken_text.TextTokenizerBuilder(tokenizer).resolve() is tokenizer
     assert "HF tokenizer" in caplog.text
 
 
@@ -272,7 +272,7 @@ def test_a_bulk_encoder_that_diverges_on_the_startup_probes_keeps_the_hf_path(mo
     monkeypatch.setattr(tb, "gigatoken", _FakeGigatoken(bulk_corrupt=lambda ids: ids[:-1]))
     tokenizer = load_cached_tokenizer(MODEL_NAME)
     with caplog.at_level(logging.WARNING, logger=gigatoken_text.__name__):
-        assert gigatoken_text.resolve_text_tokenizer(tokenizer) is tokenizer
+        assert gigatoken_text.TextTokenizerBuilder(tokenizer).resolve() is tokenizer
     assert "bulk encoder diverges" in caplog.text
 
 
@@ -280,7 +280,7 @@ def test_a_resolved_text_tokenizer_encodes_each_batch_through_the_bulk_encoder()
     """The ids are the wrapped tokenizer's, batch for batch, including the shapes the probes do not reach."""
     pytest.importorskip("gigatoken")
     tokenizer = load_cached_tokenizer(MODEL_NAME)
-    resolved = gigatoken_text.resolve_text_tokenizer(tokenizer)
+    resolved = gigatoken_text.TextTokenizerBuilder(tokenizer).resolve()
     assert type(resolved) is GigatokenTokenizerProxy
     texts = [
         "A raw pretraining document.\n\nWith newlines, 12345 and 1,000.5.",
@@ -302,7 +302,7 @@ def test_a_bulk_encoder_that_diverges_is_dropped_for_the_hf_batch_encoder(caplog
     pytest.importorskip("gigatoken")
     ak = pytest.importorskip("awkward")
     tokenizer = load_cached_tokenizer(MODEL_NAME)
-    resolved = gigatoken_text.resolve_text_tokenizer(tokenizer)
+    resolved = gigatoken_text.TextTokenizerBuilder(tokenizer).resolve()
 
     class _CorruptBulk:
         def encode_batch_list(self, texts, parallel=False):
@@ -353,7 +353,7 @@ def test_a_text_bake_keeps_the_hf_rows_when_the_bulk_arrays_diverge(monkeypatch,
     ak = pytest.importorskip("awkward")
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf_datasets"))
     tokenizer = load_cached_tokenizer(MODEL_NAME)
-    resolved = gigatoken_text.resolve_text_tokenizer(tokenizer)
+    resolved = gigatoken_text.TextTokenizerBuilder(tokenizer).resolve()
 
     class _CorruptBulk:
         def encode_batch(self, texts, parallel=False):
