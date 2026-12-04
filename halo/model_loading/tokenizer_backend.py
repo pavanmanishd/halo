@@ -9,13 +9,16 @@ import logging
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
+import numpy as np
+
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizer
 
 try:
+    import awkward as ak
     import gigatoken
 except ImportError:
-    gigatoken = None
+    ak = gigatoken = None
 
 logger = logging.getLogger(__name__)
 
@@ -37,12 +40,15 @@ _BULK_EQUIVALENCE_PROBES = 16
 GIGATOKEN_FALLBACK_ERRORS = (ValueError, TypeError, RuntimeError, OSError)
 
 
-def _first_bulk_mismatch(tokenizer: PreTrainedTokenizer, texts: Sequence[str], rows: list[list[int]]) -> str | None:
-    """The first of the batch's leading probes whose Rust ids differ from the HF batch encoder's, or None."""
-    probes = texts[:_BULK_EQUIVALENCE_PROBES]
+def _first_bulk_mismatch(
+    tokenizer: PreTrainedTokenizer, texts: Sequence[str], lengths: np.ndarray, values: np.ndarray
+) -> str | None:
+    """The first of the batch's leading texts whose Rust ids differ from the HF batch encoder's, or None."""
+    probes = list(texts)[:_BULK_EQUIVALENCE_PROBES]
     expected = tokenize_text_batch(tokenizer, probes)
-    for text, want, got in zip(probes, expected, rows[: len(probes)], strict=True):
-        if want != got:
+    starts = np.concatenate(([0], np.cumsum(lengths)))
+    for index, (text, want) in enumerate(zip(probes, expected, strict=True)):
+        if want != values[starts[index] : starts[index + 1]].tolist():
             return text
     return None
 
@@ -80,14 +86,18 @@ class GigatokenTokenizerProxy:
             object.__setattr__(self, "_compat", self._bulk_tokenizer().as_hf())
         return self._compat(text, **kwargs)
 
-    def encode_texts(self, texts: Sequence[str]) -> list[list[int]] | None:
-        """Each text's ids from one Rust batch call, or None where the bulk encoder failed to load or diverged from
-        the HF tokenizer; the caller then keeps the HF path, whose ids the check compared against."""
+    def encode_texts_arrays(self, texts: Sequence[str]) -> tuple[np.ndarray, np.ndarray] | None:
+        """Each text's id count and the batch's concatenated int32 ids, from one Rust batch call into numpy buffers;
+        None where the bulk encoder failed to load or diverged from the HF tokenizer, whose ids the check compared
+        against."""
         if self._bulk_disabled:
             return None
         try:
             bulk = self._bulk_tokenizer()
-            rows = bulk.encode_batch_list(list(texts), parallel=False)
+            # Sequential: a forked span worker inherits this handle, and the parent's rayon pool has no threads there.
+            rows = bulk.encode_batch(list(texts), parallel=False)
+            lengths = np.asarray(ak.to_numpy(ak.num(rows)), dtype=np.int64)
+            values = np.ascontiguousarray(ak.to_numpy(ak.flatten(rows)), dtype=np.int32)
         except GIGATOKEN_FALLBACK_ERRORS as exc:
             object.__setattr__(self, "_bulk_disabled", True)
             logger.warning(
@@ -98,7 +108,7 @@ class GigatokenTokenizerProxy:
             )
             return None
         if not self._bulk_verified:
-            mismatch = _first_bulk_mismatch(self._wrapped, texts, rows)
+            mismatch = _first_bulk_mismatch(self._wrapped, texts, lengths, values)
             if mismatch is not None:
                 object.__setattr__(self, "_bulk_disabled", True)
                 logger.warning(
@@ -109,7 +119,18 @@ class GigatokenTokenizerProxy:
                 )
                 return None
             object.__setattr__(self, "_bulk_verified", True)
-        return rows
+        return lengths, values
+
+    def encode_texts(self, texts: Sequence[str]) -> list[list[int]] | None:
+        """Each text's ids from one Rust batch call, or None where the bulk encoder failed to load or diverged from
+        the HF tokenizer; the caller then keeps the HF path, whose ids the check compared against."""
+        arrays = self.encode_texts_arrays(texts)
+        if arrays is None:
+            return None
+        lengths, values = arrays
+        ends = np.cumsum(lengths)
+        starts = ends - lengths
+        return [values[start:end].tolist() for start, end in zip(starts, ends, strict=True)]
 
     def _bulk_tokenizer(self) -> Any:
         if self._bulk is None:

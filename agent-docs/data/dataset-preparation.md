@@ -81,8 +81,12 @@ truncates each document to `--max_length` (reserving the last slot for the appen
 span of about equal UTF-8 bytes (`halo/data/pipeline/text_encode.py`). The workers inherit the tokenizer and the
 memory-mapped text column instead of unpickling either; each writes one Arrow file of its span's `input_ids`, and the
 load rank maps the files back in order, so the rows match a map at any worker count with no map shards, per-shard
-copies or concatenation. A blank or non-string document is dropped inside the worker that meets it. Where the
-tokenizer admits it, the call goes through a chunk dictionary
+copies or concatenation. A blank or non-string document is dropped inside the worker that meets it. With the
+`gigatoken` extra installed, a tokenizer whose Rust encoder reproduces the HF one at startup takes gigatoken's bulk
+call: one Rust encode per batch into numpy buffers, with the Rust handle built once before the fork and inherited
+copy-on-write, and every call sequential so a child never reaches the parent's thread pool. Each worker re-checks its
+first batch's leading documents against the HF batch encoder and returns to it for good on a mismatch. Otherwise,
+where the tokenizer admits it, the call goes through a chunk dictionary
 (`halo/data/pipeline/chunk_dictionary.py`): each document is cut before a space that follows a printable ASCII
 character and after a newline that precedes an ASCII letter or digit, where every allowlisted pre-tokenizer splits,
 except at a pair some vocabulary token spans (Gemma 4 keeps `>` and the space after it together). The batch's
@@ -104,7 +108,7 @@ If dropping empties a split the script raises and names the usual cause: a wrong
 assistant turn. The same two causes are caught again after the label bake, where a probe of the first
 and last 64 rows raises when every label is `-100`.
 
-`--tokenizer_backend gigatoken`, from the optional extra `halo[gigatoken]`, encodes text to ids with the [gigatoken](https://github.com/marcelroed/gigatoken) Rust encoder, while chat templating and decoding stay on the model's tokenizer (`halo/model_loading/tokenizer_backend.py`). Tokenization ran about 6× faster on UltraChat 200K with Qwen3-0.6B. Token IDs are verified against the HF tokenizer at startup, and any divergence raises. A `--mode text` bake takes the encoder's bulk batch call even with the default `hf` backend once the installed extra reproduces the tokenizer on those probes, and each map worker re-checks its first batch's leading documents against the HF batch encoder, returning to it for good on a mismatch. VLM mode swaps the processor's inner tokenizer the same way, but image processing dominates there, so the gain is small. Training takes the same choice through its own `tokenizer_backend` field ([Configuration Reference](../reference/configuration-reference.md#commonscriptarguments)).
+`--tokenizer_backend gigatoken`, from the optional extra `halo[gigatoken]`, encodes text to ids with the [gigatoken](https://github.com/marcelroed/gigatoken) Rust encoder, while chat templating and decoding stay on the model's tokenizer (`halo/model_loading/tokenizer_backend.py`). Tokenization ran about 6× faster on UltraChat 200K with Qwen3-0.6B. Token IDs are verified against the HF tokenizer at startup, and any divergence raises. A `--mode text` bake takes the encoder's bulk batch call even with the default `hf` backend once the installed extra reproduces the tokenizer on those probes, and each span worker re-checks its first batch's leading documents against the HF batch encoder, returning to it for good on a mismatch. VLM mode swaps the processor's inner tokenizer the same way, but image processing dominates there, so the gain is small. Training takes the same choice through its own `tokenizer_backend` field ([Configuration Reference](../reference/configuration-reference.md#commonscriptarguments)).
 
 With `--train_on_completions_only` the completion-only `labels` are baked into the saved dataset under the span policy the artifact's own runtime collator applies (`mask_batch_to_completion_spans`): marker tokens trained, each turn's terminator bounded by the next marker start and the next turn of another role, and a span restarting after a block the template writes into the model's own turn (Gemma 4's tool reply, [Collators](collators.md#eos-pad-and-the-response-template)).
 

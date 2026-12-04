@@ -291,11 +291,16 @@ def test_a_resolved_text_tokenizer_encodes_each_batch_through_the_bulk_encoder()
     ]
     expected = [tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts]
     assert tb.tokenize_text_batch(resolved, texts) == expected
+    lengths, values = resolved.encode_texts_arrays(texts)
+    starts = np.concatenate(([0], np.cumsum(lengths)))
+    assert [values[start:end].tolist() for start, end in zip(starts[:-1], starts[1:], strict=True)] == expected
+    assert values.dtype == np.int32
 
 
 def test_a_bulk_encoder_that_diverges_is_dropped_for_the_hf_batch_encoder(caplog):
     """The HF ids are what a bake emits, so a bulk encoder that would change one must lose to them."""
     pytest.importorskip("gigatoken")
+    ak = pytest.importorskip("awkward")
     tokenizer = load_cached_tokenizer(MODEL_NAME)
     resolved = gigatoken_text.resolve_text_tokenizer(tokenizer)
 
@@ -303,37 +308,68 @@ def test_a_bulk_encoder_that_diverges_is_dropped_for_the_hf_batch_encoder(caplog
         def encode_batch_list(self, texts, parallel=False):
             return [[] for _ in texts]
 
+        def encode_batch(self, texts, parallel=False):
+            return ak.Array([[] for _ in texts])
+
     object.__setattr__(resolved, "_bulk", _CorruptBulk())
     texts = ["Two plus two is four.", "A second document with more words in it."]
     with caplog.at_level(logging.WARNING, logger=tb.__name__):
         rows = tb.tokenize_text_batch(resolved, texts)
+        arrays = resolved.encode_texts_arrays(texts)
     assert rows == [tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts]
+    assert arrays is None
     assert resolved._bulk_disabled
     assert "diverges" in caplog.text
 
 
-def test_a_text_bake_takes_the_bulk_encoder(monkeypatch, tmp_path):
-    """The default hf backend upgrades when the extra verifies, with no config change and no id change."""
+def test_a_text_bake_takes_the_bulk_arrays(monkeypatch, tmp_path):
+    """The default hf backend upgrades when the extra verifies, and a text bake takes the flat arrays with no id
+    change."""
     pytest.importorskip("gigatoken")
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf_datasets"))
     tokenizer = load_cached_tokenizer(MODEL_NAME)
-    original = GigatokenTokenizerProxy.encode_texts
+    original = GigatokenTokenizerProxy.encode_texts_arrays
     seen = []
 
     def recording(self, texts):
         seen.append(len(texts))
         return original(self, texts)
 
-    monkeypatch.setattr(GigatokenTokenizerProxy, "encode_texts", recording)
+    monkeypatch.setattr(GigatokenTokenizerProxy, "encode_texts_arrays", recording)
     dataset = Dataset.from_dict({"text": ["A raw pretraining document.", "Another one. 🚀"]})
     config = PreprocessingConfig(model_name_or_path=MODEL_NAME, max_length=512, mode="text", num_proc=1)
     tokenized = tokenize_dataset(dataset, tokenizer, config)
-    assert seen, "a text bake did not reach the bulk encoder"
+    assert seen, "a text bake did not reach the bulk arrays"
     expected = [
         tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] + [tokenizer.eos_token_id]
         for text in dataset["text"]
     ]
     assert tokenized["input_ids"] == expected
+
+
+def test_a_text_bake_keeps_the_hf_rows_when_the_bulk_arrays_diverge(monkeypatch, tmp_path):
+    """A bulk encoder that shifts an id is dropped on the batch that first reaches it; the bake still emits HF's."""
+    pytest.importorskip("gigatoken")
+    ak = pytest.importorskip("awkward")
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf_datasets"))
+    tokenizer = load_cached_tokenizer(MODEL_NAME)
+    resolved = gigatoken_text.resolve_text_tokenizer(tokenizer)
+
+    class _CorruptBulk:
+        def encode_batch(self, texts, parallel=False):
+            return ak.Array([list(range(3)) for _ in texts])
+
+    object.__setattr__(resolved, "_bulk", _CorruptBulk())
+    texts = ["A raw pretraining document.", "Another one with a few more words. 🚀"]
+    dataset = Dataset.from_dict({"text": texts})
+    config = PreprocessingConfig(model_name_or_path=MODEL_NAME, max_length=512, mode="text", num_proc=1)
+    tokenized = tokenize_dataset(dataset, resolved, config)
+    expected = [
+        tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] + [tokenizer.eos_token_id]
+        for text in texts
+    ]
+    assert tokenized["input_ids"] == expected
+    assert resolved._bulk_disabled
 
 
 if __name__ == "__main__":

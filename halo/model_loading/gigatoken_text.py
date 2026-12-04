@@ -1,7 +1,7 @@
 """The raw-text bake's automatic gigatoken path: a fast tokenizer whose Rust bulk encoder reproduces the HF tokenizer
-on the startup probes encodes a whole map batch in one call, and every other tokenizer keeps the HF path. The HF
-tokenizer's ids stay the reference: each map worker re-checks its first batch against them and falls back on a
-divergence, so the accelerator can never change what a bake emits."""
+on the startup probes encodes a whole batch in one call, and every other tokenizer keeps the chunk-dictionary or HF
+path. The HF tokenizer's ids stay the reference: each worker re-checks its first batch against them and falls back on
+a divergence, so the accelerator can never change what a bake emits."""
 
 from __future__ import annotations
 

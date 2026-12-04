@@ -24,7 +24,7 @@ from halo.data.conversation import (
 )
 from halo.data.pipeline.chunk_dictionary import resolve_chunk_dictionary_encoder
 from halo.data.pipeline.rejected_rows import REJECTION_MARKER, build_rejection_row
-from halo.model_loading.tokenizer_backend import tokenize_text_batch
+from halo.model_loading.tokenizer_backend import GigatokenTokenizerProxy, tokenize_text_batch
 from halo.models.introspection.context_window import is_bounded_length
 
 _TEXT_RENDER_KNOBS = (
@@ -185,16 +185,19 @@ def build_text_batch_processor(
     *,
     keep_attention_mask: bool,
 ) -> Callable[[dict[str, list[Any]]], pa.Table]:
-    """Batched row map for raw-text (pretraining) documents: one encoder call per batch, through the chunk dictionary
-    where the tokenizer admits one, a trailing EOS per document so packing keeps boundaries, the empty row marked in
-    :data:`REJECTION_MARKER` for blank or non-string text.
+    """Batched row map for raw-text (pretraining) documents: one encoder call per batch, through the gigatoken bulk
+    encoder where the tokenizer resolved to it, else the chunk dictionary where the tokenizer admits one, a trailing
+    EOS per document so packing keeps boundaries, the empty row marked in :data:`REJECTION_MARKER` for blank or
+    non-string text.
     ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split`` keeps it, ``bfd`` drops it);
     ``keep_attention_mask`` is false where packing drops the column anyway."""
     eos_id = tokenizer.eos_token_id
     add_eos = append_eos and eos_id is not None
     # Reserve the last slot for EOS before truncating, so an at/over-max_length doc keeps its EOS.
     cap = max_length - 1 if add_eos else max_length
-    encode_by_chunks = resolve_chunk_dictionary_encoder(tokenizer)
+    # type(), not isinstance(): the proxy spoofs __class__; a proxy whose bulk encoder has fallen back admits no chunks.
+    encode_bulk = tokenizer.encode_texts_arrays if type(tokenizer) is GigatokenTokenizerProxy else None
+    encode_by_chunks = None if encode_bulk is not None else resolve_chunk_dictionary_encoder(tokenizer)
 
     def process_batch(batch: dict[str, list[Any]]) -> pa.Table:
         texts = batch.get(text_field)
@@ -206,7 +209,10 @@ def build_text_batch_processor(
             if isinstance(text, str) and text:
                 positions.append(position)
                 kept_texts.append(text)
-        if encode_by_chunks is not None:
+        encoded = encode_bulk(kept_texts) if encode_bulk is not None else None
+        if encoded is not None:
+            kept_lengths, values = encoded
+        elif encode_by_chunks is not None:
             kept_lengths, values = encode_by_chunks(tokenizer, kept_texts)
         else:
             rows = tokenize_text_batch(tokenizer, kept_texts)
