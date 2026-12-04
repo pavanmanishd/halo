@@ -352,9 +352,12 @@ class _SpanWriter:
 _inherited_span_writer: "_SpanWriter | None" = None
 
 
-def _adopt_span_writer(writer: _SpanWriter) -> None:
+def _adopt_span_writer(writer: _SpanWriter, prepare_worker: Callable[[], None] | None) -> None:
+    """In each forked worker: adopt the writer it inherited, then run the hook that makes this process safe to use it."""
     global _inherited_span_writer
     _inherited_span_writer = writer
+    if prepare_worker is not None:
+        prepare_worker()
 
 
 def _write_span(index: int) -> None:
@@ -362,14 +365,16 @@ def _write_span(index: int) -> None:
     writer.write(index, writer.paths[index])
 
 
-def _write_spans_in_forked_workers(writer: _SpanWriter, num_proc: int) -> None:
+def _write_spans_in_forked_workers(
+    writer: _SpanWriter, num_proc: int, prepare_worker: Callable[[], None] | None
+) -> None:
     """Each span from a forked worker, raising instead of waiting when one dies: no result ever arrives for a task whose
     process the kernel killed."""
     executor = ProcessPoolExecutor(
         max_workers=min(num_proc, len(writer.paths)),
         mp_context=multiprocessing.get_context("fork"),
         initializer=_adopt_span_writer,
-        initargs=(writer,),
+        initargs=(writer, prepare_worker),
     )
     try:
         for _ in executor.map(_write_span, range(len(writer.paths))):
@@ -397,6 +402,7 @@ def _write_span_files(
     paths: Sequence[str],
     write: Callable[[int, str], None],
     num_proc: int,
+    prepare_worker: Callable[[], None] | None,
     operation_name: str,
 ) -> None:
     """Every span's file, written here for a single span and by forked workers for more; a worker that dies, or an
@@ -405,7 +411,7 @@ def _write_span_files(
         if len(spans) == 1:
             write(0, paths[0])
         else:
-            _write_spans_in_forked_workers(_SpanWriter(tuple(paths), write), num_proc)
+            _write_spans_in_forked_workers(_SpanWriter(tuple(paths), write), num_proc, prepare_worker)
     except BrokenProcessPool as exc:
         _remove_span_files(paths)
         raise SpanWorkersFailedError(
@@ -428,10 +434,12 @@ def run_coordinated_spans(
     cache_file_name: str,
     write: Callable[[int, str], None],
     check: Callable[[], None] | None = None,
+    prepare_worker: Callable[[], None] | None = None,
 ) -> Dataset:
     """COLLECTIVE: each span ``write``s one Arrow file from a forked worker that inherits it, at most ``num_proc`` such
     workers (a caller may split into more spans than workers), and every rank maps the files back in order. A manifest
-    written last names the set, so a rank at another worker count reuses it."""
+    written last names the set, so a rank at another worker count reuses it; ``prepare_worker`` runs once in each
+    worker, for a write that needs its own process set up first."""
     stem = cache_file_name.removesuffix(".arrow")
 
     def build(**_operation_kwargs) -> Dataset:
@@ -444,7 +452,7 @@ def run_coordinated_spans(
                 paths = [os.path.join(cache_dir, name) for name in json.load(handle)]
         except FileNotFoundError:
             paths = [os.path.join(cache_dir, f"{stem}.span-{index:03d}.arrow") for index in range(len(spans))]
-            _write_span_files(spans, paths, write, num_proc, operation_name)
+            _write_span_files(spans, paths, write, num_proc, prepare_worker, operation_name)
             partial = f"{manifest}.tmp-{os.getpid()}"
             with open(partial, "w") as handle:
                 json.dump([os.path.basename(path) for path in paths], handle)

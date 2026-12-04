@@ -4,6 +4,9 @@ are what the bake emitted before it batched, so an equality with them is the no-
 
 import functools
 import os
+import signal
+import subprocess
+import sys
 import tempfile
 
 import pyarrow as pa
@@ -28,6 +31,7 @@ from tests.common.models import (
     QWEN3_0_6B,
     QWEN3_4B_INSTRUCT,
 )
+from tests.common.repo import REPO_ROOT
 from tests.common.tokenizers import load_cached_tokenizer
 
 TOKENIZERS = (
@@ -364,6 +368,56 @@ def test_a_span_worker_that_dies_raises_and_leaves_no_span_files(tmp_path, monke
     cache = tmp_path / "hf_datasets"
     assert not list(cache.glob("dead-workers.span-*.arrow")), "a killed worker's partial set survived"
     assert not list(cache.glob("dead-workers.spans.json")), "a manifest named an incomplete set"
+
+
+_FORKED_BAKE_DRIVER = """
+import sys
+
+sys.path.insert(0, {root!r})
+from datasets import Dataset
+
+from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.tokenization import tokenize_dataset
+from tests.common.models import QWEN3_0_6B
+from tests.common.tokenizers import load_cached_tokenizer
+
+rows = 64
+dataset = Dataset.from_dict({{"text": [f"document {{index}} of a forked span bake" for index in range(rows)]}})
+config = PreprocessingConfig(model_name_or_path=QWEN3_0_6B, max_length=32, mode="text", num_proc=2)
+print(len(tokenize_dataset(dataset, load_cached_tokenizer(QWEN3_0_6B), config)))
+"""
+
+# A forked child that reaches tokenizers' thread pool never returns, so the driver has to be killed as a group.
+_FORKED_BAKE_TIMEOUT_SEC = 180
+
+
+def test_a_forked_span_worker_encodes_with_tokenizer_parallelism_exported(tmp_path):
+    """``TOKENIZERS_PARALLELISM=true`` lets the parent's startup probe build tokenizers' thread pool; a forked worker
+    that inherits it stalls on the first batched encode, so the bake has to leave it to its own thread."""
+    load_cached_tokenizer(QWEN3_0_6B)
+    process = subprocess.Popen(
+        [sys.executable, "-c", _FORKED_BAKE_DRIVER.format(root=str(REPO_ROOT))],
+        cwd=REPO_ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={
+            **os.environ,
+            "TOKENIZERS_PARALLELISM": "true",
+            "PYTHONPATH": os.pathsep.join((str(REPO_ROOT), os.environ.get("PYTHONPATH", ""))),
+            "HF_DATASETS_CACHE": str(tmp_path / "hf_datasets"),
+        },
+        start_new_session=True,
+    )
+    try:
+        out, err = process.communicate(timeout=_FORKED_BAKE_TIMEOUT_SEC)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        out, err = process.communicate()
+        pytest.fail(f"a forked span bake hung with TOKENIZERS_PARALLELISM=true: {err[-2000:]}")
+
+    assert process.returncode == 0, err[-2000:]
+    assert out.strip().splitlines()[-1] == "64", out
 
 
 if __name__ == "__main__":

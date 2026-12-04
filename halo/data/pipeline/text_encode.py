@@ -1,6 +1,7 @@
 """The coordinated direct encode of a raw-text corpus: forked span workers write one Arrow file of ids each and the
 load rank maps them back in order, with no map shards, read-back copies or concatenation."""
 
+import os
 from collections.abc import Callable
 from typing import Any
 
@@ -33,6 +34,12 @@ def _byte_balanced_spans(texts: pa.ChunkedArray, count: int) -> list[tuple[int, 
     cuts = np.searchsorted(ends, ends[-1] * np.arange(1, count) / count)
     bounds = np.unique(np.concatenate(([0], cuts, [len(texts)]))).tolist()
     return list(zip(bounds[:-1], bounds[1:], strict=True))
+
+
+def ensure_fork_safe_encoding() -> None:
+    """A forked span worker inherits tokenizers' thread pool with no threads behind it, and a batched encode on it never
+    returns: the Rust encoder reads this variable per call, so the worker encodes on its own thread instead."""
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 
 def _write_text_span(
@@ -87,4 +94,6 @@ def coordinated_text_encode(
         start, end = spans[index]
         _write_text_span(texts, process, text_field, start, end, path)
 
-    return run_coordinated_spans(dataset, spans, desc, num_proc, cache_file_name, write)
+    return run_coordinated_spans(
+        dataset, spans, desc, num_proc, cache_file_name, write, prepare_worker=ensure_fork_safe_encoding
+    )
