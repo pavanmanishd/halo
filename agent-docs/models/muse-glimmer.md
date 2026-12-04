@@ -17,6 +17,8 @@ The checkpoint's keys are the module paths, so no conversion mapping is involved
 
 The release loads whole as `MuseGlimmerForConditionalGeneration` and trains on the generic dense path under FSDP2. transformers maps no causal-LM class for `muse_glimmer` or `muse_glimmer_text`, so `text_only_model: true` is refused, and every recipe loads the tower too. Text rows never reach it, so its parameters get no gradient ([Data Parallelism → Shard groups](../parallelism/data-parallelism.md#shard-groups)). After a 6-step full fine-tune on the release, the 809 tensors outside the language model (tower and projector) saved bit for bit as they shipped ([Status](#status)).
 
+The release runs each of its norms as eight eager launches over a full fp32 copy of the activations: four centered norms wrap a decoder layer, and the checkpoint recompute runs them again. `apply_muse_glimmer_patches` (`halo/models/families/muse_glimmer.py`) puts the four centered norms, the final norm and the weightless q/k and embedding norms through torch's fused RMSNorm kernel instead, in three launches and two passes over the activations. The centered norm's `1 + w` folds into the fp32 weight it hands the kernel, and the weightless ones stay at the run dtype. The patched forwards are bit-identical to the eager ones on CPU (`tests/cpu/models/test_muse_glimmer_norm_patch.py`).
+
 Reward modelling and classification build `MuseGlimmerForSequenceClassification` (`halo/models/upstream/seq_cls_heads.py`), a score head pooled at the last real token of the composite's backbone.
 
 ## Parallelism
