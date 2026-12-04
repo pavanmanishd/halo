@@ -77,7 +77,7 @@ Over-length rows are dropped in `chat` and `--is_vlm` mode. `--mode text` instea
 truncates each document to `--max_length` (reserving the last slot for the appended EOS), unless
 `--pack_sequences` is set.
 
-`--mode text` encodes documents in batches of 2048 in one tokenizer call, through one forked worker per contiguous
+`--mode text` encodes documents in batches of 4096 in one tokenizer call, through one forked worker per contiguous
 span of about equal UTF-8 bytes (`halo/data/pipeline/text_encode.py`). The workers inherit the tokenizer and the
 memory-mapped text column instead of unpickling either; each writes one Arrow file of its span's `input_ids`, and the
 load rank maps the files back in order, so the rows match a map at any worker count with no map shards, per-shard
@@ -91,7 +91,7 @@ where the tokenizer admits it, the call goes through a chunk dictionary
 character and after a newline that precedes an ASCII letter or digit, where every allowlisted pre-tokenizer splits,
 except at a pair some vocabulary token spans (Gemma 4 keeps `>` and the space after it together). The batch's
 distinct chunks are encoded in one call, joined by a special token the backend splits on first, and each document's
-ids are gathered back from its chunks', identical to encoding it alone. A batch holds 2048 documents: a bigger batch
+ids are gathered back from its chunks', identical to encoding it alone. A batch holds 4096 documents: a bigger batch
 repeats fewer chunks, a smaller one lets a worker write a batch while it encodes the next. At load a probe corpus
 (every cut pair in four contexts, whitespace runs, non-ASCII text, every added token mid-text) must encode the same
 both ways. A non-BPE model, a normalizer other than
