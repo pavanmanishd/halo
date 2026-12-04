@@ -77,8 +77,12 @@ Over-length rows are dropped in `chat` and `--is_vlm` mode. `--mode text` instea
 truncates each document to `--max_length` (reserving the last slot for the appended EOS), unless
 `--pack_sequences` is set.
 
-`--mode text` encodes each map batch of documents in one tokenizer call, and a blank or non-string
-document is dropped from it. Where the tokenizer admits it, the call goes through a chunk dictionary
+`--mode text` encodes documents in batches of 2048 in one tokenizer call, through one forked worker per contiguous
+span of about equal UTF-8 bytes (`halo/data/pipeline/text_encode.py`). The workers inherit the tokenizer and the
+memory-mapped text column instead of unpickling either; each writes one Arrow file of its span's `input_ids`, and the
+load rank maps the files back in order, so the rows match a map at any worker count with no map shards, per-shard
+copies or concatenation. A blank or non-string document is dropped inside the worker that meets it. Where the
+tokenizer admits it, the call goes through a chunk dictionary
 (`halo/data/pipeline/chunk_dictionary.py`): each document is cut before a space that follows a printable ASCII
 character and after a newline that precedes an ASCII letter or digit, where every allowlisted pre-tokenizer splits,
 except at a pair some vocabulary token spans (Gemma 4 keeps `>` and the space after it together). The batch's
@@ -92,9 +96,8 @@ that holds or strips whitespace, or a failed probe keeps the plain call. GPT-OSS
 Nemotron 3.5, Qwen3 and Gemma 4 all take the dictionary.
 
 Packed text rows carry `input_ids` and `seq_lengths` alone: no
-`attention_mask` is built for a column the packing step would remove. The batch's marker column is
-read once, so a split that marked no document is kept as the tokenize map wrote it: no filter pass
-over the ids.
+`attention_mask` is built for a column the packing step would remove. The worker drops each rejected document from
+its span's file, so no filter pass reads the ids; the parent logs the count and raises if every row was dropped.
 
 If dropping empties a split the script raises and names the usual cause: a wrong
 `--conversation_field`, or an `--assistant_message_template` that does not match the rendered
@@ -284,15 +287,16 @@ A second run to an output exits before the input loads while another bakes it wi
 (the lock sits beside the scratch directory). Bakes of one output from hosts with different caches are not
 serialized.
 
-Each tokenize, label and pack map writes a full copy of the corpus, and a filter writes one index per
-kept row. The tool writes them to a scratch directory under `HF_DATASETS_CACHE`, removed when the bake
+Each chat or VLM tokenize, label and pack map writes a full copy of the corpus, and a filter writes one index per
+kept row. The text tokenize writes one file of `input_ids` per span and copies no text. The tool writes them to a
+scratch directory under `HF_DATASETS_CACHE`, removed when the bake
 ends, so peak disk there is those copies, plus the baked dataset for an S3 or Hub output. The directory
 is named after `--output`, so a rerun to the same output first removes the copies a killed bake left
 there. Completion-only labels are stored at the integer width of `input_ids` (`int32`).
 
 A map's callable is pickled once per map, not per worker task (`_PickledOnceCallable`,
 `halo/data/pipeline/coordinated_map.py`), so a 190-worker bake of `HuggingFaceH4/ultrachat_200k` takes 69 s as chat
-rows and 50 s as packed text.
+rows and 50 s as packed text. The text tokenize pickles nothing: its span workers inherit the tokenizer.
 
 The pack runs on the `--num_proc` workers too. TRL packs each 1000-row batch on its own, so every worker
 packs whole batches and the artifact holds the same rows at any worker count. Packed rows store no

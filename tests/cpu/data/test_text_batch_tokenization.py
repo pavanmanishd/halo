@@ -1,5 +1,5 @@
-"""The batched raw-text bake emits exactly the rows the per-row path did, for every fast tokenizer's traffic, and a
-packed bake carries no mask. The per-row rules are restated here rather than kept as a second implementation: they
+"""The span-encoded raw-text bake emits exactly the rows the per-row path did, for every fast tokenizer's traffic, and
+a packed bake carries no mask. The per-row rules are restated here rather than kept as a second implementation: they
 are what the bake emitted before it batched, so an equality with them is the no-change proof."""
 
 import functools
@@ -9,6 +9,7 @@ import pyarrow as pa
 import pytest
 from datasets import Dataset, load_from_disk
 
+from halo.data.pipeline import text_encode
 from halo.data.pipeline.rejected_rows import REJECTION_MARKER
 from halo.data.pipeline.text_rows import build_text_batch_processor
 from halo.data.preprocessed import tokenization
@@ -172,9 +173,22 @@ def test_a_split_of_only_blank_text_fails_loud():
         tokenize_dataset(dataset, tokenizer, _config(16, True, True))
 
 
-def test_a_split_that_marked_no_row_is_not_filtered_again(monkeypatch):
-    """The marker is the whole record of what the map dropped: only a split that marked a row pays the filter over
-    its tokens, so a clean corpus keeps the rows the tokenize map wrote."""
+def test_a_wrong_text_field_fails_loud():
+    tokenizer = _tokenizer(QWEN3_0_6B)
+    dataset = Dataset.from_dict({"body": ["a document"]})
+    with pytest.raises(ValueError, match="text_field='text'"):
+        tokenize_dataset(dataset, tokenizer, _config(16, True, True))
+
+
+def test_a_non_string_text_column_is_rejected_like_a_blank_one():
+    tokenizer = _tokenizer(QWEN3_0_6B)
+    dataset = Dataset.from_dict({"text": [1, 2, 3]})
+    with pytest.raises(ValueError, match="Every example in the 'train' split was dropped"):
+        tokenize_dataset(dataset, tokenizer, _config(16, True, True))
+
+
+def test_the_span_encode_drops_rejected_rows_without_a_filter(monkeypatch):
+    """Rejected documents are dropped inside the span workers: no map writes a marker, so no filter pass runs."""
     filters = []
     filtered = tokenization.coordinated_filter
 
@@ -185,11 +199,50 @@ def test_a_split_that_marked_no_row_is_not_filtered_again(monkeypatch):
     monkeypatch.setattr(tokenization, "coordinated_filter", counted)
     tokenizer = _tokenizer(QWEN3_0_6B)
     clean = Dataset.from_dict({"text": ["a document", "another document"]})
-    tokenize_dataset(clean, tokenizer, _config(16, True, True))
+    kept = tokenize_dataset(clean, tokenizer, _config(16, True, True))
     assert filters == []
-    marked = Dataset.from_dict({"text": ["a document", ""]})
-    tokenize_dataset(marked, tokenizer, _config(16, True, True))
-    assert filters == ["filtering train"]
+    marked = Dataset.from_dict({"text": ["a document", "", "another document"]})
+    tokenized = tokenize_dataset(marked, tokenizer, _config(16, True, True))
+    assert filters == []
+    assert tokenized["input_ids"] == kept["input_ids"]
+
+
+def test_the_span_encode_keeps_the_per_row_rows_in_order_across_spans():
+    """More rows than one 2048-row batch and four spans: ids and row order are the per-row rules' at either count."""
+    tokenizer = _tokenizer(QWEN3_0_6B)
+    texts = [f"document {index} on row {index}" for index in range(4 * 2048 + 17)]
+    dataset = Dataset.from_dict({"text": texts})
+    expected = [ids for text in texts if (ids := _per_row_ids(tokenizer, text, 32, True, True))]
+    for num_proc in (1, 4):
+        tokenized = tokenize_dataset(dataset, tokenizer, _config(32, True, True, num_proc=num_proc))
+        assert tokenized["input_ids"] == expected, f"num_proc={num_proc} changed a row's ids or order"
+
+
+def test_the_span_encode_drops_rows_between_spans():
+    """A span of only rejected rows leaves a zero-row file; its neighbours keep their rows and order."""
+    tokenizer = _tokenizer(QWEN3_0_6B)
+    dataset = Dataset.from_dict({"text": ["a", "", None, "b"]})
+    expected = [ids for text in dataset["text"] if (ids := _per_row_ids(tokenizer, text, 16, True, False))]
+    tokenized = tokenize_dataset(dataset, tokenizer, _config(16, True, False, num_proc=4))
+    assert tokenized["input_ids"] == expected
+    assert tokenized["attention_mask"] == [[1] * len(ids) for ids in expected]
+
+
+def test_a_second_tokenize_reuses_the_span_files(tmp_path, monkeypatch):
+    """The load rank's span files are the cache: a later call with the same key must not encode again."""
+    tokenizer = _tokenizer(QWEN3_0_6B)
+    dataset = Dataset.from_dict({"text": TEXTS * 8})
+    config = _config(32, True, True, num_proc=4)
+    first = tokenize_dataset(dataset, tokenizer, config)
+    spans = sorted((tmp_path / "hf_datasets").glob("*.span-*.arrow"))
+    assert len(spans) > 1, spans
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("a cached split was encoded again")
+
+    monkeypatch.setattr(text_encode, "_encode_spans", refuse)
+    again = tokenize_dataset(dataset, tokenizer, config)
+    assert again["input_ids"] == first["input_ids"]
 
 
 def test_the_bake_matches_at_any_worker_count():

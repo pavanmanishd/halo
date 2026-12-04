@@ -6,7 +6,7 @@ from collections.abc import Callable
 from typing import Any
 
 import torch
-from datasets import Dataset, Features, Sequence, Value
+from datasets import Dataset, Features
 from jinja2 import TemplateError
 from PIL import UnidentifiedImageError
 from PIL.Image import DecompressionBombError
@@ -22,13 +22,8 @@ from halo.data.completion_spans import (
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
-from halo.data.pipeline.rejected_rows import (
-    REJECTION_MARKER,
-    any_rejected,
-    is_valid_example,
-    report_rejected_rows,
-    unrejected_mask,
-)
+from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
+from halo.data.pipeline.text_encode import coordinated_text_encode
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_batch_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
 from halo.data.preprocessed.metadata import PreprocessingConfig
@@ -69,10 +64,6 @@ _VLM_ROW_DATA_ERRORS = (
 
 # Rows the fully-masked-labels refusal probes at each end of a baked split.
 _LABEL_PROBE_ROWS = 64
-
-# Documents per raw-text map batch: a batch encodes each distinct chunk once, so bigger batches encode fewer repeats,
-# while smaller ones let a worker write a batch's rows while it encodes the next.
-_TEXT_BATCH_ROWS = 2048
 
 
 def _completion_only_labels(
@@ -117,6 +108,18 @@ def resolve_label_eos_token_ids(config: PreprocessingConfig, tokenizer: PreTrain
     return resolve_eos_token_ids(tokenizer, hf_config, generation_config)
 
 
+def _reject_empty_split(
+    original_len: int, kept_len: int, split_name: str, config: PreprocessingConfig, *, stage: str, cause: str
+) -> None:
+    """Refuses a split that lost every row: a config error, and ``cause`` names the ones that apply to ``stage``."""
+    if original_len > 0 and kept_len == 0:
+        raise ValueError(
+            f"Every example in the '{split_name}' split was dropped during {stage} "
+            f"({original_len} → 0). The usual cause is {cause}, not max_length={config.max_length}. "
+            f"Inspect one raw example against the config."
+        )
+
+
 def _drop_rejected_rows(
     tokenized: Dataset,
     config: PreprocessingConfig,
@@ -128,7 +131,7 @@ def _drop_rejected_rows(
     filter_fn: Callable = is_valid_example,
     filter_kwargs: dict[str, Any] | None = None,
 ) -> Dataset:
-    """Refuses a split that lost every row: a config error, and ``cause`` names the ones that apply to ``stage``."""
+    """A split whose map marked rows dropped, filtered down to the ones it kept."""
     original_len = len(tokenized)
     tokenized = coordinated_filter(
         tokenized,
@@ -139,13 +142,7 @@ def _drop_rejected_rows(
     )
     filtered_len = len(tokenized)
 
-    if original_len > 0 and filtered_len == 0:
-        raise ValueError(
-            f"Every example in the '{split_name}' split was dropped during {stage} "
-            f"({original_len} → 0). The usual cause is {cause}, not max_length={config.max_length}. "
-            f"Inspect one raw example against the config."
-        )
-
+    _reject_empty_split(original_len, filtered_len, split_name, config, stage=stage, cause=cause)
     report_rejected_rows(original_len, filtered_len, context)
     return tokenized
 
@@ -169,23 +166,14 @@ def _reject_fully_masked_labels(tokenized: Dataset, split_name: str) -> None:
         )
 
 
-def _text_batch_features(keep_attention_mask: bool) -> Features:
-    """The batched text map's pinned schema, at the widths ``datasets`` would infer, and no mask packing would drop."""
-    features = {"input_ids": Sequence(Value("int32"))}
-    if keep_attention_mask:
-        features["attention_mask"] = Sequence(Value("int8"))
-    features[REJECTION_MARKER] = Value("bool")
-    return Features(features)
-
-
 def _tokenize_text(
     dataset: Dataset, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig, split_name: str
 ) -> Dataset:
-    """The batched raw-text pass: one encoder call per map batch, then the rejection marker filtered off in one scalar
-    pass. Packed rows carry no attention_mask, which packing would have dropped from a second full copy."""
+    """The raw-text pass: forked span workers encode documents in batches and drop the blank or non-string ones, and
+    the load rank maps their Arrow files back in order. Packed rows carry no attention_mask, which packing would
+    have dropped from a second full copy."""
     verify_text_batch_encoding(tokenizer)
-    keep_attention_mask = not config.pack_sequences
-    tokenized = coordinated_map(
+    tokenized = coordinated_text_encode(
         dataset,
         build_text_batch_processor(
             tokenizer=tokenizer,
@@ -193,32 +181,16 @@ def _tokenize_text(
             text_field=config.text_field,
             append_eos=config.append_eos,
             truncate=not config.pack_sequences,
-            keep_attention_mask=keep_attention_mask,
+            keep_attention_mask=not config.pack_sequences,
         ),
+        config.text_field,
         desc=f"tokenizing {split_name}",
         num_proc=resolve_map_num_proc(config.num_proc),
-        remove_columns=list(dataset.column_names),
-        batched=True,
-        batch_size=_TEXT_BATCH_ROWS,
-        features=_text_batch_features(keep_attention_mask),
     )
-    context = f"tokenization of '{split_name}' (blank documents)"
-    if any_rejected(tokenized):
-        tokenized = _drop_rejected_rows(
-            tokenized,
-            config,
-            split_name,
-            stage="tokenization",
-            cause=f"a wrong field name (check text_field={config.text_field!r}) or a dataset of blank documents",
-            context=context,
-            filter_fn=unrejected_mask,
-            filter_kwargs={"input_columns": [REJECTION_MARKER], "batched": True},
-        )
-    else:
-        # The marker is the whole record of what the map dropped, so an unmarked split needs no filter over its tokens.
-        report_rejected_rows(len(tokenized), len(tokenized), context)
-    # An empty split maps to no columns at all, marker included.
-    return tokenized.remove_columns(REJECTION_MARKER) if len(tokenized) else tokenized
+    cause = f"a wrong field name (check text_field={config.text_field!r}) or a dataset of blank documents"
+    _reject_empty_split(len(dataset), len(tokenized), split_name, config, stage="tokenization", cause=cause)
+    report_rejected_rows(len(dataset), len(tokenized), f"tokenization of '{split_name}' (blank documents)")
+    return tokenized
 
 
 def _bake_labels(
