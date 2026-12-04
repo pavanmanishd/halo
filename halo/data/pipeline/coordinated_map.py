@@ -122,10 +122,15 @@ def datasets_cache_dir() -> str:
     return os.environ.get("HF_DATASETS_CACHE") or str(datasets.config.HF_DATASETS_CACHE)
 
 
+def cache_dir_path() -> str:
+    """The directory :func:`ensure_cache_dir` creates, read without its barrier: a caller inside a main-first block
+    would otherwise wait there for peers sitting in the block's join."""
+    return _scratch_cache_dir or datasets_cache_dir()
+
+
 def ensure_cache_dir() -> str:
-    """COLLECTIVE: :func:`datasets_cache_dir` (inside :func:`scratch_dataset_maps`, its staging dir), so a read-only or
-    full volume raises on every rank."""
-    cache_dir = _scratch_cache_dir or datasets_cache_dir()
+    """COLLECTIVE: :func:`cache_dir_path`, created, so a read-only or full volume raises on every rank."""
+    cache_dir = cache_dir_path()
     fs_aware_makedirs(cache_dir, writer_rank=is_local_main_process)
     return cache_dir
 
@@ -505,7 +510,7 @@ def run_coordinated_spans(
     def build(**_operation_kwargs) -> Dataset:
         if check is not None:
             check()
-        cache_dir = ensure_cache_dir()
+        cache_dir = cache_dir_path()
         manifest = os.path.join(cache_dir, f"{stem}.spans.json")
         try:
             with open(manifest) as handle:
