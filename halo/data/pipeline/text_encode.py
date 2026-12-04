@@ -2,6 +2,7 @@
 load rank maps them back in order, with no map shards, read-back copies or concatenation."""
 
 import dataclasses
+import json
 import multiprocessing
 import os
 from collections.abc import Callable, Sequence
@@ -121,21 +122,22 @@ def coordinated_text_encode(
         return Dataset.from_dict({})
     texts = dataset.with_format("arrow", columns=[text_field])[:][text_field]
     spans = _byte_balanced_spans(texts, max(1, min(num_proc, len(texts))))
-    cache_file_name = map_cache_file_name(
-        "map",
-        process,
-        dataset,
-        desc,
-        {"batched": True, "batch_size": _BATCH_ROWS},
-        cache_key_extras={"spans": len(spans)},
-    )
+    cache_file_name = map_cache_file_name("map", process, dataset, desc, {"batched": True, "batch_size": _BATCH_ROWS})
 
-    def build(**_operation_kwargs) -> Dataset:
+    def build_dataset(**operation_kwargs) -> Dataset:
         cache_dir = ensure_cache_dir()
         stem = cache_file_name[: -len(".arrow")]
-        paths = [os.path.join(cache_dir, f"{stem}.span-{index:03d}.arrow") for index in range(len(spans))]
-        if not all(os.path.exists(path) for path in paths):
+        manifest = os.path.join(cache_dir, f"{stem}.spans.json")
+        try:
+            with open(manifest) as handle:
+                paths = [os.path.join(cache_dir, name) for name in json.load(handle)]
+        except FileNotFoundError:
+            paths = [os.path.join(cache_dir, f"{stem}.span-{start}-{end}.arrow") for start, end in spans]
             _encode_spans(texts, process, text_field, paths, spans)
+            partial = f"{manifest}.tmp-{os.getpid()}"
+            with open(partial, "w") as handle:
+                json.dump([os.path.basename(path) for path in paths], handle)
+            os.replace(partial, manifest)
         return _dataset_from_files(paths, cache_file_name)
 
-    return coordinated_dataset_operation(build, dataset, desc, num_proc, cache_file_name)
+    return coordinated_dataset_operation(build_dataset, dataset, desc, num_proc, cache_file_name)

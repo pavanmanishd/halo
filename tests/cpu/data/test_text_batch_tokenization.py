@@ -228,21 +228,23 @@ def test_the_span_encode_drops_rows_between_spans():
     assert tokenized["attention_mask"] == [[1] * len(ids) for ids in expected]
 
 
-def test_a_second_tokenize_reuses_the_span_files(tmp_path, monkeypatch):
-    """The load rank's span files are the cache: a later call with the same key must not encode again."""
+def test_a_cached_split_is_reused_at_any_worker_count(tmp_path, monkeypatch):
+    """The load rank's span manifest is the cache: a later call, at the same or another worker count, must not
+    encode again."""
     tokenizer = _tokenizer(QWEN3_0_6B)
     dataset = Dataset.from_dict({"text": TEXTS * 8})
-    config = _config(32, True, True, num_proc=4)
-    first = tokenize_dataset(dataset, tokenizer, config)
-    spans = sorted((tmp_path / "hf_datasets").glob("*.span-*.arrow"))
-    assert len(spans) > 1, spans
+    first = tokenize_dataset(dataset, tokenizer, _config(32, True, True, num_proc=4))
+    cache = tmp_path / "hf_datasets"
+    assert len(list(cache.glob("*.span-*.arrow"))) > 1
+    assert len(list(cache.glob("*.spans.json"))) == 1, list(cache.iterdir())
 
     def refuse(*args, **kwargs):
         raise AssertionError("a cached split was encoded again")
 
     monkeypatch.setattr(text_encode, "_encode_spans", refuse)
-    again = tokenize_dataset(dataset, tokenizer, config)
-    assert again["input_ids"] == first["input_ids"]
+    for num_proc in (4, 2):
+        again = tokenize_dataset(dataset, tokenizer, _config(32, True, True, num_proc=num_proc))
+        assert again["input_ids"] == first["input_ids"], f"num_proc={num_proc} did not reuse the cached split"
 
 
 def test_the_bake_matches_at_any_worker_count():
