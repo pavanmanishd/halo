@@ -13,6 +13,8 @@ import shutil
 import types
 import uuid
 from collections.abc import Callable, Sequence
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from typing import Any
 
 import datasets
@@ -28,6 +30,7 @@ from trl.data_utils import _pack_bfd, _pack_wrapped
 from halo.data.pipeline.map_cache_key import (
     map_cache_file_name,
     packed_cache_file_name,
+    scratch_map_names,
     stamp_cache_key,
     transform_cache_name,
 )
@@ -335,9 +338,12 @@ def coordinated_dataset_operation(
     return result
 
 
+class SpanWorkersFailedError(RuntimeError):
+    """A span worker died before finishing its span (an OOM kill, a segfault), so the set of files is incomplete."""
+
+
 @dataclasses.dataclass(frozen=True)
 class _SpanWriter:
-    spans: tuple[tuple[int, int], ...]
     paths: tuple[str, ...]
     write: Callable[[int, str], None]
 
@@ -356,10 +362,62 @@ def _write_span(index: int) -> None:
     writer.write(index, writer.paths[index])
 
 
+def _write_spans_in_forked_workers(writer: _SpanWriter, num_proc: int) -> None:
+    """Each span from a forked worker, raising instead of waiting when one dies: no result ever arrives for a task whose
+    process the kernel killed."""
+    executor = ProcessPoolExecutor(
+        max_workers=min(num_proc, len(writer.paths)),
+        mp_context=multiprocessing.get_context("fork"),
+        initializer=_adopt_span_writer,
+        initargs=(writer,),
+    )
+    try:
+        for _ in executor.map(_write_span, range(len(writer.paths))):
+            pass
+    finally:
+        # A broken pool raises again from its own shutdown, having already taken its workers down.
+        with contextlib.suppress(BrokenProcessPool):
+            executor.shutdown(wait=True, cancel_futures=True)
+
+
 def _dataset_from_arrow_files(paths: Sequence[str], fingerprint: str) -> Dataset:
     """The files as one dataset, each span memory-mapped: a pickled dataset carries their paths, not their rows."""
     blocks = [[MemoryMappedTable.from_file(path)] for path in paths]
     return Dataset(ConcatenationTable.from_blocks(blocks), fingerprint=fingerprint)
+
+
+def _remove_span_files(paths: Sequence[str]) -> None:
+    for path in paths:
+        with contextlib.suppress(OSError):
+            os.remove(path)
+
+
+def _write_span_files(
+    spans: Sequence[tuple[int, int]],
+    paths: Sequence[str],
+    write: Callable[[int, str], None],
+    num_proc: int,
+    operation_name: str,
+) -> None:
+    """Every span's file, written here for a single span and by forked workers for more; a worker that dies, or an
+    incomplete set, removes the files it did write and raises, since the manifest may never name a partial set."""
+    try:
+        if len(spans) == 1:
+            write(0, paths[0])
+        else:
+            _write_spans_in_forked_workers(_SpanWriter(tuple(paths), write), num_proc)
+    except BrokenProcessPool as exc:
+        _remove_span_files(paths)
+        raise SpanWorkersFailedError(
+            f"{operation_name} lost a worker before it wrote its span, usually to a killed process: the span files "
+            f"were removed and the set cannot be reused. Retry the operation."
+        ) from exc
+    if not all(os.path.exists(path) for path in paths):
+        _remove_span_files(paths)
+        raise SpanWorkersFailedError(
+            f"{operation_name} finished its workers without every span file: the set cannot be read back. Retry the "
+            f"operation."
+        )
 
 
 def run_coordinated_spans(
@@ -386,16 +444,7 @@ def run_coordinated_spans(
                 paths = [os.path.join(cache_dir, name) for name in json.load(handle)]
         except FileNotFoundError:
             paths = [os.path.join(cache_dir, f"{stem}.span-{index:03d}.arrow") for index in range(len(spans))]
-            if len(spans) == 1:
-                write(0, paths[0])
-            else:
-                context = multiprocessing.get_context("fork")
-                writer = _SpanWriter(tuple(spans), tuple(paths), write)
-                with context.Pool(
-                    min(num_proc, len(spans)), initializer=_adopt_span_writer, initargs=(writer,)
-                ) as pool:
-                    for _ in pool.imap_unordered(_write_span, range(len(spans))):
-                        pass
+            _write_span_files(spans, paths, write, num_proc, operation_name)
             partial = f"{manifest}.tmp-{os.getpid()}"
             with open(partial, "w") as handle:
                 json.dump([os.path.basename(path) for path in paths], handle)
@@ -418,7 +467,8 @@ def scratch_dataset_maps(staging_dir: str):
     _scratch_cache_dir = staging_dir
     datasets.disable_caching()
     try:
-        yield
+        with scratch_map_names():
+            yield
     finally:
         if caching:
             datasets.enable_caching()

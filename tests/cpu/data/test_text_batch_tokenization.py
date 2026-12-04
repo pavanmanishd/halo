@@ -3,13 +3,15 @@ a packed bake carries no mask. The per-row rules are restated here rather than k
 are what the bake emitted before it batched, so an equality with them is the no-change proof."""
 
 import functools
+import os
 import tempfile
 
 import pyarrow as pa
 import pytest
 from datasets import Dataset, load_from_disk
 
-from halo.data.pipeline import text_encode
+from halo.data.pipeline import chunk_dictionary, text_encode
+from halo.data.pipeline.coordinated_map import SpanWorkersFailedError, run_coordinated_spans
 from halo.data.pipeline.rejected_rows import REJECTION_MARKER
 from halo.data.pipeline.text_rows import build_text_batch_processor
 from halo.data.preprocessed import tokenization
@@ -320,6 +322,48 @@ def test_the_batch_processor_pins_the_rejection_marker_and_no_wider_ids():
     assert table.column_names == ["input_ids", REJECTION_MARKER]
     assert table.column(REJECTION_MARKER).to_pylist() == [True, False, True]
     assert table.schema.field("input_ids").type.value_type.bit_width == 32
+
+
+def test_a_track_bake_encodes_through_the_chunk_dictionary(monkeypatch):
+    """The dictionary is what makes a batch cheap; a silent fallback to the plain encoder keeps every id assertion in
+    this file passing while the stage loses its speed."""
+    tokenizer = _tokenizer(QWEN3_0_6B)
+    encoded = []
+    real = chunk_dictionary.encode_by_chunk_dictionary
+
+    def recording(tokenizer, texts, **kwargs):
+        encoded.append(list(texts))
+        return real(tokenizer, texts, **kwargs)
+
+    monkeypatch.setattr(chunk_dictionary, "encode_by_chunk_dictionary", recording)
+    process = build_text_batch_processor(tokenizer, 32, append_eos=True, truncate=True, keep_attention_mask=False)
+    encoded.clear()  # the load-time probe encodes its own corpus
+    texts = ["a document", "another document"]
+    table = process({"text": texts})
+
+    assert encoded == [texts], "the batch skipped the chunk dictionary"
+    assert table["input_ids"].to_pylist() == [_per_row_ids(tokenizer, text, 32, True, True) for text in texts]
+
+
+def test_a_span_worker_that_dies_raises_and_leaves_no_span_files(tmp_path, monkeypatch):
+    """A worker killed mid-span (an OOM kill, a segfault) never answers: the parent must raise, and it must not leave a
+    manifest naming a set it cannot read back."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf_datasets"))
+    dataset = Dataset.from_dict({"value": list(range(8))})
+    spans = [(0, 2), (2, 4), (4, 6), (6, 8)]
+
+    def write(index: int, path: str) -> None:
+        if index == len(spans) - 1:
+            os._exit(1)
+        with open(path, "wb") as handle:
+            handle.write(b"")
+
+    with pytest.raises(SpanWorkersFailedError, match="lost a worker"):
+        run_coordinated_spans(dataset, spans, "unit-test spans", 2, "dead-workers.arrow", write)
+
+    cache = tmp_path / "hf_datasets"
+    assert not list(cache.glob("dead-workers.span-*.arrow")), "a killed worker's partial set survived"
+    assert not list(cache.glob("dead-workers.spans.json")), "a manifest named an incomplete set"
 
 
 if __name__ == "__main__":
