@@ -209,7 +209,8 @@ def encode_by_chunk_dictionary(
 
 
 def find_chunk_dictionary_mismatch(
-    tokenizer: PreTrainedTokenizer, encoder: Callable[[Sequence[str]], tuple[np.ndarray, np.ndarray]]
+    tokenizer: PreTrainedTokenizer,
+    encoder: Callable[[PreTrainedTokenizer, Sequence[str]], tuple[np.ndarray, np.ndarray]],
 ) -> str | None:
     """The first probe text ``encoder`` encodes differently from the backend's batch encoder, or None. The probes
     put every candidate cut pair between letters, digits, punctuation and non-ASCII text, next to every added token."""
@@ -225,7 +226,7 @@ def find_chunk_dictionary_mismatch(
     expected = [
         encoding.ids for encoding in _batch_encoder(tokenizer.backend_tokenizer)(probes, add_special_tokens=False)
     ]
-    lengths, ids = encoder(probes)
+    lengths, ids = encoder(tokenizer, probes)
     position = 0
     for text, want, length in zip(probes, expected, lengths, strict=True):
         if ids[position : position + length].tolist() != want:
@@ -236,9 +237,10 @@ def find_chunk_dictionary_mismatch(
 
 def resolve_chunk_dictionary_encoder(
     tokenizer: PreTrainedTokenizer,
-) -> Callable[[Sequence[str]], tuple[np.ndarray, np.ndarray]] | None:
+) -> Callable[[PreTrainedTokenizer, Sequence[str]], tuple[np.ndarray, np.ndarray]] | None:
     """:func:`encode_by_chunk_dictionary` bound to ``tokenizer``'s cut pairs and separator, or None where the cut
-    argument does not cover its pipeline or a probe corpus encodes differently from the plain batch encoder."""
+    argument does not cover its pipeline or a probe corpus encodes differently from the plain batch encoder. The
+    tokenizer stays unbound: a map's cache key would hash it once more."""
     backend = getattr(tokenizer, "backend_tokenizer", None)
     if backend is None or type(tokenizer) is GigatokenTokenizerProxy:
         return None
@@ -253,7 +255,6 @@ def resolve_chunk_dictionary_encoder(
         return None
     encoder = functools.partial(
         encode_by_chunk_dictionary,
-        tokenizer,
         cut_pairs=_cut_pairs(backend, normalizers, pre_tokenizers),
         separator=separator,
     )

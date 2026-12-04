@@ -70,9 +70,9 @@ _VLM_ROW_DATA_ERRORS = (
 # Rows the fully-masked-labels refusal probes at each end of a baked split.
 _LABEL_PROBE_ROWS = 64
 
-# Documents per raw-text map batch: a batch encodes each distinct chunk once, so a worker's shard split into fewer
-# batches encodes fewer repeats.
-_TEXT_BATCH_ROWS = 8192
+# Documents per raw-text map batch: a batch encodes each distinct chunk once, so bigger batches encode fewer repeats,
+# while smaller ones let a worker write a batch's rows while it encodes the next.
+_TEXT_BATCH_ROWS = 2048
 
 
 def _completion_only_labels(

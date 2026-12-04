@@ -207,7 +207,7 @@ def build_text_batch_processor(
                 positions.append(position)
                 kept_texts.append(text)
         if encode_by_chunks is not None:
-            kept_lengths, values = encode_by_chunks(kept_texts)
+            kept_lengths, values = encode_by_chunks(tokenizer, kept_texts)
         else:
             rows = tokenize_text_batch(tokenizer, kept_texts)
             kept_lengths = np.fromiter(map(len, rows), dtype=np.int64, count=len(rows))

@@ -66,9 +66,11 @@ def test_every_track_tokenizer_encodes_the_same_ids_through_the_dictionary(model
     assert encoder is not None, f"{model}: the chunk dictionary refused a track tokenizer"
     # Repeats put the same chunks in several documents, which the gather must expand once per occurrence.
     texts = TEXTS + TEXTS[::-1] + [f"{added} {text}" for added in tokenizer.all_special_tokens for text in TEXTS[:3]]
-    assert _split(*encoder(texts)) == _per_text_ids(tokenizer, texts)
-    assert [len(part) for part in encoder([])] == [0, 0]
-    assert encoder(["", ""])[0].tolist() == [0, 0]
+    assert _split(*encoder(tokenizer, texts)) == _per_text_ids(tokenizer, texts)
+    assert [len(part) for part in encoder(tokenizer, [])] == [0, 0]
+    assert encoder(tokenizer, ["", ""])[0].tolist() == [0, 0]
+    # A bound tokenizer would be hashed a second time into every raw-text map's cache key.
+    assert encoder.args == (), "the encoder binds the tokenizer"
 
 
 def test_a_cut_before_every_space_is_caught_by_the_probe():
@@ -77,11 +79,10 @@ def test_a_cut_before_every_space_is_caught_by_the_probe():
     encoder = resolve_chunk_dictionary_encoder(tokenizer)
     widened = functools.partial(
         encode_by_chunk_dictionary,
-        tokenizer,
         cut_pairs=tuple({*encoder.keywords["cut_pairs"], *((left, 0x20) for left in range(256))}),
         separator=encoder.keywords["separator"],
     )
-    assert _split(*widened(["a\n \nb"])) != _per_text_ids(tokenizer, ["a\n \nb"])
+    assert _split(*widened(tokenizer, ["a\n \nb"])) != _per_text_ids(tokenizer, ["a\n \nb"])
     assert find_chunk_dictionary_mismatch(tokenizer, widened) is not None
     assert find_chunk_dictionary_mismatch(tokenizer, encoder) is None
 
@@ -89,15 +90,15 @@ def test_a_cut_before_every_space_is_caught_by_the_probe():
 def test_a_pair_a_vocabulary_token_spans_is_never_cut():
     """Gemma encodes each document as one BPE word, and its vocabulary merges ``>▁</`` across a space."""
     tokenizer = _tokenizer(GEMMA4_26B_A4B)
-    pairs = resolve_chunk_dictionary_encoder(tokenizer).keywords["cut_pairs"]
+    encoder = resolve_chunk_dictionary_encoder(tokenizer)
+    pairs = encoder.keywords["cut_pairs"]
     assert (ord(">"), ord(" ")) not in pairs and (ord("a"), ord(" ")) in pairs
     everything = functools.partial(
         encode_by_chunk_dictionary,
-        tokenizer,
         cut_pairs=(*pairs, (ord(">"), ord(" "))),
-        separator=resolve_chunk_dictionary_encoder(tokenizer).keywords["separator"],
+        separator=encoder.keywords["separator"],
     )
-    assert _split(*everything(["<a> </b>"])) != _per_text_ids(tokenizer, ["<a> </b>"])
+    assert _split(*everything(tokenizer, ["<a> </b>"])) != _per_text_ids(tokenizer, ["<a> </b>"])
 
 
 def test_an_added_token_holding_whitespace_is_refused():
