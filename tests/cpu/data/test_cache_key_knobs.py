@@ -3,9 +3,12 @@
 variables and reach the file name only through ``_closure_fingerprint``. A knob invisible to the key makes two
 distinct runs silently share stale tokens."""
 
+import logging
+
 import pytest
 from datasets import Dataset
 
+from halo.data.pipeline import map_cache_key
 from halo.data.pipeline.map_cache_key import _closure_fingerprint, map_cache_file_name
 from halo.data.pipeline.text_rows import build_chat_row_processor
 
@@ -101,6 +104,30 @@ def test_irrelevant_captured_object_does_not_change_cache_name():
     assert fp_a != _closure_fingerprint(make(4096, {"input_ids": None})), (
         "the control is inert: the fingerprint ignored the output-affecting scalar too"
     )
+
+
+def test_a_scratch_map_key_skips_the_tokenizer_content_hash(monkeypatch, caplog):
+    """A map under scratch_dataset_maps writes into a directory the run discards, so its name must not parse a large
+    tokenizer's serialized state; with caching on, the hash is still attempted."""
+
+    class _Backend:
+        def to_str(self):
+            raise AssertionError("a scratch map parsed the tokenizer's serialized state")
+
+    class _Tokenizer:
+        name_or_path = "org/mock-model"
+        vocab_size = 32000
+        backend_tokenizer = _Backend()
+
+    monkeypatch.setattr(map_cache_key.datasets, "is_caching_enabled", lambda: False)
+    with caplog.at_level(logging.WARNING, logger=map_cache_key.__name__):
+        assert map_cache_key._tokenizer_content_sig(_Tokenizer()) is None
+    assert "cannot hash" not in caplog.text, "a scratch map still read the tokenizer's serialized state"
+
+    monkeypatch.setattr(map_cache_key.datasets, "is_caching_enabled", lambda: True)
+    with caplog.at_level(logging.WARNING, logger=map_cache_key.__name__):
+        assert map_cache_key._tokenizer_content_sig(_Tokenizer()) is None
+    assert "cannot hash" in caplog.text, "a reusable map stopped hashing the tokenizer's content"
 
 
 if __name__ == "__main__":
