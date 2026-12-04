@@ -7,7 +7,9 @@ import logging
 import os
 import shutil
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from typing import Any
 
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
@@ -28,6 +30,7 @@ from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_datas
 from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.hardware import available_cpu_count
+from halo.model_loading.gigatoken_text import text_tokenizer_builder
 from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
 
 logger = logging.getLogger(__name__)
@@ -86,7 +89,8 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     """The tokenizer of one load and one override set, kept for the process: loading the same one twice pays for the
-    file twice, and each override mutates the instance, so a different set loads its own."""
+    file twice, and each override mutates the instance, so a different set loads its own. A text bake's Rust encoder
+    starts loading here too, so the input load and the bake's own start overlap it."""
     global _loaded_tokenizer
     key = (
         config.model_name_or_path,
@@ -102,6 +106,8 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
             config.model_name_or_path, trust_remote_code=config.trust_remote_code
         )
         apply_tokenizer_overrides(tokenizer, config)
+        if config.mode == "text" and not config.is_vlm:
+            text_tokenizer_builder(tokenizer)
         _loaded_tokenizer = (key, tokenizer)
 
     tokenizer = _loaded_tokenizer[1]
@@ -172,6 +178,17 @@ def require_declared_columns(dataset: DatasetDict, config: PreprocessingConfig, 
         column = getattr(config, knob)
         if column:
             reject_missing_render_column(dataset, source, knob, column)
+
+
+def load_bake_inputs(args: PrepareDatasetArguments, config: PreprocessingConfig) -> tuple[Any, DatasetDict]:
+    """The tokenizer, or a VLM's processor, and the input dataset, each read on its own thread. Neither load needs the
+    other or more than one CPU, so reading them together costs the bake the longer one instead of their sum; a load that
+    fails is re-raised here, after both threads have finished."""
+    tokenizer_loader = load_vlm_processor if config.is_vlm else load_tokenizer
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        tokenizer_future = pool.submit(tokenizer_loader, config)
+        dataset_future = pool.submit(load_input_dataset, args)
+        return tokenizer_future.result(), dataset_future.result()
 
 
 def save_to_s3(output_dir: str, s3_uri: str, overwrite: bool = False):
@@ -363,8 +380,7 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-        dataset = load_input_dataset(args)
+        tokenizer_or_processor, dataset = load_bake_inputs(args, config)
         require_declared_columns(dataset, config, args.input)
         try:
             bake(dataset, tokenizer_or_processor, config, staged, scratch)

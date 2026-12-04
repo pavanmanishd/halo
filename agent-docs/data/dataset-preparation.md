@@ -88,7 +88,8 @@ instead of unpickling either; each writes one Arrow file of its span's `input_id
 back in order, so the rows match a map at any worker count with no map shards, per-shard copies or concatenation. A blank or non-string document is dropped inside the worker that meets it. With the
 `gigatoken` extra installed, a tokenizer whose Rust encoder reproduces the HF one at startup, every special and added
 token included, takes gigatoken's bulk
-call: one Rust encode per batch into numpy buffers, with the Rust handle built on a thread while the HF batch encoder is verified and then inherited
+call: one Rust encode per batch into numpy buffers, with the Rust handle built on a thread as soon as the tokenizer
+loads, read straight from the tokenizer's own `tokenizer.json` where the directory holds one, and then inherited
 copy-on-write by the fork, and every call sequential so a child never reaches the parent's thread pool. Every batch's
 first and last documents and an evenly spaced sample of the rest are re-checked against the HF batch encoder, so a
 divergence anywhere in the corpus returns the worker to HF for the rest of the bake. Otherwise,
@@ -114,6 +115,10 @@ If dropping empties a split the script raises and names the usual cause: a wrong
 `--conversation_field`, or an `--assistant_message_template` that does not match the rendered
 assistant turn. The same two causes are caught again after the label bake, where a probe of the first
 and last 64 rows raises when every label is `-100`.
+
+A bake reads its tokenizer and its input dataset at the same time, on two threads: neither load needs the other and
+neither uses more than one core, so the bake waits for the longer one instead of their sum. A text bake also starts the
+gigatoken handle here (below), so its build overlaps the input read rather than the first encode.
 
 `--tokenizer_backend gigatoken`, from the optional extra `halo[gigatoken]`, encodes text to ids with the [gigatoken](https://github.com/marcelroed/gigatoken) Rust encoder, while chat templating and decoding stay on the model's tokenizer (`halo/model_loading/tokenizer_backend.py`). Tokenization ran about 6× faster on UltraChat 200K with Qwen3-0.6B. Token IDs are verified against the HF tokenizer at startup, and any divergence raises. A `--mode text` bake takes the encoder's bulk batch call even with the default `hf` backend once the installed extra reproduces the tokenizer on those probes, and each span worker re-checks its first batch's leading documents against the HF batch encoder, returning to it for good on a mismatch. VLM mode swaps the processor's inner tokenizer the same way, but image processing dominates there, so the gain is small. Training takes the same choice through its own `tokenizer_backend` field ([Configuration Reference](../reference/configuration-reference.md#commonscriptarguments)).
 

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from halo.model_loading import tokenizer_backend
@@ -21,14 +22,26 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# The last builder started before the encode that needs it, with the tokenizer it belongs to.
+_started: tuple[PreTrainedTokenizer, TextTokenizerBuilder] | None = None
+
+
+def tokenizer_file(model_name_or_path: str) -> str | None:
+    """The ``tokenizer.json`` of a local tokenizer directory, else None for a Hub id or a directory without one."""
+    path = Path(model_name_or_path) / "tokenizer.json"
+    return str(path) if path.is_file() else None
+
 
 class TextTokenizerBuilder:
     """The Rust encoder's load started on a thread so it overlaps the caller's own startup work. ``resolve`` joins it,
     probes the encoder against the HF batch encoder, and returns the proxy, or the stock tokenizer when the extra is
     absent, the load failed or the probes diverge."""
 
-    def __init__(self, tokenizer: PreTrainedTokenizer) -> None:
+    def __init__(self, tokenizer: PreTrainedTokenizer, source: str | None = None) -> None:
+        """``source`` names the ``tokenizer.json`` the encoder reads instead of ``tokenizer``'s own serialization: the
+        same JSON, written straight to Rust with no Python string of it in between."""
         self._tokenizer = tokenizer
+        self._source = source
         self._bulk: Any = None
         self._error: BaseException | None = None
         self._thread: threading.Thread | None = None
@@ -47,7 +60,7 @@ class TextTokenizerBuilder:
 
     def _load(self) -> None:
         try:
-            self._bulk = tokenizer_backend.gigatoken.Tokenizer(self._tokenizer)
+            self._bulk = tokenizer_backend.gigatoken.Tokenizer(self._source or self._tokenizer)
         except Exception as exc:  # the loader raises a bare Exception for a custom Python component
             self._error = exc
 
@@ -89,3 +102,14 @@ class TextTokenizerBuilder:
             type(exc).__name__,
             exc,
         )
+
+
+def text_tokenizer_builder(tokenizer: PreTrainedTokenizer) -> TextTokenizerBuilder:
+    """``tokenizer``'s builder, started on the first call and kept for that tokenizer: a caller that has just loaded it
+    starts the Rust encoder's build here, so the input load that follows overlaps it. One builder per tokenizer is
+    enough, since ``resolve`` returns an encoder that emits the same ids every time."""
+    global _started
+    if _started is None or _started[0] is not tokenizer:
+        source = tokenizer_file(getattr(tokenizer, "name_or_path", ""))
+        _started = (tokenizer, TextTokenizerBuilder(tokenizer, source))
+    return _started[1]

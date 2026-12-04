@@ -259,6 +259,74 @@ def test_the_startup_probes_leave_the_backend_untruncated():
     )
 
 
+class _TokenizerDirectoryStub:
+    """The surface the builder reads: a backend it could serialize, and the directory it was loaded from."""
+
+    def __init__(self, directory) -> None:
+        self.name_or_path = str(directory)
+        self.backend_tokenizer = object()
+
+
+class _RecordingGigatoken:
+    """A gigatoken whose load always fails, so the builder falls back and the test reads what it was handed."""
+
+    def __init__(self) -> None:
+        self.sources = []
+        recorder = self
+
+        class Tokenizer:
+            def __init__(self, source) -> None:
+                recorder.sources.append(source)
+                raise ValueError("no Rust encoder here")
+
+        self.Tokenizer = Tokenizer
+
+
+def test_the_encoder_reads_the_tokenizer_file_when_the_directory_holds_one(monkeypatch, tmp_path):
+    """The JSON the tokenizer would serialize to, read as bytes: no Python string of it in between, so the build
+    overlaps the caller's own load instead of holding the interpreter."""
+    written = tmp_path / "tokenizer.json"
+    written.write_text("{}")
+    recorder = _RecordingGigatoken()
+    monkeypatch.setattr(tb, "gigatoken", recorder)
+    tokenizer = _TokenizerDirectoryStub(tmp_path)
+
+    assert gigatoken_text.tokenizer_file(tokenizer.name_or_path) == str(written)
+    assert gigatoken_text.TextTokenizerBuilder(tokenizer, str(written)).resolve() is tokenizer
+    assert recorder.sources == [str(written)]
+
+
+@pytest.mark.parametrize("name_or_path", ["Qwen/Qwen3-0.6B", "/nowhere/at/all"])
+def test_a_source_that_names_no_tokenizer_file_leaves_the_encoder_on_the_tokenizer(monkeypatch, name_or_path):
+    """A Hub id, or a directory holding only a sentencepiece model, is serialized from the tokenizer instead."""
+    assert gigatoken_text.tokenizer_file(name_or_path) is None
+    recorder = _RecordingGigatoken()
+    monkeypatch.setattr(tb, "gigatoken", recorder)
+    tokenizer = _TokenizerDirectoryStub(name_or_path)
+
+    assert gigatoken_text.TextTokenizerBuilder(tokenizer).resolve() is tokenizer
+    assert recorder.sources == [tokenizer]
+
+
+def test_one_builder_is_started_per_tokenizer_and_kept(monkeypatch, tmp_path):
+    """The load that has just built the tokenizer starts the encoder's build there, and the encode that needs it joins
+    that builder rather than starting a second load of the same files."""
+    (tmp_path / "tokenizer.json").write_text("{}")
+    monkeypatch.setattr(gigatoken_text, "_started", None)
+    started = []
+    monkeypatch.setattr(
+        gigatoken_text,
+        "TextTokenizerBuilder",
+        lambda tokenizer, source: started.append((tokenizer, source)) or tokenizer,
+    )
+    first, second = _TokenizerDirectoryStub(tmp_path), _TokenizerDirectoryStub(tmp_path)
+
+    assert gigatoken_text.text_tokenizer_builder(first) is first
+    assert gigatoken_text.text_tokenizer_builder(first) is first
+    assert gigatoken_text.text_tokenizer_builder(second) is second
+    assert started == [(first, str(tmp_path / "tokenizer.json")), (second, str(tmp_path / "tokenizer.json"))]
+
+
 def test_a_tokenizer_the_bulk_encoder_cannot_load_keeps_the_hf_path(monkeypatch, caplog):
     """An accelerator that cannot load the tokenizer is skipped, not fatal."""
     monkeypatch.setattr(tb, "gigatoken", _FakeGigatoken(load_error=ValueError("unsupported tokenizer")))
