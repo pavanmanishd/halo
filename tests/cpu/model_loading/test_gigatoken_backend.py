@@ -4,12 +4,14 @@ optional extra."""
 
 import logging
 import pickle
+from pathlib import Path
 
 import numpy as np
 import pytest
 from datasets import Dataset
 from PIL import Image
 
+from halo.data.pipeline import text_encode
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
 from halo.distributed.tensor_parallel.hf_plan import is_input_embedding_tp_sharded
@@ -347,29 +349,114 @@ def test_a_text_bake_takes_the_bulk_arrays(monkeypatch, tmp_path):
     assert tokenized["input_ids"] == expected
 
 
-def test_a_text_bake_keeps_the_hf_rows_when_the_bulk_arrays_diverge(monkeypatch, tmp_path):
-    """A bulk encoder that shifts an id is dropped on the batch that first reaches it; the bake still emits HF's."""
-    pytest.importorskip("gigatoken")
-    ak = pytest.importorskip("awkward")
+DIVERGING_TEXT = "A document the bulk encoder gets wrong."
+
+
+class _DivergingBulk:
+    """Faithful on every document but ``DIVERGING_TEXT``, which gains one id, so only the check that meets that document
+    can catch it."""
+
+    def __init__(self, tokenizer):
+        self._tokenizer = tokenizer
+        self.calls = []
+
+    def _ids(self, text):
+        ids = self._tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]
+        return [*ids, 0] if text == DIVERGING_TEXT else ids
+
+    def encode_batch_list(self, texts, parallel=False):
+        return [self._ids(text) for text in texts]
+
+    def encode_batch(self, texts, parallel=False):
+        import awkward as ak  # noqa: PLC0415  the optional extra, which this fake stands in for
+
+        self.calls.append(len(texts))
+        # Typed like the Rust call's own empty batch, which an untyped empty array is not.
+        return ak.Array([self._ids(text) for text in texts] or np.empty((0, 0), dtype=np.int64))
+
+
+def _bake_texts(tokenizer_backend: object, texts: list[str], tmp_path: Path, monkeypatch) -> list[list[int]]:
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf_datasets"))
-    tokenizer = load_cached_tokenizer(MODEL_NAME)
-    resolved = gigatoken_text.TextTokenizerBuilder(tokenizer).resolve()
-
-    class _CorruptBulk:
-        def encode_batch(self, texts, parallel=False):
-            return ak.Array([list(range(3)) for _ in texts])
-
-    object.__setattr__(resolved, "_bulk", _CorruptBulk())
-    texts = ["A raw pretraining document.", "Another one with a few more words. 🚀"]
     dataset = Dataset.from_dict({"text": texts})
     config = PreprocessingConfig(model_name_or_path=MODEL_NAME, max_length=512, mode="text", num_proc=1)
-    tokenized = tokenize_dataset(dataset, resolved, config)
-    expected = [
+    return tokenize_dataset(dataset, tokenizer_backend, config)["input_ids"]
+
+
+def _hf_rows(tokenizer, texts: list[str]) -> list[list[int]]:
+    return [
         tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] + [tokenizer.eos_token_id]
         for text in texts
+        if text
     ]
-    assert tokenized["input_ids"] == expected
+
+
+def test_a_text_bake_keeps_the_hf_rows_when_the_bulk_arrays_diverge(monkeypatch, tmp_path):
+    """A bulk encoder that shifts an id is dropped on the batch that reaches the divergent document; the bake still
+    emits HF's."""
+    pytest.importorskip("gigatoken")
+    tokenizer = load_cached_tokenizer(MODEL_NAME)
+    resolved = gigatoken_text.TextTokenizerBuilder(tokenizer).resolve()
+    texts = ["A raw pretraining document.", DIVERGING_TEXT, "Another one with a few more words. 🚀"]
+
+    object.__setattr__(resolved, "_bulk", _DivergingBulk(tokenizer))
+    baked = _bake_texts(resolved, texts, tmp_path, monkeypatch)
+
+    assert baked == _hf_rows(tokenizer, texts)
     assert resolved._bulk_disabled
+
+
+def test_a_divergence_past_the_first_documents_of_a_batch_is_caught(monkeypatch, tmp_path):
+    """A batch's sample must reach its last document: a divergence on document 32 of 32 shifts every id the bake
+    emits for it while the batch's leading documents still match."""
+    pytest.importorskip("gigatoken")
+    tokenizer = load_cached_tokenizer(MODEL_NAME)
+    resolved = gigatoken_text.TextTokenizerBuilder(tokenizer).resolve()
+    texts = [f"Document {index} of a long batch." for index in range(31)] + [DIVERGING_TEXT]
+    assert len(texts) > tb._BULK_EQUIVALENCE_PROBES, "the batch is too short to have documents outside the sample"
+
+    object.__setattr__(resolved, "_bulk", _DivergingBulk(tokenizer))
+    baked = _bake_texts(resolved, texts, tmp_path, monkeypatch)
+
+    assert baked == _hf_rows(tokenizer, texts)
+    assert resolved._bulk_disabled
+
+
+def test_a_blank_first_batch_does_not_vouch_for_the_bulk_encoder(monkeypatch, tmp_path):
+    """A batch of only blank documents encodes nothing, so it must leave the bulk encoder unproven: a bake whose second
+    batch holds the first real document used to trust it there."""
+    pytest.importorskip("gigatoken")
+    tokenizer = load_cached_tokenizer(MODEL_NAME)
+    resolved = gigatoken_text.TextTokenizerBuilder(tokenizer).resolve()
+    texts = [""] * text_encode._BATCH_ROWS + [DIVERGING_TEXT]
+
+    object.__setattr__(resolved, "_bulk", _DivergingBulk(tokenizer))
+    baked = _bake_texts(resolved, texts, tmp_path, monkeypatch)
+
+    assert baked == _hf_rows(tokenizer, texts)
+    assert resolved._bulk_disabled
+
+
+def test_a_user_selected_proxy_probes_its_bulk_encoder_before_the_bake(monkeypatch, tmp_path, caplog):
+    """``--tokenizer_backend gigatoken`` builds the proxy itself, so the bake's builder must probe the handle it inherits
+    rather than leave every forked worker to build and trust one."""
+    pytest.importorskip("gigatoken")
+    tokenizer = load_cached_tokenizer(MODEL_NAME)
+    proxy = resolve_tokenizer_backend(tokenizer, "gigatoken")
+    assert type(proxy) is GigatokenTokenizerProxy
+
+    class _CorruptBulk(_DivergingBulk):
+        def encode_batch_list(self, texts, parallel=False):
+            return [list(range(3)) for _ in texts]
+
+    object.__setattr__(proxy, "_bulk", _CorruptBulk(tokenizer))
+    with caplog.at_level(logging.WARNING, logger=gigatoken_text.__name__):
+        resolved = gigatoken_text.TextTokenizerBuilder(proxy).resolve()
+
+    assert resolved is proxy, "the bake dropped the user's proxy instead of its bulk encoder"
+    assert resolved._bulk_disabled, "a diverging bulk encoder survived the startup probe"
+    assert "bulk encoder diverges" in caplog.text
+    texts = [DIVERGING_TEXT, "A second document."]
+    assert _bake_texts(resolved, texts, tmp_path, monkeypatch) == _hf_rows(tokenizer, texts)
 
 
 if __name__ == "__main__":

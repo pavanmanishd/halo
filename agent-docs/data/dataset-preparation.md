@@ -86,10 +86,12 @@ UTF-8 bytes, two per worker so a worker that draws short content takes another s
 (`halo/data/pipeline/text_encode.py`). The forked workers inherit the tokenizer and the memory-mapped text column
 instead of unpickling either; each writes one Arrow file of its span's `input_ids`, and the load rank maps the files
 back in order, so the rows match a map at any worker count with no map shards, per-shard copies or concatenation. A blank or non-string document is dropped inside the worker that meets it. With the
-`gigatoken` extra installed, a tokenizer whose Rust encoder reproduces the HF one at startup takes gigatoken's bulk
+`gigatoken` extra installed, a tokenizer whose Rust encoder reproduces the HF one at startup, every special and added
+token included, takes gigatoken's bulk
 call: one Rust encode per batch into numpy buffers, with the Rust handle built on a thread while the HF batch encoder is verified and then inherited
-copy-on-write by the fork, and every call sequential so a child never reaches the parent's thread pool. Each worker re-checks its
-first batch's leading documents against the HF batch encoder and returns to it for good on a mismatch. Otherwise,
+copy-on-write by the fork, and every call sequential so a child never reaches the parent's thread pool. Every batch's
+first and last documents and an evenly spaced sample of the rest are re-checked against the HF batch encoder, so a
+divergence anywhere in the corpus returns the worker to HF for the rest of the bake. Otherwise,
 where the tokenizer admits it, the call goes through a chunk dictionary
 (`halo/data/pipeline/chunk_dictionary.py`): each document is cut before a space that follows a printable ASCII
 character and after a newline that precedes an ASCII letter or digit, where every allowlisted pre-tokenizer splits,
