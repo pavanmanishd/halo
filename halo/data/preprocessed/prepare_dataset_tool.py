@@ -35,6 +35,9 @@ logger = logging.getLogger(__name__)
 # CPUs the bake's default worker count leaves to the tool's own process and the host.
 _BAKE_RESERVED_CPUS = 2
 
+# The last tokenizer a load produced, with the inputs that determine it.
+_loaded_tokenizer: tuple[tuple, PreTrainedTokenizer] | None = None
+
 
 @dataclass
 class PrepareDatasetArguments:
@@ -82,10 +85,26 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
-    logger.info(f"Loading tokenizer from {config.model_name_or_path}")
-    tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
-    apply_tokenizer_overrides(tokenizer, config)
+    """The tokenizer of one load and one override set, kept for the process: loading the same one twice pays for the
+    file twice, and each override mutates the instance, so a different set loads its own."""
+    global _loaded_tokenizer
+    key = (
+        config.model_name_or_path,
+        config.trust_remote_code,
+        config.pad_token,
+        config.eos_token,
+        config.bos_token,
+        config.chat_template,
+    )
+    if _loaded_tokenizer is None or _loaded_tokenizer[0] != key:
+        logger.info(f"Loading tokenizer from {config.model_name_or_path}")
+        tokenizer = AutoTokenizer.from_pretrained(
+            config.model_name_or_path, trust_remote_code=config.trust_remote_code
+        )
+        apply_tokenizer_overrides(tokenizer, config)
+        _loaded_tokenizer = (key, tokenizer)
 
+    tokenizer = _loaded_tokenizer[1]
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
     logger.info(f"Pad token: {tokenizer.pad_token}")
     logger.info(f"EOS token: {tokenizer.eos_token}")

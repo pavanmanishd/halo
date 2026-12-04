@@ -16,7 +16,7 @@ to S3, the Hub or a local path.
 
 A lone local parquet file is read straight into Arrow rather than through the datasets builder, which copies every
 row into `HF_DATASETS_CACHE` first; the file's size and mtime key the fingerprint the maps read, so an edit at the
-same path re-keys them.
+same path re-keys them. The tokenizer is loaded once per process, so a bake that loads it again reuses that instance.
 
 > [!WARNING]
 > **`--max_length` must equal the training config's `max_length` exactly**
