@@ -122,3 +122,7 @@ def test_a_bake_that_encodes_no_raw_text_starts_no_rust_encoder(monkeypatch, con
 
     prepare_dataset_tool.load_tokenizer(_config(**config))
     assert started == []
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
