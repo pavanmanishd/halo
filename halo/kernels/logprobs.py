@@ -27,9 +27,11 @@ def checkpointed_chunks(
     fn: Callable[..., torch.Tensor], *tensors: torch.Tensor, chunk_rows: int
 ) -> Iterator[torch.Tensor]:
     """Each chunk under a non-reentrant checkpoint, so backward holds no chunk's fp32 state. One ``split`` per input,
-    as its backward concatenates gradients once; a slice per chunk zero-fills a whole-input gradient each time."""
+    as its backward concatenates gradients once; a slice per chunk zero-fills a whole-input gradient each time. These
+    chunks are log-probability math and draw no random number, so the checkpoint saves no RNG state: that save is a
+    device-to-host copy, one stream drain per chunk."""
     for chunk in zip(*(tensor.split(chunk_rows) for tensor in tensors), strict=True):
-        yield checkpoint(fn, *chunk, use_reentrant=False)
+        yield checkpoint(fn, *chunk, use_reentrant=False, preserve_rng_state=False)
 
 
 def map_token_chunks(fn: Callable[..., torch.Tensor], *tensors: torch.Tensor) -> torch.Tensor:

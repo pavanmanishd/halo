@@ -232,6 +232,18 @@ a layer the reentrant backward recomputes more than once gets its post-backward 
 tower block behind a frozen patch embedding takes an input that carries its gradient
 ([Tower blocks](../parallelism/data-parallelism.md#tower-blocks-under-reentrant-checkpointing)).
 
+**Gradient checkpointing and RNG state.** A checkpoint saves every device's RNG state around each
+checkpointed layer, so a recompute can replay the dropout masks the forward drew, and that save is a
+device-to-host read that drains the stream at every layer. A run that cannot draw a random number keeps
+none of it: when every dropout module sits at zero and no config field that makes a forward draw one is
+above it (dropout, which reaches SDPA as `dropout_p` with no module, stochastic depth, a router's jitter
+noise; a composite's nested tower config is read too), the trainer passes `preserve_rng_state: False`
+(`rng_free_checkpoint_kwargs`, `halo/models/gradient_checkpointing.py`), on the path
+transformers enables and, under EP, through `enable_scoped_gradient_checkpointing`. The chunked log-prob
+checkpoints ([Chunked log-probs](../training-methods/async-grpo/performance.md#chunked-log-probs)) do the
+same, their chunks being log-softmax math. A configured `preserve_rng_state` stands, and a model that
+keeps dropout on, in a module or in its config, keeps the save.
+
 ## Backend benchmark
 
 Forward+backward on B300 (compute capability 10.3), 16,384-token rows, GC on, BF16: SDPA and FA4 tie for the lead on both Qwen3-8B

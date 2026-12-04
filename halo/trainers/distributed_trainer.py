@@ -39,6 +39,7 @@ from halo.model_loading.parallel.peft_setup import (
 )
 from halo.models.attention.sdpa_flex_sliding import reject_full_determinism_after_warmup
 from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched
+from halo.models.gradient_checkpointing import rng_free_checkpoint_kwargs
 from halo.models.introspection.config_access import (
     ROUTER_AUX_FIELDS,
     SPECIAL_TOKEN_ID_FIELDS,
@@ -368,6 +369,16 @@ class DistributedTrainerMixin(
             if use_reentrant != configured:
                 apply_checkpointing_args(training_args, {**gc_kwargs, "use_reentrant": use_reentrant})
 
+    def _apply_rng_free_checkpointing(self) -> None:
+        """Take the checkpoint's RNG save off where the model that trains cannot draw. Decided after the base init,
+        since TRL and PEFT wrap the model there and an adapter's dropout sits inside the checkpointed layers."""
+        if not getattr(self.args, "gradient_checkpointing", False):
+            return
+        gc_kwargs = getattr(self.args, "gradient_checkpointing_kwargs", None) or {}
+        resolved = rng_free_checkpoint_kwargs(self.model, gc_kwargs)
+        if resolved != gc_kwargs:
+            apply_checkpointing_args(self.args, resolved)
+
     def _configure_distributed_modes(self) -> None:
         """COLLECTIVE. Wrap the model for its parallel mode and run the post-wrap gates; call after
         ``super().__init__()``."""
@@ -441,6 +452,7 @@ class DistributedTrainerMixin(
         reject_expert_lora_peft_conflicts(self._top_level_model(), config.expert_lora)
         self._warn_on_zeroed_lora_dropout()
         self._configure_wrapped_model()
+        self._apply_rng_free_checkpointing()
 
         self._verify_save_disk_space()
         # Setup varies per rank (TP materialization, EP patching), so ranks re-align before the first step.
