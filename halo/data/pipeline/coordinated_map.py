@@ -2,14 +2,17 @@
 deterministic cache file and the others load it back. Set ``HF_DATASETS_CACHE`` to a directory all ranks share."""
 
 import contextlib
+import dataclasses
 import functools
 import inspect
+import json
 import logging
+import multiprocessing
 import os
 import shutil
 import types
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import datasets
@@ -18,6 +21,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict, load_from_disk
 from datasets import fingerprint as hf_fingerprint
+from datasets.table import ConcatenationTable, MemoryMappedTable
 from multiprocess.reduction import ForkingPickler
 from trl.data_utils import _pack_bfd, _pack_wrapped
 
@@ -331,6 +335,73 @@ def coordinated_dataset_operation(
     return result
 
 
+@dataclasses.dataclass(frozen=True)
+class _SpanWriter:
+    spans: tuple[tuple[int, int], ...]
+    paths: tuple[str, ...]
+    write: Callable[[int, str], None]
+
+
+# The span writer a forked worker adopts from its pool initializer, so its corpus is inherited, never pickled.
+_inherited_span_writer: "_SpanWriter | None" = None
+
+
+def _adopt_span_writer(writer: _SpanWriter) -> None:
+    global _inherited_span_writer
+    _inherited_span_writer = writer
+
+
+def _write_span(index: int) -> None:
+    writer = _inherited_span_writer
+    writer.write(index, writer.paths[index])
+
+
+def _dataset_from_arrow_files(paths: Sequence[str], fingerprint: str) -> Dataset:
+    """The files as one dataset, each span memory-mapped: a pickled dataset carries their paths, not their rows."""
+    blocks = [[MemoryMappedTable.from_file(path)] for path in paths]
+    return Dataset(ConcatenationTable.from_blocks(blocks), fingerprint=fingerprint)
+
+
+def run_coordinated_spans(
+    dataset: Dataset,
+    spans: Sequence[tuple[int, int]],
+    operation_name: str,
+    num_proc: int,
+    cache_file_name: str,
+    write: Callable[[int, str], None],
+    check: Callable[[], None] | None = None,
+) -> Dataset:
+    """COLLECTIVE: each span ``write``s one Arrow file from a forked worker that inherits it, and every rank maps the
+    files back in order. A manifest written last names the set, so a rank at another worker count reuses it."""
+    stem = cache_file_name.removesuffix(".arrow")
+
+    def build(**_operation_kwargs) -> Dataset:
+        if check is not None:
+            check()
+        cache_dir = ensure_cache_dir()
+        manifest = os.path.join(cache_dir, f"{stem}.spans.json")
+        try:
+            with open(manifest) as handle:
+                paths = [os.path.join(cache_dir, name) for name in json.load(handle)]
+        except FileNotFoundError:
+            paths = [os.path.join(cache_dir, f"{stem}.span-{index:03d}.arrow") for index in range(len(spans))]
+            if len(spans) == 1:
+                write(0, paths[0])
+            else:
+                context = multiprocessing.get_context("fork")
+                writer = _SpanWriter(tuple(spans), tuple(paths), write)
+                with context.Pool(len(spans), initializer=_adopt_span_writer, initargs=(writer,)) as pool:
+                    for _ in pool.imap_unordered(_write_span, range(len(spans))):
+                        pass
+            partial = f"{manifest}.tmp-{os.getpid()}"
+            with open(partial, "w") as handle:
+                json.dump([os.path.basename(path) for path in paths], handle)
+            os.replace(partial, manifest)
+        return _dataset_from_arrow_files(paths, cache_file_name)
+
+    return coordinated_dataset_operation(build, dataset, operation_name, num_proc, cache_file_name)
+
+
 @contextlib.contextmanager
 def scratch_dataset_maps(staging_dir: str):
     """Every map inside the block writes under ``staging_dir``, removed on exit, including maps that would otherwise
@@ -423,11 +494,10 @@ def coordinated_map_and_filter(
     return filtered
 
 
-def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strategy: str) -> pa.Table:
-    """Packed rows of each ``_PACK_BATCH_ROWS``-row batch from a ``batch_start``, packed alone as in TRL's map."""
-    packer = _TRL_PACKERS[strategy]
-    starts = batch_starts.column("batch_start").to_pylist()
-    return pa.concat_tables([packer(rows[start : start + _PACK_BATCH_ROWS], seq_length) for start in starts])
+def _unit_spans(unit_count: int, count: int) -> list[tuple[int, int]]:
+    """``count`` contiguous ranges of whole :data:`_PACK_BATCH_ROWS`-row units."""
+    bounds = [(index * unit_count) // count for index in range(count + 1)]
+    return list(zip(bounds[:-1], bounds[1:], strict=True))
 
 
 def coordinated_pack(
@@ -437,9 +507,9 @@ def coordinated_pack(
     split: str = "train",
     num_proc: int = DATASET_NUM_PROC,
 ) -> Dataset:
-    """COLLECTIVE: TRL's ``pack_dataset`` into a deterministic cache file the other ranks reuse. Workers pack whole
-    batches, so rows match TRL's single-process pack at any worker count. The packed rows carry no ``attention_mask``:
-    the packing collator builds its own and drops it."""
+    """COLLECTIVE: TRL's ``pack_dataset`` into a deterministic cache file the other ranks reuse. Each forked worker
+    packs whole units, so rows match TRL's single-process pack at any worker count. The packed rows carry no
+    ``attention_mask``: the packing collator builds its own and drops it."""
     if strategy not in _TRL_PACKERS:
         raise ValueError(f"Invalid packing strategy {strategy!r}: TRL packs with one of {sorted(_TRL_PACKERS)}.")
     operation_name = f"packing the {split} split"
@@ -447,25 +517,34 @@ def coordinated_pack(
     # Wrapped rows once packed without ``seq_lengths``: a distinct name never serves those.
     cache_strategy = "wrapped_documents" if strategy == "wrapped" else strategy
     cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
-    # Workers split the map's input contiguously at any boundary, so its rows are the batches, never the documents.
-    batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _PACK_BATCH_ROWS))})
-    num_proc = max(1, min(num_proc, len(batch_starts)))  # no idle worker, and no datasets warning about one
-    pack = functools.partial(
-        _pack_batches, rows=documents.with_format("arrow"), seq_length=seq_length, strategy=strategy
-    )
-    if _maps_in_workers(num_proc):
-        pack = _PickledOnceCallable(pack, None, cache_file_name)
+    unit_count = -(-len(dataset) // _PACK_BATCH_ROWS)
+    num_proc = max(1, min(num_proc, unit_count))  # no idle worker, and no datasets warning about one
+    spans = _unit_spans(unit_count, num_proc)
+    rows = documents.with_format("arrow")
+    packer = _TRL_PACKERS[strategy]
 
-    def pack_rows(**operation_kwargs) -> Dataset:
+    def check() -> None:
         if not len(dataset):  # inside the work, so a rank's empty shard raises on every rank
             raise ValueError(f"Cannot pack the {split} split: it has no rows.")
-        return batch_starts.with_format("arrow").map(
-            pack, batched=True, batch_size=1, remove_columns=["batch_start"], desc=operation_name, **operation_kwargs
-        )
 
-    packed = coordinated_dataset_operation(
-        pack_rows, dataset=dataset, operation_name=operation_name, num_proc=num_proc, cache_file_name=cache_file_name
-    )
+    def write(index: int, path: str) -> None:
+        first, last = spans[index]
+        sink = writer = None
+        try:
+            for unit in range(first, last):
+                start = unit * _PACK_BATCH_ROWS
+                table = packer(rows[start : start + _PACK_BATCH_ROWS], seq_length)
+                if writer is None:
+                    sink = pa.OSFile(path, "wb")
+                    writer = pa.ipc.new_stream(sink, table.schema)
+                writer.write_table(table)
+        finally:
+            if writer is not None:
+                writer.close()
+            if sink is not None:
+                sink.close()
+
+    packed = run_coordinated_spans(dataset, spans, operation_name, num_proc, cache_file_name, write, check=check)
     # TRL's own restore: the input's format, its format columns joined by the ones the packer added.
     source_format = documents.format
     added = [name for name in packed.column_names if name not in documents.column_names]

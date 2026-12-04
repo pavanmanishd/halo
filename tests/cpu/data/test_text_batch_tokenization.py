@@ -241,7 +241,7 @@ def test_a_cached_split_is_reused_at_any_worker_count(tmp_path, monkeypatch):
     def refuse(*args, **kwargs):
         raise AssertionError("a cached split was encoded again")
 
-    monkeypatch.setattr(text_encode, "_encode_spans", refuse)
+    monkeypatch.setattr(text_encode, "_write_text_span", refuse)
     for num_proc in (4, 2):
         again = tokenize_dataset(dataset, tokenizer, _config(32, True, True, num_proc=num_proc))
         assert again["input_ids"] == first["input_ids"], f"num_proc={num_proc} did not reuse the cached split"

@@ -88,7 +88,7 @@ def _tokenizer_content_sig(val: Any) -> str | None:
             state = json.loads(backend.to_str())
             for key in _MUTABLE_BACKEND_STATE_KEYS:
                 state.pop(key, None)
-            return hashlib.md5(json.dumps(state, sort_keys=True).encode()).hexdigest()[:16]
+            return hashlib.md5(json.dumps(state).encode()).hexdigest()[:16]
         get_vocab = getattr(val, "get_vocab", None)
         if callable(get_vocab):
             return hashlib.md5(json.dumps(sorted(get_vocab().items())).encode()).hexdigest()[:16]

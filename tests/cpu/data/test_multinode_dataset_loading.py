@@ -138,15 +138,15 @@ def _pack_worker(rank: int, tmp_dir: str) -> None:
     """Pack on every rank, the pack raising on the main rank only."""
     PartialState()
 
-    real_pack_batches = coordinated_map_module._pack_batches
+    real_pack = coordinated_map_module._TRL_PACKERS["bfd"]
 
     def pack_failing_on_main(*args, **kwargs):
         _count_call(tmp_dir, rank, "pack")
         if rank == 0:
             raise OSError("No space left on device")
-        return real_pack_batches(*args, **kwargs)
+        return real_pack(*args, **kwargs)
 
-    coordinated_map_module._pack_batches = pack_failing_on_main
+    coordinated_map_module._TRL_PACKERS["bfd"] = pack_failing_on_main
     try:
         coordinated_map_module.coordinated_pack(
             Dataset.from_dict({"input_ids": [[1, 2], [3]]}), seq_length=4, num_proc=1
@@ -154,6 +154,8 @@ def _pack_worker(rank: int, tmp_dir: str) -> None:
         outcome = "NO RAISE"
     except BaseException as exc:
         outcome = f"{type(exc).__name__}: {exc}"
+    finally:
+        coordinated_map_module._TRL_PACKERS["bfd"] = real_pack
     _record(tmp_dir, rank, outcome)
 
 

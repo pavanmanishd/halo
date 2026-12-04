@@ -287,18 +287,19 @@ A second run to an output exits before the input loads while another bakes it wi
 (the lock sits beside the scratch directory). Bakes of one output from hosts with different caches are not
 serialized.
 
-Each chat or VLM tokenize, label and pack map writes a full copy of the corpus, and a filter writes one index per
-kept row. The text tokenize writes one file of `input_ids` per span and copies no text. The tool writes them to a
-scratch directory under `HF_DATASETS_CACHE`, removed when the bake
+Each chat or VLM tokenize and label map writes a full copy of the corpus, and a filter writes one index per
+kept row. The text tokenize and the pack each write their rows once, one Arrow file per span. The tool writes them
+to a scratch directory under `HF_DATASETS_CACHE`, removed when the bake
 ends, so peak disk there is those copies, plus the baked dataset for an S3 or Hub output. The directory
 is named after `--output`, so a rerun to the same output first removes the copies a killed bake left
 there. Completion-only labels are stored at the integer width of `input_ids` (`int32`).
 
 A map's callable is pickled once per map, not per worker task (`_PickledOnceCallable`,
 `halo/data/pipeline/coordinated_map.py`), so a 190-worker bake of `HuggingFaceH4/ultrachat_200k` takes 69 s as chat
-rows and 50 s as packed text. The text tokenize pickles nothing: its span workers inherit the tokenizer.
+rows and 50 s as packed text. The text tokenize and the pack pickle nothing: their span workers inherit the corpus.
 
-The pack runs on the `--num_proc` workers too. TRL packs each 1000-row batch on its own, so every worker
+The pack runs on the `--num_proc` forked workers too, one contiguous run of whole 1000-row batches each, and each
+writes one Arrow file the load rank maps back in order. TRL packs each 1000-row batch on its own, so every worker
 packs whole batches and the artifact holds the same rows at any worker count. Packed rows store no
 `attention_mask` (the packing collator builds its own and drops it), so a packed full-sequence text artifact
 holds `input_ids` and `seq_lengths` alone, about 4 bytes per token.
