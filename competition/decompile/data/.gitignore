@@ -1,0 +1,8 @@
+sdists/
+items/
+items_*/
+sft/
+sft_*/
+grpo/
+fresh.jsonl
+eval*.json
