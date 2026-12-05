@@ -45,13 +45,15 @@ def _row_quant_kernel(x_ptr, out_ptr, scale_ptr, K: tl.constexpr, BLOCK_K: tl.co
         amax = tl.maximum(amax, tl.max(tl.abs(block)))
     # mul_rn and div_rn, not Triton's `/`: its operator is the approximate div.full.f32, whose last bits the eager form
     # does not share, and the eager reciprocal is a correctly rounded 1/x.
-    scale = mul_rn(tl.maximum(amax, _FLOOR), _INV_MAX)
+    scale = mul_rn(tl.maximum(amax, _FLOOR), tl.full([], _INV_MAX, tl.float32))
     inv_scale = tl.math.div_rn(_ONE, scale)
     tl.store(scale_ptr + row, scale)
     for start in tl.static_range(0, K, BLOCK_K):
         cols = start + tl.arange(0, BLOCK_K)
         block = tl.load(row_ptr + cols, mask=cols < K, other=0.0).to(tl.float32)
-        quantized = mul_rn(block, inv_scale).to(tl.float8e4nv, fp_downcast_rounding="rtne")
+        quantized = mul_rn(block, tl.broadcast_to(inv_scale, block.shape)).to(
+            tl.float8e4nv, fp_downcast_rounding="rtne"
+        )
         tl.store(out_ptr + row * K + cols, quantized, mask=cols < K)
 
 
