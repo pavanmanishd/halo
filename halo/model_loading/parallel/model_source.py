@@ -16,6 +16,7 @@ from huggingface_hub.errors import HFValidationError, LocalEntryNotFoundError
 from transformers import AutoConfig, PretrainedConfig
 
 from halo.checkpoint.format import SAFETENSORS_INDEX_FILE, index_declares_ep_shards
+from halo.checkpoint.hub_files import duplicate_copy_ignore_patterns
 from halo.checkpoint.reading import (
     ep_sharded_checkpoint_reason,
     read_checkpoint_index,
@@ -132,12 +133,16 @@ def _resolve_on_this_rank(
     snapshot."""
     if os.path.isdir(model_name_or_path):
         return _SourceView(_LOCAL_DIRECTORY)
+    # A repo's duplicate consolidated copy is no rank's weight file, so only the rank that fetches lists the repo for it.
+    ignored = [] if whole_repo else list(HUB_SUBFOLDER_IGNORE_PATTERNS)
+    if fetch:
+        ignored.extend(duplicate_copy_ignore_patterns(model_name_or_path, revision))
     try:
         snapshot = snapshot_download(
             model_name_or_path,
             revision=revision,
             local_files_only=not fetch or is_offline_mode(),
-            ignore_patterns=None if whole_repo else list(HUB_SUBFOLDER_IGNORE_PATTERNS),
+            ignore_patterns=ignored or None,
         )
     except (HFValidationError, LocalEntryNotFoundError) as exc:
         raise FileNotFoundError(_unresolvable_reason(model_name_or_path, revision, exc if fetch else None)) from exc

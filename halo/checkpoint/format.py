@@ -4,6 +4,7 @@ weightless checkpoint, an LR schedule re-warming from step 0, an orphaned shard)
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from fnmatch import fnmatch
 
 from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR
@@ -110,12 +111,24 @@ RESUME_SIDECAR_PREFIXES = ("rng_state", PREFETCH_PENDING_PREFIX)
 WEIGHT_DUMP_DIRS = ("original", "consolidated", "metal")
 # The dumps as Hub-download patterns: a checkpoint tool's fetch skips them as the aux copy does.
 WEIGHT_DUMP_IGNORE_PATTERNS = tuple(f"{name}/*" for name in WEIGHT_DUMP_DIRS)
+# A repo may also root-carry a second, consolidated copy of the whole checkpoint beside its HF-layout shards (Mistral
+# Small 4 ships 121 GB of ``model-*`` and another 121 GB of ``consolidated-*``); no reader here opens that copy.
+CONSOLIDATED_INDEX_FILE = "consolidated.safetensors.index.json"
+CONSOLIDATED_SHARD_GLOB = "consolidated*.safetensors"
+DUPLICATE_COPY_IGNORE_PATTERNS = (CONSOLIDATED_INDEX_FILE, CONSOLIDATED_SHARD_GLOB)
 
 # sentence-transformers checkpoint files.
 ST_MODULES_FILE = "modules.json"
 ST_MODEL_SETTINGS_FILE = "config_sentence_transformers.json"
 # The model-level settings the embedding trainer writes back and the parallel embedding loader carries over.
 ST_CARRIED_MODEL_SETTINGS = ("prompts", "default_prompt_name", "similarity_fn_name")
+
+
+def carries_duplicate_weight_copy(files: Iterable[str]) -> bool:
+    """Whether a repo's listing holds an HF-layout index and a consolidated copy beside it, which every reader here can
+    do without. A repo whose weights are that copy alone reads False: it is the only copy such a repo has."""
+    named = set(files)
+    return SAFETENSORS_INDEX_FILE in named and any(fnmatch(name, CONSOLIDATED_SHARD_GLOB) for name in named)
 
 
 def ep_shard_filename(rank: int, world_size: int) -> str:

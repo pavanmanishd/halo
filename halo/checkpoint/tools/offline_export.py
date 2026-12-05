@@ -33,6 +33,7 @@ from halo.checkpoint.format import (
     is_per_rank_resume_file,
     optimizer_shard_filename,
 )
+from halo.checkpoint.hub_files import duplicate_copy_ignore_patterns
 from halo.checkpoint.hub_layout import save_pretrained_layout
 from halo.checkpoint.model_card import tag_exported_model_card
 from halo.checkpoint.reading import (
@@ -260,15 +261,17 @@ def save_full_checkpoint(
 
 def resolve_checkpoint_source(model_id: str, revision: str | None = None) -> str:
     """A local directory as-is; a Hub id through the download cache, cache-only when offline, as a call that may fetch
-    lists a pinned commit's files through the Hub. The fetch leaves vendor weight dumps behind, which no tool reads."""
+    lists a pinned commit's files through the Hub. The fetch leaves vendor weight dumps behind, which no tool reads, and
+    a repo's duplicate consolidated copy beside its HF-layout shards."""
     if os.path.isdir(model_id):
         return model_id
     logger.info(f"Resolving {model_id} through the HF cache (HF_HOME)...")
+    ignored = [*WEIGHT_DUMP_IGNORE_PATTERNS, *duplicate_copy_ignore_patterns(model_id, revision)]
     return snapshot_download(
         model_id,
         revision=revision,
         local_files_only=is_offline_mode(),
-        ignore_patterns=list(WEIGHT_DUMP_IGNORE_PATTERNS),
+        ignore_patterns=ignored,
     )
 
 

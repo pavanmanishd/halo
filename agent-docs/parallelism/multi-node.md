@@ -264,7 +264,10 @@ read, every policy, frozen reference and teacher load, a trainer's own model-id 
   filesystem, each node's local rank 0 under `DIST_INPUT_SHARED_FILESYSTEM=0`. It takes the
   repository's top-level files at the revision, where a model's config, tokenizer, weights and remote
   code sit, so the weight formats a repo also ships in subfolders (gpt-oss's `original/` and `metal/`)
-  stay on the Hub. The default embedding backbone is the exception: a sentence-transformers pipeline
+  stay on the Hub. A repo that root-carries a second, consolidated copy of the same weights beside its
+  HF-layout shards (Mistral Small 4 ships 121 GB of `model-*` and another 121 GB of `consolidated-*`)
+  keeps only the HF layout: the fetching rank lists the repo once and skips that copy, and a repo whose
+  weights are that copy alone keeps it. The default embedding backbone is the exception: a sentence-transformers pipeline
   keeps its modules in subfolders, so it takes the whole repository, `onnx/` and `openvino/` exports
   included. Under `HF_HUB_OFFLINE` the fetching rank reads its cache like every other rank, so a pinned
   revision resolves from a complete cached snapshot.
