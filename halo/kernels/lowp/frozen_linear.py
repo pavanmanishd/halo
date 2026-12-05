@@ -82,6 +82,11 @@ class FrozenBaseFP8Linear(nn.Module):
                 "FrozenBaseFP8Linear holds a weight it never quantizes again, so a trainable base would train "
                 "against a gradient nothing computes. Quantize only a frozen base layer."
             )
+        if linear.weight.dtype is not torch.bfloat16:
+            raise ValueError(
+                f"FrozenBaseFP8Linear returns bf16, which a {linear.weight.dtype} base's consumer would not expect; "
+                f"the flag serves a bf16 run."
+            )
         weight = linear.weight.detach()
         self.in_features, self.out_features = linear.in_features, linear.out_features
         weight_fwd, scale_fwd = _quantize_per_row(weight)

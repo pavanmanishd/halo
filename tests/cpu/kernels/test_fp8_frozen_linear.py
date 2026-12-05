@@ -113,6 +113,13 @@ def test_a_trainable_base_is_refused():
         FrozenBaseFP8Linear(linear)
 
 
+def test_a_base_that_is_not_bf16_is_refused():
+    linear = _random_linear(640, 640).to(torch.float32)
+
+    with pytest.raises(ValueError, match="bf16"):
+        FrozenBaseFP8Linear(linear)
+
+
 def test_a_layer_the_kernel_cannot_tile_stays_in_bf16(monkeypatch):
     monkeypatch.setenv(FP8_FROZEN_BASE_ENV, "1")
     model = _adapted(target_modules=["odd"], model=_Untileable())

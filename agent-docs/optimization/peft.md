@@ -515,7 +515,9 @@ changes no point's peak memory. `swap_frozen_base_linears` runs once, after the 
 (`prepare_policy_model`, and `DistributedSFTTrainer.__init__` for the TRL-built one), and leaves everything else — LoRA
 A/B and their dropout, norms, embeddings, `lm_head`, the vision tower, and every trainable parameter — in the run dtype.
 A projection `_scaled_mm` cannot tile (an edge that is not a multiple of 16) or that is narrower than 512 channels stays
-in bf16, which keeps Glimmer's 256-wide k/v projections off the path.
+in bf16, which keeps Glimmer's 256-wide k/v projections off the path. There is no short-row fallback: a bf16 one would
+have to dequantize the weight inside the forward, which costs more than the GEMM it replaces, so the swap is decided
+once at load and not per row count.
 
 Both GEMMs are a rounding away from bf16's, not bit-identical: on the CPU emulation of the scaled matmul (a cast to
 e4m3 and back, then an fp32 matmul) a Gaussian layer's output and input gradient land within 4% of bf16's relative
@@ -523,8 +525,8 @@ Frobenius error, and the direction survives at a cosine above 0.999
 (`tests/cpu/kernels/test_fp8_frozen_linear.py`). A judged point has to measure the loss drift this leaves before
 relying on it.
 
-The swap refuses a DoRA layer, whose magnitude vector rescales the weight it replaced, and a trainable base. It is a
-training-time switch: a swapped model cannot be merged or reloaded from a bf16 checkpoint, so adapters are saved and
+The swap refuses a DoRA layer, whose magnitude vector rescales the weight it replaced, a base that is not bf16 (the
+scaled matmul returns bf16), and a trainable base. It is a training-time switch: a swapped model cannot be merged or reloaded from a bf16 checkpoint, so adapters are saved and
 exported as usual and the base is re-read from the checkpoint.
 
 ## Checkpoint saving
