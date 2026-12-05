@@ -59,6 +59,11 @@ def original_code(entry: items.Item):
     return verifier.find_function(module, entry.name)
 
 
+def over_budget(seconds: float, budget_minutes: float) -> bool:
+    """The organisers allow two hours per seed for one served-model run, grading included."""
+    return seconds > budget_minutes * 60
+
+
 def run_once(backend, entries: list[items.Item], seed: int, args: argparse.Namespace) -> dict:
     originals = [original_code(entry) for entry in entries]
     conversations = [prompt.render_prompt(entry.listing) for entry in entries]
@@ -69,7 +74,7 @@ def run_once(backend, entries: list[items.Item], seed: int, args: argparse.Names
     for turn in range(1, args.turns + 1):
         if not pending:
             break
-        print(f"[seed {seed}] turn {turn}: {len(pending)} items", flush=True)
+        turn_started = time.monotonic()
         outputs = backend.complete(
             [conversations[index] for index in pending],
             max_new_tokens=args.max_new_tokens,
@@ -91,6 +96,11 @@ def run_once(backend, entries: list[items.Item], seed: int, args: argparse.Names
             ]
             still_pending.append(index)
         pending = still_pending
+        print(
+            f"[seed {seed}] turn {turn}: {len(outputs)} items, {len(solved)} solved, "
+            f"{time.monotonic() - turn_started:.0f}s",
+            flush=True,
+        )
     seconds = time.monotonic() - started
 
     rows = [
@@ -109,6 +119,7 @@ def run_once(backend, entries: list[items.Item], seed: int, args: argparse.Names
         "metrics": metrics(rows),
         "by_bucket": by_field(rows, "bucket"),
         "seconds": seconds,
+        "over_budget": over_budget(seconds, args.budget_minutes),
         "rows": rows,
     }
 
@@ -168,9 +179,15 @@ def evaluate(backend, entries: list[items.Item], seeds: list[int], args: argpars
         print(
             f"[{label}] seed {seed}: turn-1 {run['metrics'][FIRST_TURN]:.3f}  "
             f"verified@{args.turns} {run['metrics'][ALL_TURNS]:.3f}  "
-            f"({run['metrics']['failed']} failed, {run['seconds']:.0f}s)",
+            f"({run['metrics']['failed']} failed, {run['seconds'] / 60:.1f} min of {args.budget_minutes:g})",
             flush=True,
         )
+        if run["over_budget"]:
+            print(
+                f"[{label}] seed {seed}: over the {args.budget_minutes:g}-minute budget; "
+                f"drop --count or --turns before reporting this number",
+                flush=True,
+            )
         for bucket, bucket_metrics in run["by_bucket"].items():
             print(
                 f"[{label}]   {bucket:<8} n={bucket_metrics['items']:<4} "
@@ -182,6 +199,8 @@ def evaluate(backend, entries: list[items.Item], seeds: list[int], args: argpars
         "model": backend.name,
         "turns": args.turns,
         "runs": [{key: value for key, value in run.items() if key != "rows"} for run in runs],
+        "budget_minutes": args.budget_minutes,
+        "over_budget": any(run["over_budget"] for run in runs),
         "aggregate": aggregate(runs),
         "by_bucket": by_field([row for run in runs for row in run["rows"]], "bucket"),
         "failure_kinds": failure_kinds([row for run in runs for row in run["rows"]]),
@@ -211,6 +230,12 @@ def main() -> None:
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--max-new-tokens", type=int, default=800)
     parser.add_argument("--general-check", action="store_true")
+    parser.add_argument(
+        "--budget-minutes",
+        type=float,
+        default=120.0,
+        help="wall clock allowed per seed, the organisers' two hours on a served model",
+    )
     parser.add_argument("--output", type=Path, help="write the full result JSON here")
     args = parser.parse_args()
 
@@ -275,7 +300,8 @@ def main() -> None:
         "seconds": time.monotonic() - started,
         "results": results,
     }
-    print(json.dumps({"summary": _summary(results), "seconds": report["seconds"]}, indent=2))
+    print(json.dumps({"summary": _summary(results), "seconds": round(report["seconds"], 1)}, indent=2))
+    print(f"total {report['seconds'] / 60:.1f} min")
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report, indent=2) + "\n")
@@ -290,6 +316,8 @@ def _summary(results: list[dict]) -> list[dict]:
             ALL_TURNS: round(result["aggregate"][ALL_TURNS]["mean"], 4),
             "by_bucket": {bucket: round(value[ALL_TURNS], 4) for bucket, value in result["by_bucket"].items()},
             "failure_kinds": result["failure_kinds"],
+            "minutes_per_seed": round(statistics.fmean(run["seconds"] for run in result["runs"]) / 60, 2),
+            "over_budget": result["over_budget"],
         }
         for result in results
     ]

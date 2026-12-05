@@ -161,10 +161,20 @@ python competition/decompile/eval.py --model decompile --splits eval fresh --tur
 ```
 
 The route is printed before anything loads, and the report records it. A hosted OpenAI-compatible endpoint works
-the same way with `--base-url` and `--api-key-env`. Two hours per seed is the budget a served model needs for 100
-items at three turns: turn 1 is one generation per item, and each repair turn only regenerates the items that
-failed, so the cost is near a single pass plus the repair tail. On `generate` the same run takes the weight load
-plus the same generation — see the queue notes for the measured wall clock.
+the same way with `--base-url` and `--api-key-env`.
+
+**Time.** The organisers allow two hours per seed for one served-model run, grading included, and 30 minutes for
+everything else. The run is sized to fit: 100 items per split, turn 1 is one generation per item, and each repair
+turn only regenerates the items that failed, so three turns cost about one pass plus the repair tail. Every turn
+prints its own elapsed time, each run prints `N.N min of 120`, and the summary carries `minutes_per_seed` and
+`over_budget`, which trips above `--budget-minutes` (default 120). If a run goes over, cut `--count` or `--turns`
+before reporting the number: 1.4 h for 200 items at three turns means about 45 minutes per 100. The
+`generate` fallback adds a 3-minute weight load to the same generation and is the slower path, not a different
+budget.
+
+**Nothing is installed.** The checker is `compile()`, `dis` and `ast` from the image's Python 3.12, so the eval
+downloads no toolchain and pip-installs nothing at start; there is no first-run install step to time. The tokenizer
+is the only download and only `build_sft.py` asks for it.
 
 The verifier never runs the candidate, so the eval has no sandbox to configure: `compile()` builds a code object
 and is compared, nothing else. A test pins that down with a module body that would write a file and one that
@@ -217,6 +227,21 @@ scan → 480 items, 24 of them in `>400`.
 
 Not verified here: the HuggingFace and OpenAI backends against a real model, both Halo recipes on GPU, and the
 full 1,500-package download — those are the queue jobs the orchestrator runs.
+
+## What a submission ships
+
+| Item | Where | State |
+|---|---|---|
+| LoRA adapter | HuggingFace Hub, public at submission | recipe and seed in `configs/` |
+| Training data | HuggingFace Hub dataset, public at submission | `build_sft.py` output plus `replay.jsonl`, card in `DATASET.md` |
+| Dataset card | `DATASET.md`, copied to the Hub repo | every package and licence named, `data/packages.jsonl` is the ledger |
+| Eval | `competition/decompile/eval.py`, one command, judged on `VLLM_SERVER_URL` | base and tuned numbers in the results table |
+| General check | inside the same command, `--general-check` | five areas, base and tuned |
+| Writeup | HuggingFace Space (public, no sign-in), its source in the same repo | the results table, the per-bucket story, the fresh split |
+| Post | X, linking the writeup | — |
+
+The writeup is not written here: it belongs with the Space, and its numbers come from the results table above once
+the runs land.
 
 ## Limitations
 

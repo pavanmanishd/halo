@@ -169,7 +169,13 @@ def test_the_grpo_row_shape_is_what_offline_grpo_reads():
 
 
 def namespace(**kwargs) -> SimpleNamespace:
-    defaults = {"turns": 1, "max_new_tokens": 200, "temperature": 0.0, "general_check": False}
+    defaults = {
+        "turns": 1,
+        "max_new_tokens": 200,
+        "temperature": 0.0,
+        "general_check": False,
+        "budget_minutes": 120.0,
+    }
     return SimpleNamespace(**{**defaults, **kwargs})
 
 
@@ -193,6 +199,20 @@ def test_the_agent_loop_reports_turn_one_and_verified_at_k_separately():
     assert all(
         row["failure"].startswith(("instructions", "consts", "freevars", "flags", "cellvars")) for row in run["rows"]
     )
+
+
+def test_the_run_reports_its_elapsed_time_against_the_two_hour_budget(capsys):
+    entries = sample_items()
+    gold = backends.build_backend("dummy:gold", backends.examples_from_items(entries))
+    run = decompile_eval.run_once(gold, entries, 0, namespace())
+    assert run["seconds"] >= 0.0
+    assert run["over_budget"] is False
+    printed = capsys.readouterr().out
+    assert "turn 1: " in printed and "solved" in printed
+    assert decompile_eval.over_budget(7201, 120.0) is True
+    assert decompile_eval.over_budget(7100, 120.0) is False
+    tight = namespace(budget_minutes=0.0)
+    assert decompile_eval.run_once(gold, entries, 0, tight)["over_budget"] is True
 
 
 def test_a_failed_turn_appends_exactly_one_assistant_and_one_feedback_message():
