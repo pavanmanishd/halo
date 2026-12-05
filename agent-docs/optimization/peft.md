@@ -526,8 +526,9 @@ Frobenius error, and the direction survives at a cosine above 0.999
 relying on it.
 
 The swap refuses a DoRA layer, whose magnitude vector rescales the weight it replaced, a base that is not bf16 (the
-scaled matmul returns bf16), and a trainable base. It is a training-time switch: a swapped model cannot be merged or reloaded from a bf16 checkpoint, so adapters are saved and
-exported as usual and the base is re-read from the checkpoint.
+scaled matmul returns bf16), and a trainable base. It is a training-time switch: a swapped model cannot be merged or
+reloaded from a bf16 checkpoint, so adapters are saved and exported as usual and the base is re-read from the
+checkpoint.
 
 ## Checkpoint saving
 
