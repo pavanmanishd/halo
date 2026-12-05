@@ -45,12 +45,12 @@ def _adapted(model: nn.Module | None = None, **config) -> nn.Module:
     return inject_adapter_in_model(LoraConfig(r=4, init_lora_weights=False, **config), model or _Tiny())
 
 
-def _random_linear(in_features: int, out_features: int, seed: int = 0) -> nn.Linear:
+def _random_linear(in_features: int, out_features: int, seed: int = 0, *, bias: bool = True) -> nn.Linear:
     """A frozen bf16 layer whose output channels differ in magnitude, as a checkpoint's do."""
     generator = torch.Generator().manual_seed(seed)
     weight = torch.randn(out_features, in_features, dtype=torch.bfloat16, generator=generator)
     weight *= torch.exp(torch.linspace(-2.3, 0.0, out_features, dtype=torch.bfloat16))[:, None]
-    linear = nn.Linear(in_features, out_features, dtype=torch.bfloat16)
+    linear = nn.Linear(in_features, out_features, bias=bias, dtype=torch.bfloat16)
     with torch.no_grad():
         linear.weight.copy_(weight)
     linear.requires_grad_(False)
@@ -255,6 +255,40 @@ def test_a_frozen_bias_carries_no_gradient_and_a_trainable_one_does():
     assert torch.equal(swapped.bias.grad, torch.full_like(swapped.bias.grad, 8.0))
 
 
+@pytest.mark.parametrize("magnitude", [1.0, 1e-4, 1e-6, 1e-8])
+def test_a_row_of_any_magnitude_keeps_its_own_scale(magnitude):
+    """A row's scale comes from its own amax, so a token whose activations are 1e-8 of its neighbours' quantizes onto
+    e4m3's full range instead of onto a floor. A floor on the amax would put every one of its elements below e4m3's
+    smallest subnormal and zero the row."""
+    linear = _random_linear(1024, 512, bias=False)
+    act = torch.randn(8, 1024, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(10))
+    act[0] *= magnitude
+    expected = linear(act)
+
+    actual = FrozenBaseFP8Linear(linear)(act)
+
+    assert _relative_error(actual[0], expected[0]) <= TOLERANCE
+    assert _cosine(actual[0], expected[0]) >= MIN_COSINE
+
+
+@pytest.mark.parametrize("magnitude", [1.0, 1e-4, 1e-6, 1e-8])
+def test_a_cotangent_of_any_magnitude_keeps_its_input_gradient(magnitude):
+    """A mean-reduced loss hands the base a cotangent at 1e-4 to 1e-8: the input gradient has to survive that, and a
+    floor on the amax at e4m3's own smallest normal would zero it outright."""
+    linear = _random_linear(1024, 512)
+    act = torch.randn(8, 1024, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(11), requires_grad=True)
+    grad_output = torch.randn(8, 512, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(12))
+    grad_output *= magnitude
+    (expected,) = torch.autograd.grad(linear(act), act, grad_output)
+    swapped_act = act.detach().clone().requires_grad_(True)
+
+    (actual,) = torch.autograd.grad(FrozenBaseFP8Linear(linear)(swapped_act), swapped_act, grad_output)
+
+    assert actual.abs().max() > 0, "the input gradient was zeroed"
+    assert _relative_error(actual, expected) <= TOLERANCE
+    assert _cosine(actual, expected) >= MIN_COSINE
+
+
 def test_a_cpu_tensor_takes_the_eager_quantizer():
     tensor = torch.randn(3, 512, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(4))
 
@@ -304,8 +338,7 @@ def test_the_eager_quantizer_matches_its_written_out_arithmetic():
 
     quantized, scale = row_quant_triton.quantize_rows_eager(tensor)
 
-    written_out = tensor.float().abs().amax(dim=1, keepdim=True).clamp_min(torch.finfo(torch.float8_e4m3fn).tiny)
-    written_out = written_out / 448.0
+    written_out = tensor.float().abs().amax(dim=1, keepdim=True).clamp_min(row_quant_triton.SCALE_FLOOR) / 448.0
     assert torch.equal(scale, written_out)
     assert torch.equal(quantized, (tensor.float() / written_out).to(torch.float8_e4m3fn))
 

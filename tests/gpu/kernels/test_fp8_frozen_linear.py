@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """The real ``_scaled_mm`` path the FP8 frozen base runs on a training card: the rowwise-scaled call at both of a
-layer's orientations, the forward and the input gradient against ``F.linear`` at Muse Glimmer's dense widths, in the
-``[batch, seq, hidden]`` shape a model hands a projection, the two e4m3 copies costing the bytes the bf16 weight did,
+layer's orientations, the fused row quantizer against the eager one byte for byte, the forward and the input gradient
+against ``F.linear`` at Muse Glimmer's dense widths in the ``[batch, seq, hidden]`` shape a model hands a projection
+with a token row and a cotangent four to eight orders down, the two e4m3 copies costing the bytes the bf16 weight did,
 and both GEMMs beating bf16's."""
 
 import torch
@@ -25,6 +26,12 @@ MIN_COSINE = 0.999
 # Glimmer's hidden size: the row length of its attention and MLP gate/up projections, and every activation the step
 # quantizes on the way into them.
 GLIMMER_HIDDEN = 6656
+# The cotangent magnitudes a mean-reduced loss hands a projection: unit-scale in the check's own construction, then the
+# 1e-4 to 1e-8 a loss built from thousands of tokens averages down to.
+COTANGENT_SCALES = (1.0, 1e-4, 1e-6, 1e-8)
+# How far below its neighbours one token row of the forward check is scaled: the magnitude a row of activations reaches
+# on a short, low-energy prompt, and the smallest the check asks a row's own scale to serve.
+SMALL_ROW = 1e-4
 # The end-to-end forward-and-input-gradient rate the kit run's gate needs. A fused quantizer leaves the matmul as the
 # only other term of the step's GEMM cost, and e4m3 doubles its throughput.
 STEP_RATE_GATE = 1.3
@@ -71,7 +78,7 @@ def check_rowwise_scales() -> None:
     expected = (quantized1.float() * scale1) @ (quantized_weight.float() * scale2).t()
     error = _relative_error(actual, expected)
     assert error <= 0.01, f"the scaled matmul is {error:.3f} off the dequantized product: the scales are not read"
-    row_major = _scaled_mm(quantized1, quantized_weight, scale1, scale2.reshape(1, -1))
+    row_major = _scaled_mm(quantized1, quantized_weight.t().contiguous(), scale1, scale2.reshape(1, -1))
     assert _relative_error(row_major, expected) <= 0.01, (
         "a row-major mat2 is refused instead of copied to column-major"
     )
@@ -82,25 +89,40 @@ def check_rowwise_scales() -> None:
 
 
 def check_glimmer_forward() -> None:
+    """The forward against ``F.linear`` at Glimmer's dense widths, in the ``[batch, seq, hidden]`` a model hands a
+    projection, with one token row at :data:`SMALL_ROW` of its neighbours: a scale taken from anything but that row's own
+    amax leaves it below e4m3's smallest subnormal, so the row is judged on its own as well as the tensor."""
     generator = torch.Generator(device=DEV).manual_seed(2)
     for out_features, in_features in SHAPES:
         linear = _frozen_linear(out_features, in_features)
         act = torch.randn(BATCH, TOKENS // BATCH, in_features, dtype=torch.bfloat16, device=DEV, generator=generator)
+        act[0, 0] *= SMALL_ROW
         expected = linear(act)
 
         actual = FrozenBaseFP8Linear(linear)(act)
 
         error, cosine = _relative_error(actual, expected), _cosine(actual, expected)
+        small_error = _relative_error(actual[0, 0], expected[0, 0])
+        small_cosine = _cosine(actual[0, 0], expected[0, 0])
         assert actual.shape == expected.shape, f"[{out_features}, {in_features}]: {actual.shape} for {expected.shape}"
         assert actual.dtype is torch.bfloat16, f"[{out_features}, {in_features}]: {actual.dtype} output"
         assert error <= TOLERANCE, f"[{out_features}, {in_features}] forward is {error:.4f} off bf16"
         assert cosine >= MIN_COSINE, f"[{out_features}, {in_features}] forward cosine {cosine:.6f}"
+        assert small_error <= TOLERANCE, (
+            f"[{out_features}, {in_features}] the {SMALL_ROW:g} row is {small_error:.4f} off"
+        )
+        assert small_cosine >= MIN_COSINE, f"[{out_features}, {in_features}] small row cosine {small_cosine:.6f}"
         log(
-            f"  forward {BATCH}x{TOKENS // BATCH}x{in_features}x{out_features}: {error:.4f} relative, cosine {cosine:.6f}"
+            f"  forward {BATCH}x{TOKENS // BATCH}x{in_features}x{out_features}: {error:.4f} relative, cosine "
+            f"{cosine:.6f}; the {SMALL_ROW:g} row {small_error:.4f} and {small_cosine:.6f}"
         )
 
 
 def check_glimmer_input_gradient() -> None:
+    """The input gradient at Glimmer's dense widths and four cotangent magnitudes, the last three the range a
+    mean-reduced loss hands a projection: a quantizer that floored the cotangent's amax above its own magnitude would
+    zero every row of it, and the gradient's magnitude would still look plausible.
+    """
     generator = torch.Generator(device=DEV).manual_seed(3)
     for out_features, in_features in SHAPES:
         linear = _frozen_linear(out_features, in_features)
@@ -113,22 +135,55 @@ def check_glimmer_input_gradient() -> None:
             generator=generator,
             requires_grad=True,
         )
-        grad_output = torch.randn(
+        base_grad = torch.randn(
             BATCH, TOKENS // BATCH, out_features, dtype=torch.bfloat16, device=DEV, generator=generator
         )
-        (expected,) = torch.autograd.grad(linear(act), act, grad_output)
-        swapped_act = act.detach().clone().requires_grad_(True)
+        for magnitude in COTANGENT_SCALES:
+            grad_output = base_grad * magnitude
+            (expected,) = torch.autograd.grad(linear(act), act, grad_output, retain_graph=True)
+            swapped_act = act.detach().clone().requires_grad_(True)
 
-        (actual,) = torch.autograd.grad(FrozenBaseFP8Linear(linear)(swapped_act), swapped_act, grad_output)
+            (actual,) = torch.autograd.grad(FrozenBaseFP8Linear(linear)(swapped_act), swapped_act, grad_output)
 
-        error, cosine = _relative_error(actual, expected), _cosine(actual, expected)
-        assert actual.shape == expected.shape, f"[{out_features}, {in_features}]: {actual.shape} for {expected.shape}"
-        assert error <= TOLERANCE, f"[{out_features}, {in_features}] input gradient is {error:.4f} off bf16"
-        assert cosine >= MIN_COSINE, f"[{out_features}, {in_features}] input gradient cosine {cosine:.6f}"
-        log(
-            f"  input gradient {BATCH}x{TOKENS // BATCH}x{out_features}x{in_features}: {error:.4f} relative, "
-            f"cosine {cosine:.6f}"
+            error, cosine = _relative_error(actual, expected), _cosine(actual, expected)
+            assert actual.shape == expected.shape, f"[{out_features}, {in_features}]: {actual.shape}"
+            assert actual.abs().max() > 0, (
+                f"[{out_features}, {in_features}] a {magnitude:g} cotangent zeroed the gradient"
+            )
+            assert error <= TOLERANCE, f"[{out_features}, {in_features}] {magnitude:g} gradient is {error:.4f} off"
+            assert cosine >= MIN_COSINE, f"[{out_features}, {in_features}] {magnitude:g} gradient cosine {cosine:.6f}"
+            log(
+                f"  input gradient {BATCH}x{TOKENS // BATCH}x{out_features}x{in_features} at a {magnitude:g} "
+                f"cotangent: {error:.4f} relative, cosine {cosine:.6f}"
+            )
+
+
+def check_memory() -> None:
+    """The two e4m3 copies take exactly the bytes the bf16 weight did."""
+    linear = _frozen_linear(*SHAPES[1])
+    bf16_bytes = linear.weight.numel() * linear.weight.element_size()
+
+    swapped = FrozenBaseFP8Linear(linear)
+
+    copies = sum(buffer.numel() * buffer.element_size() for buffer in (swapped.weight_fwd, swapped.weight_dx))
+    assert copies == bf16_bytes, f"the two e4m3 copies take {copies} bytes where bf16 took {bf16_bytes}"
+    log(
+        f"  [{SHAPES[1][0]}, {SHAPES[1][1]}]: {copies} bytes of e4m3 for {bf16_bytes} of bf16, on {swapped.weight_fwd.device}"
+    )
+
+
+def _differences(source: torch.Tensor, fused: torch.Tensor, eager: torch.Tensor, count: int = 8) -> str:
+    """The first ``count`` elements the two quantizers disagree on, with the value each rounded, so a failure says which
+    side of the rounding or of the scale it fell on."""
+    rows, cols = (fused.view(torch.uint8) != eager.view(torch.uint8)).nonzero(as_tuple=True)
+    lines = [f"  {int(rows.numel())} of {fused.numel()} e4m3 bytes differ:"]
+    for row, col in list(zip(rows.tolist(), cols.tolist(), strict=True))[:count]:
+        lines.append(
+            f"    [{row}, {col}] in {source[row, col].item():.6g}: fused {fused[row, col].float().item():.6g} "
+            f"({int(fused.view(torch.uint8)[row, col])}), eager {eager[row, col].float().item():.6g} "
+            f"({int(eager.view(torch.uint8)[row, col])})"
         )
+    return "\n".join(lines)
 
 
 def check_quantize_bitwise() -> None:
@@ -145,23 +200,15 @@ def check_quantize_bitwise() -> None:
         fused, fused_scale = quantize_rows(tensor)
         eager, eager_scale = quantize_rows_eager(tensor)
 
-        differing = int((fused.view(torch.uint8) != eager.view(torch.uint8)).sum())
-        assert differing == 0, f"[{rows}, {in_features}]: {differing} e4m3 bytes differ from the eager form"
-        assert torch.equal(fused_scale, eager_scale), f"[{rows}, {in_features}]: the per-row scales differ"
+        differing = (fused.view(torch.uint8) != eager.view(torch.uint8)).nonzero()
+        assert differing.shape[0] == 0, (
+            f"[{rows}, {in_features}]: the fused form differs from eager:\n{_differences(tensor, fused, eager)}"
+        )
+        assert torch.equal(fused_scale, eager_scale), (
+            f"[{rows}, {in_features}]: the per-row scales differ, fused {fused_scale.flatten()[:4].tolist()} against "
+            f"eager {eager_scale.flatten()[:4].tolist()}"
+        )
         log(f"  quantize [{rows}, {in_features}]: bit-identical to eager")
-
-
-def check_memory() -> None:
-    linear = _frozen_linear(*SHAPES[1])
-    bf16_bytes = linear.weight.numel() * linear.weight.element_size()
-
-    swapped = FrozenBaseFP8Linear(linear)
-
-    copies = sum(buffer.numel() * buffer.element_size() for buffer in (swapped.weight_fwd, swapped.weight_dx))
-    assert copies == bf16_bytes, f"the two e4m3 copies take {copies} bytes where bf16 took {bf16_bytes}"
-    log(
-        f"  [{SHAPES[1][0]}, {SHAPES[1][1]}]: {copies} bytes of e4m3 for {bf16_bytes} of bf16, on {swapped.weight_fwd.device}"
-    )
 
 
 def _time(fn) -> float:

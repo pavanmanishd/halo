@@ -511,7 +511,9 @@ forward and input gradient through `torch._scaled_mm` (`halo/kernels/lowp/frozen
 `[N, K]` with a scale per output channel; the input gradient reads the transpose, `[K, N]`, with a scale per input
 channel, because its reduction runs over `N`, where the forward's scale cannot be factored out. Activations are
 quantized per token on the fly — a projection's `[batch, seq, hidden]` input flattens into token rows for both GEMMs
-and comes back in its own shape — by one Triton kernel that reads a row for its amax and again to cast it
+and comes back in its own shape — by one Triton kernel that reads a row for its amax and again to cast it; a row's scale
+comes from its own amax with only a `1e-12` floor under it, so a cotangent's rows at 1e-8 under a mean-reduced loss keep
+their full e4m3 range instead of rounding to zero
 (`halo/kernels/lowp/row_quant_triton.py`), compiled at load for each row length the run will hand it; the eager form a
 CPU build takes is the arithmetic that kernel reproduces bit for bit. The bf16 weight is dropped: the two copies take the bytes it did, so a swapped layer
 changes no point's peak memory. `swap_frozen_base_linears` runs once, after the adapter is built

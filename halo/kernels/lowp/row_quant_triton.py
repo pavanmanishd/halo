@@ -6,16 +6,19 @@ import torch
 import triton
 import triton.language as tl
 
-# e4m3's largest magnitude and smallest normal: a row's scale maps its amax onto the first, and an all-zero row clamps
-# to the second instead of dividing by zero.
+# A row's scale maps its amax onto e4m3's largest magnitude.
 E4M3_MAX = 448.0
-E4M3_TINY = torch.finfo(torch.float8_e4m3fn).tiny
+# The floor under a row's amax, which only has to keep an all-zero row from dividing by zero. It is 1e-12 and not e4m3's
+# own smallest normal (2**-6): a floor on the amax is a floor on the row's *magnitude*, and a cotangent's rows run at
+# 1e-4 to 1e-8 under a mean-reduced loss, where a 2**-6 floor puts every element below e4m3's smallest subnormal and
+# zeroes the input gradient.
+SCALE_FLOOR = 1e-12
 # One row's columns per program step: 2 KB of bf16, so a row of the widest projection (19,968) is twenty loads, and its
 # second pass reads the row back out of L2.
 BLOCK_K = 1024
 # A kernel reads a module-level value only as a constexpr.
 _MAX = tl.constexpr(E4M3_MAX)
-_TINY = tl.constexpr(E4M3_TINY)
+_FLOOR = tl.constexpr(SCALE_FLOOR)
 
 # (dtype, K) of the binaries the load-time warm-up compiled.
 _warmed: set[tuple[torch.dtype, int]] = set()
@@ -32,13 +35,14 @@ def _row_quant_kernel(x_ptr, out_ptr, scale_ptr, K: tl.constexpr, BLOCK_K: tl.co
         cols = start + tl.arange(0, BLOCK_K)
         block = tl.load(row_ptr + cols, mask=cols < K, other=0.0).to(tl.float32)
         amax = tl.maximum(amax, tl.max(tl.abs(block)))
-    # The scale and the division are fp32 with one rounding, which is what the eager form does.
-    scale = tl.maximum(amax, _TINY) / _MAX
+    # div_rn, not `/`: Triton's operator is the approximate div.full.f32, whose last bits the eager form does not share.
+    scale = tl.math.div_rn(tl.maximum(amax, _FLOOR), _MAX)
     tl.store(scale_ptr + row, scale)
     for start in tl.static_range(0, K, BLOCK_K):
         cols = start + tl.arange(0, BLOCK_K)
         block = tl.load(row_ptr + cols, mask=cols < K, other=0.0).to(tl.float32)
-        tl.store(out_ptr + row * K + cols, (block / scale).to(tl.float8e4nv), mask=cols < K)
+        quantized = tl.math.div_rn(block, scale).to(tl.float8e4nv, fp_downcast_rounding="rtne")
+        tl.store(out_ptr + row * K + cols, quantized, mask=cols < K)
 
 
 def supports_row_quant(t: torch.Tensor) -> bool:
@@ -48,7 +52,7 @@ def supports_row_quant(t: torch.Tensor) -> bool:
 
 def quantize_rows_eager(t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """e4m3 ``[M, K]`` and the fp32 ``[M, 1]`` scale per row: the arithmetic the fused kernel reproduces bit for bit."""
-    amax = t.detach().float().abs().amax(dim=1, keepdim=True).clamp_min(E4M3_TINY)
+    amax = t.detach().float().abs().amax(dim=1, keepdim=True).clamp_min(SCALE_FLOOR)
     scale = amax / E4M3_MAX
     return (t.detach().float() / scale).to(torch.float8_e4m3fn).contiguous(), scale
 
