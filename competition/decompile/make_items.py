@@ -73,11 +73,15 @@ def collect(args: argparse.Namespace) -> tuple[list[items.Item], dict]:
     return kept, report
 
 
-def write_split(out_dir: Path, split: str, rows: list[items.Item]) -> None:
+def write_split(out_dir: Path, split: str, rows: list[items.Item]) -> Path | None:
+    """An empty split writes nothing, so a second run cannot wipe the eval set it did not rebuild."""
+    if not rows:
+        return None
     path = out_dir / f"items_{split}.jsonl"
     with path.open("w") as handle:
         for row in rows:
             handle.write(json.dumps(row.to_dict(), sort_keys=True) + "\n")
+    return path
 
 
 def main() -> None:
@@ -100,8 +104,11 @@ def main() -> None:
     if not kept:
         raise SystemExit("no items kept; check --src and the licence")
     args.out.mkdir(parents=True, exist_ok=True)
-    for split in ("train", "eval", "fresh"):
-        write_split(args.out, split, [item for item in kept if item.split == split])
+    report["written"] = [
+        str(path)
+        for split in ("train", "eval", "fresh")
+        if (path := write_split(args.out, split, [item for item in kept if item.split == split])) is not None
+    ]
     (args.out / "manifest.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     print(json.dumps(report, indent=2, sort_keys=True))
     print(f"wrote {args.out}")

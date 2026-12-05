@@ -1,0 +1,180 @@
+"""Offline-GRPO rows from sampled answers, scored by the compiler: 1 exact, else half the opcode agreement.
+
+    python competition/decompile/build_grpo.py prompts --out data/grpo/prompts.jsonl --count 2000
+    python competition/decompile/build_grpo.py collect --prompts data/grpo/prompts.jsonl \\
+        --model mistralai/Ministral-3-8B-Instruct-2512-BF16 --adapter checkpoints/decompile-lora \\
+        --completions 8 --out data/grpo/scored.jsonl --failures-out data/grpo/round2_prompts.jsonl
+
+A row holds one prompt and its whole group of completions, the shape Halo's offline GRPO expects.
+"""
+
+# ruff: noqa: T201
+
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+from collections import Counter
+from pathlib import Path
+
+import backends
+import items
+import prompt
+import verifier
+
+DEFAULT_ITEMS = Path(__file__).with_name("data") / "items" / "items_train.jsonl"
+EXACT_REWARD = 1.0
+SIMILARITY_WEIGHT = 0.5
+
+
+def read_rows(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def write_rows(path: Path, rows: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as handle:
+        for row in rows:
+            handle.write(json.dumps(row, sort_keys=True) + "\n")
+
+
+def score(source: str, target: str, name: str) -> dict:
+    """The reward for one answer: 1 when the bytecode matches, half the opcode agreement otherwise, 0 unbuildable."""
+    original = verifier.find_function(verifier.compile_source(target, filename="<gold>"), name)
+    try:
+        candidate = verifier.find_function(verifier.compile_source(source), name)
+    except verifier.CompileError as error:
+        return {"reward": 0.0, "kind": error.kind, "feedback": error.feedback, "similarity": 0.0}
+    result = verifier.compare(original, candidate)
+    if result.ok:
+        return {"reward": EXACT_REWARD, "kind": "exact", "feedback": "", "similarity": 1.0}
+    similarity = verifier.similarity(original, candidate)
+    return {
+        "reward": SIMILARITY_WEIGHT * similarity,
+        "kind": result.kind,
+        "feedback": result.feedback,
+        "similarity": similarity,
+    }
+
+
+def cmd_prompts(args: argparse.Namespace) -> None:
+    entries = [items.Item.from_dict(row) for row in read_rows(args.items)]
+    if args.bucket:
+        entries = [entry for entry in entries if entry.bucket in args.bucket]
+    entries.sort(key=lambda entry: (entry.bucket, entry.bytecode_hash))
+    entries = entries[: args.count]
+    write_rows(
+        args.out,
+        [{"prompt": prompt.render_prompt(entry.listing), "item_id": entry.item_id} for entry in entries],
+    )
+    write_rows(
+        args.out.with_name(args.out.stem + "_meta.jsonl"),
+        [
+            {
+                "item_id": entry.item_id,
+                "target": entry.target,
+                "name": entry.name,
+                "bucket": entry.bucket,
+                "dis_lines": entry.dis_lines,
+            }
+            for entry in entries
+        ],
+    )
+    print(json.dumps({"prompts": len(entries), "buckets": dict(Counter(entry.bucket for entry in entries))}, indent=2))
+
+
+def cmd_collect(args: argparse.Namespace) -> None:
+    prompts = read_rows(args.prompts)
+    meta = read_rows(args.prompts.with_name(args.prompts.stem + "_meta.jsonl"))
+    if len(prompts) != len(meta):
+        raise SystemExit(f"{args.prompts} and its meta file hold different row counts")
+    size = min(args.count, len(prompts))
+    prompts, meta = prompts[:size], meta[:size]
+    backend = backends.build_backend(
+        args.model,
+        backends.examples_from_rows(prompts, meta),
+        adapter=args.adapter,
+        backend=args.backend,
+        base_url=args.base_url,
+        api_key_env=args.api_key_env,
+        batch_size=args.batch_size,
+    )
+    conversations = [row["prompt"] for row in prompts]
+    groups: list[list[str]] = [[] for _ in prompts]
+    for round_index in range(args.completions):
+        print(f"round {round_index + 1}/{args.completions}: sampling {len(prompts)} prompts", flush=True)
+        outputs = backend.complete(conversations, max_new_tokens=args.max_new_tokens, temperature=args.temperature)
+        for index, output in enumerate(outputs):
+            groups[index].append(prompt.extract_code(output))
+
+    rows, scored, failures = [], [], []
+    for row, item, group in zip(prompts, meta, groups, strict=True):
+        scores = [score(source, item["target"], item["name"]) for source in group]
+        rows.append(
+            {
+                "prompt": row["prompt"],
+                "completions": [[{"role": "assistant", "content": source}] for source in group],
+                "rewards": [entry["reward"] for entry in scores],
+            }
+        )
+        scored.append({"item_id": item["item_id"], "bucket": item["bucket"], "scores": scores})
+        if max(entry["reward"] for entry in scores) < EXACT_REWARD:
+            failures.append({**row, "item_id": item["item_id"]})
+    write_rows(args.out, rows)
+    write_rows(args.out.with_name(args.out.stem + "_scores.jsonl"), scored)
+    if args.failures_out:
+        write_rows(args.failures_out, failures)
+
+    rewards = [reward for row in rows for reward in row["rewards"]]
+    ties = sum(len(set(row["rewards"])) == 1 for row in rows)
+    print(
+        json.dumps(
+            {
+                "rows": len(rows),
+                "completions": len(rewards),
+                "exact_share": sum(reward == EXACT_REWARD for reward in rewards) / len(rewards) if rewards else 0.0,
+                "mean_reward": statistics.fmean(rewards) if rewards else 0.0,
+                "tied_groups": ties,
+                "unsolved_prompts": len(failures),
+                "kinds": dict(Counter(entry["kind"] for row in scored for entry in row["scores"])),
+            },
+            indent=2,
+        )
+    )
+    print(f"wrote {args.out}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    prompts = sub.add_parser("prompts", help="write the prompt set and its item metadata")
+    prompts.add_argument("--items", type=Path, default=DEFAULT_ITEMS)
+    prompts.add_argument("--out", type=Path, required=True)
+    prompts.add_argument("--count", type=int, default=2000)
+    prompts.add_argument("--bucket", nargs="*", choices=items.BUCKETS, help="keep only these length buckets")
+    prompts.set_defaults(func=cmd_prompts)
+
+    collect = sub.add_parser("collect", help="sample completions, score them and write the GRPO rows")
+    collect.add_argument("--prompts", type=Path, required=True)
+    collect.add_argument("--out", type=Path, required=True)
+    collect.add_argument("--failures-out", type=Path, help="prompts nothing answered exactly, for another round")
+    collect.add_argument("--model", required=True, help="Hub id, local path, or dummy:<gold|empty|broken|repair>")
+    collect.add_argument("--adapter")
+    collect.add_argument("--backend", choices=("auto", "dummy", "transformers", "openai"), default="auto")
+    collect.add_argument("--base-url", default="http://localhost:8000/v1")
+    collect.add_argument("--api-key-env", default="OPENAI_API_KEY")
+    collect.add_argument("--count", type=int, default=10_000)
+    collect.add_argument("--batch-size", type=int, default=4)
+    collect.add_argument("--completions", type=int, default=4)
+    collect.add_argument("--temperature", type=float, default=0.8)
+    collect.add_argument("--max-new-tokens", type=int, default=800)
+    collect.set_defaults(func=cmd_collect)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

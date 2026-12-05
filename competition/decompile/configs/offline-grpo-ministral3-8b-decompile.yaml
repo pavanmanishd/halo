@@ -1,0 +1,61 @@
+# Offline GRPO — Ministral 3 8B, LoRA, one GPU, on sampled decompositions scored by the compiler.
+# Reward: 1 when the candidate compiles to the original bytecode, else 0.5 x opcode-sequence agreement,
+# 0 when it does not compile. Data: `build_grpo.py prompts ...` then `build_grpo.py collect ...`
+# (see competition/decompile/README.md).
+# Launch: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/training/grpo/offline.py \
+#     competition/decompile/configs/offline-grpo-ministral3-8b-decompile.yaml
+
+# --- Model ---
+model_name_or_path: mistralai/Ministral-3-8B-Instruct-2512-BF16
+use_liger_kernel: false               # Liger has no applier for this class; on, the run only warns
+
+# --- Dataset (prompt / completions / rewards, one group per row) ---
+dataset:
+- competition/decompile/data/grpo/scored.jsonl
+test_size: 0.02
+
+# --- Objective ---
+advantage_method: quantile_norm
+loss_type: dapo
+drop_degenerate_groups: true
+initial_min_log_prob: -0.5
+max_prompt_length: 3072               # system prompt plus the longest listing we train on
+max_completion_length: 1024           # build_sft.py's longest kept target, with room to spare
+use_chunked_grpo_logprobs: true       # this tower scales queries by position, so it takes the chunked scorer
+
+# --- Training ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 8
+num_train_epochs: 1.0
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 5.0e-06
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 10
+max_grad_norm: 1.0
+
+# --- LoRA ---
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+
+# --- Output ---
+output_dir: checkpoints/decompile-offline-grpo-ministral3-8b
+save_strategy: epoch
+eval_strategy: steps
+eval_steps: 50
+save_total_limit: 2
+save_only_model: true
+logging_steps: 1
+logging_first_step: true
+report_to: none
+seed: 42
+num_eval_examples: 10
+dataloader_num_workers: 2
+remove_unused_columns: false
+dataloader_drop_last: true

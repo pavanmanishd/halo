@@ -1,0 +1,195 @@
+"""Pipeline regressions: the SFT cap, the offline-GRPO reward, and the eval agent loop."""
+
+from __future__ import annotations
+
+import sys
+import textwrap
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+DECOMPILE_DIR = Path(__file__).resolve().parents[1]
+if str(DECOMPILE_DIR) not in sys.path:
+    sys.path.insert(0, str(DECOMPILE_DIR))
+
+import backends  # noqa: E402
+import build_grpo  # noqa: E402
+import build_sft  # noqa: E402
+import eval as decompile_eval  # noqa: E402
+import general_check  # noqa: E402
+import items  # noqa: E402
+import prompt  # noqa: E402
+
+MODULE = textwrap.dedent(
+    """
+    def accumulate(values, floor):
+        total = 0
+        for value in values:
+            if value < floor:
+                total += floor
+            else:
+                total += value
+        return total
+
+
+    def guarded(denominator):
+        try:
+            return 12 / denominator
+        except ZeroDivisionError:
+            return 0
+    """
+)
+
+
+def sample_items(module: str = MODULE, split: str = "train") -> list[items.Item]:
+    found, _dropped = items.extract_module(
+        module, package="demo", licence="MIT", module_path="demo.py", split=split, min_dis_lines=6
+    )
+    return found
+
+
+def test_an_sft_row_carries_the_listing_and_the_verified_target():
+    entry = sample_items()[0]
+    rows, dropped = build_sft.build_rows([entry], build_sft.CharEstimator(), 4096)
+    assert not dropped
+    conversation = rows[0]["prompt"]
+    assert [message["role"] for message in conversation] == ["system", "user", "assistant"]
+    assert entry.listing in conversation[1]["content"]
+    assert conversation[2]["content"] == entry.target + "\n"
+
+
+def test_rows_over_the_window_are_dropped_and_counted_per_bucket():
+    entries = sample_items()
+    rows, dropped = build_sft.build_rows(entries, build_sft.CharEstimator(), 120)
+    assert not rows
+    assert {entry["bucket"] for entry in dropped} == {entry.bucket for entry in entries}
+    report = build_sft.summarise(rows, dropped, 120, build_sft.CharEstimator())
+    assert report["rows"] == 0
+    assert report["dropped_share"] == 1.0
+    assert sum(bucket["dropped"] for bucket in report["buckets"].values()) == len(entries)
+
+
+def test_the_prompt_contract_and_code_extraction():
+    conversation = prompt.render_prompt("code: f\n   0 RESUME 0")
+    assert conversation[0]["role"] == "system"
+    assert "bytecode decompiler" in conversation[0]["content"]
+    fenced = "Here you go.\n```python\ndef f():\n    return 1\n```\nthanks"
+    assert prompt.extract_code(fenced) == "def f():\n    return 1"
+    assert prompt.extract_code("Sure. def f():\n    return 1") == "def f():\n    return 1"
+    assert prompt.extract_code("```\ndef f():\n    pass\n```") == "def f():\n    pass"
+    assert "does not compile" in prompt.feedback_message("instr 3: expected LOAD_CONST 1, got LOAD_CONST 2")
+
+
+def test_the_grpo_reward_is_exact_then_half_the_opcode_agreement_then_zero():
+    entry = sample_items()[0]
+    assert build_grpo.score(entry.target, entry.target, "accumulate")["reward"] == 1.0
+    partial = build_grpo.score(
+        "def accumulate(values, floor):\n    return values + floor\n", entry.target, "accumulate"
+    )
+    assert 0.0 < partial["reward"] < 0.5
+    assert partial["kind"] != "exact"
+    broken = build_grpo.score("def accumulate(values, floor)\n    return 0\n", entry.target, "accumulate")
+    assert broken == {"reward": 0.0, "kind": "syntax", "feedback": broken["feedback"], "similarity": 0.0}
+    assert broken["feedback"].startswith("SyntaxError line 1")
+
+
+def test_the_grpo_row_shape_is_what_offline_grpo_reads():
+    entry = sample_items()[0]
+    rows = [{"prompt": prompt.render_prompt(entry.listing), "item_id": entry.item_id}]
+    assert rows[0]["prompt"][0]["role"] == "system"
+    assert set(rows[0]) == {"prompt", "item_id"}
+
+
+def namespace(**kwargs) -> SimpleNamespace:
+    defaults = {"turns": 1, "max_new_tokens": 200, "temperature": 0.0, "general_check": False}
+    return SimpleNamespace(**{**defaults, **kwargs})
+
+
+def test_the_agent_loop_reports_turn_one_and_verified_at_k_separately():
+    entries = sample_items()
+    gold = backends.build_backend("dummy:gold", backends.examples_from_items(entries))
+    run = decompile_eval.run_once(gold, entries, 0, namespace())
+    assert run["metrics"][decompile_eval.FIRST_TURN] == 1.0
+    assert run["metrics"][decompile_eval.ALL_TURNS] == 1.0
+    assert run["metrics"]["turns_used"] == 1.0
+
+    repair = backends.build_backend("dummy:repair", backends.examples_from_items(entries))
+    run = decompile_eval.run_once(repair, entries, 0, namespace(turns=3))
+    assert run["metrics"][decompile_eval.FIRST_TURN] == 0.0
+    assert run["metrics"][decompile_eval.ALL_TURNS] == 1.0
+    assert run["metrics"]["turns_used"] == 2.0
+
+    broken = backends.build_backend("dummy:broken", backends.examples_from_items(entries))
+    run = decompile_eval.run_once(broken, entries, 0, namespace(turns=2))
+    assert run["metrics"][decompile_eval.ALL_TURNS] == 0.0
+    assert all(
+        row["failure"].startswith(("instructions", "consts", "freevars", "flags", "cellvars")) for row in run["rows"]
+    )
+
+
+def test_a_failed_turn_appends_exactly_one_assistant_and_one_feedback_message():
+    entry = sample_items()[0]
+    backend = _RecordingBackend(entry)
+    decompile_eval.run_once(backend, [entry], 0, namespace(turns=2))
+    first, second = backend.conversations
+    assert [message["role"] for message in second] == ["system", "user", "assistant", "user"]
+    assert second[2]["content"] == backend.answers[0]
+    assert second[3]["content"].startswith("Your function does not compile to the same bytecode: ")
+    assert second[3]["content"].endswith("Fix that one difference and reply with the corrected function only.")
+    assert len(first) == 2
+
+
+class _RecordingBackend(backends.Backend):
+    name = "recording"
+
+    def __init__(self, entry) -> None:
+        self.entry = entry
+        self.answers = ["def unrelated():\n    pass\n", "def broken(\n"]
+        self.conversations: list[list[dict]] = []
+        self.calls = 0
+
+    def complete(self, conversations, max_new_tokens, temperature):
+        self.conversations.extend([list(conversation) for conversation in conversations])
+        output = self.answers[self.calls % len(self.answers)]
+        self.calls += 1
+        return [output for _ in conversations]
+
+
+def test_sampling_spreads_over_the_length_buckets():
+    entries = [
+        items.Item(
+            item_id=f"pkg/mod.py:f{index}",
+            package="pkg",
+            licence="MIT",
+            module_path="mod.py",
+            qualname=f"f{index}",
+            name=f"f{index}",
+            listing="",
+            target="",
+            dis_lines=dis_lines,
+            source_lines=1,
+            bucket=items.bucket(dis_lines),
+            bytecode_hash=f"{index:064x}",
+            split="eval",
+        )
+        for index, dis_lines in enumerate([10, 10, 10, 150, 150, 500])
+    ]
+    chosen = decompile_eval.sample(entries, 6, stratify=True)
+    assert {entry.bucket for entry in chosen} == set(items.BUCKETS)
+    assert chosen == decompile_eval.sample(entries, 6, stratify=True)
+
+
+def test_the_general_check_grades_every_kind():
+    graded = {item["id"]: item for item in general_check.load_items()}
+    assert general_check.score_answer(graded["capital"], "Canberra!") is True
+    assert general_check.score_answer(graded["capital"], "Sydney") is False
+    assert general_check.score_answer(graded["turing"], "It was Alan Turing") is True
+    words = {item["id"]: item for item in general_check.load_items() if item["kind"] == "words"}
+    assert general_check.score_answer(words["one-word"], "south") is True
+    assert general_check.score_answer(words["one-word"], "the south") is False
+    regex = {item["id"]: item for item in general_check.load_items() if item["kind"] == "regex"}
+    assert general_check.score_answer(regex["year"], "1975") is True
+    assert general_check.score_answer(regex["year"], "2075") is False
+    with pytest.raises(ValueError, match="unknown check kind"):
+        general_check.score_answer({"kind": "nonsense"}, "x")
