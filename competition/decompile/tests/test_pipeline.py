@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import textwrap
+from collections import UserDict
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -335,7 +336,7 @@ def test_the_hub_tokenizer_counts_token_ids_not_the_fields_of_an_encoding():
     class Tokenizer:
         def apply_chat_template(self, conversation, tokenize, add_generation_prompt, return_dict):
             ids = [index for message in conversation for index in range(len(message["content"].split()))]
-            return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+            return UserDict({"input_ids": ids, "attention_mask": [1] * len(ids)})
 
     counter = object.__new__(build_sft.HubTokenizer)
     counter.tokenizer = Tokenizer()

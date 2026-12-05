@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import statistics
+from collections.abc import Mapping
 from pathlib import Path
 
 import items
@@ -51,7 +52,7 @@ class HubTokenizer:
             )
         except TypeError:
             encoded = self.tokenizer.apply_chat_template(conversation, tokenize=True, add_generation_prompt=False)
-        return len(encoded["input_ids"] if isinstance(encoded, dict) else encoded)
+        return len(encoded["input_ids"] if isinstance(encoded, Mapping) else encoded)
 
 
 def check_counter(rows: list[dict]) -> None:
