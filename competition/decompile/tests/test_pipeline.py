@@ -72,6 +72,18 @@ def test_rows_over_the_window_are_dropped_and_counted_per_bucket():
     assert sum(bucket["dropped"] for bucket in report["buckets"].values()) == len(entries)
 
 
+def test_a_row_counts_within_a_sane_range_of_characters_over_four():
+    entry = sample_items()[0]
+    conversation = [*prompt.render_prompt(entry.listing), {"role": "assistant", "content": entry.target + "\n"}]
+    characters = sum(len(message["content"]) for message in conversation)
+    estimate = build_sft.CharEstimator().count(conversation)
+    assert 0.6 * characters / 4 < estimate < 1.6 * characters / 4
+    build_sft.check_counter([{"prompt": conversation, "tokens": estimate, "bucket": entry.bucket}])
+    with pytest.raises(ValueError, match="counting messages or encoding fields"):
+        build_sft.check_counter([{"prompt": conversation, "tokens": 2, "bucket": entry.bucket}])
+    build_sft.check_counter([{"prompt": [{"role": "user", "content": "hi"}], "tokens": 1, "bucket": "<100"}])
+
+
 def test_replay_rows_take_about_a_tenth_of_the_train_set(tmp_path):
     entries = sample_items(MODULE + "\n\n" + MODULE.replace("accumulate", "total_up").replace("guarded", "divide"))
     rows, _dropped = build_sft.build_rows(entries, build_sft.CharEstimator(), 4096)

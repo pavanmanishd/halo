@@ -45,10 +45,26 @@ class HubTokenizer:
         self.tokenizer = AutoTokenizer.from_pretrained(model, revision=revision)
 
     def count(self, conversation: list[dict]) -> int:
-        encoded = self.tokenizer.apply_chat_template(
-            conversation, tokenize=True, add_generation_prompt=False, return_dict=True
+        try:
+            encoded = self.tokenizer.apply_chat_template(
+                conversation, tokenize=True, add_generation_prompt=False, return_dict=True
+            )
+        except TypeError:
+            encoded = self.tokenizer.apply_chat_template(conversation, tokenize=True, add_generation_prompt=False)
+        return len(encoded["input_ids"] if isinstance(encoded, dict) else encoded)
+
+
+def check_counter(rows: list[dict]) -> None:
+    """Fail loud when the counter measures fields instead of tokens: 2 tokens for a 900-character row."""
+    if not rows:
+        return
+    characters = statistics.median(sum(len(message["content"]) for message in row["prompt"]) for row in rows)
+    tokens = statistics.median(row["tokens"] for row in rows)
+    if characters > 200 and tokens < characters / 16:
+        raise ValueError(
+            f"the token counter reads {tokens} tokens for a {characters:.0f}-character conversation on average, "
+            "so it is counting messages or encoding fields rather than tokens"
         )
-        return len(encoded["input_ids"])
 
 
 def token_counter(model: str | None, revision: str | None) -> CharEstimator | HubTokenizer:
@@ -154,6 +170,7 @@ def main() -> None:
         rows, dropped = build_rows(entries, counter, args.max_tokens)
         if not rows:
             raise SystemExit(f"{path} produced no rows under {args.max_tokens} tokens")
+        check_counter(rows)
         summary = summarise(rows, dropped, args.max_tokens, counter)
         if split == "train" and args.replay:
             rows, summary["replay"] = merge_replay(rows, args.replay, args.replay_fraction, counter, args.max_tokens)
