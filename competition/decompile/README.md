@@ -28,7 +28,9 @@ a one-line reason.
 | `build_grpo.py` | Offline-GRPO rows: sample answers, score them with the compiler, one group per prompt |
 | `eval.py` | One-command eval: the agent loop (`--turns K`), turn-1 vs verified@K, per bucket, held-out vs fresh |
 | `backends.py` | Dummy (gold/empty/broken/repair), HuggingFace Transformers, OpenAI-compatible |
-| `general_check.py`, `data/general_check.jsonl` | 24-item instruction/math/knowledge regression check |
+| `build_replay.py`, `data/replay_prompts.jsonl` | 38 general prompts, answered by the base model and mixed into SFT at about 10% |
+| `general_check.py`, `data/general_check.jsonl` | 30-item regression check, reported by area: instruction following, knowledge, math, code, tool use |
+| `DATASET.md` | the dataset card: shape, sources, licence accounting, known limits |
 | `configs/*.yaml` | Halo SFT and offline-GRPO recipes for Ministral 3 8B, LoRA, one GPU |
 | `tests/` | CPU tests: verifier, normalisation, corpus split and dedupe, reward, agent loop, configs |
 
@@ -99,7 +101,14 @@ documented way to check the model on your own code.
 
 `configs/sft-ministral3-8b-decompile-lora.yaml` — Ministral 3 8B (`ft-mistral`), LoRA r64 on the language
 tower's projections, `max_length` 4096, completion-only loss with the family's `[/INST]` marker, one epoch,
-`save_strategy: epoch`.
+`save_strategy: epoch`. About 10% of the rows are replay rows — general prompts answered by the base checkpoint —
+so the adapter keeps its general voice instead of answering every question with a function definition.
+
+```bash
+python competition/decompile/build_replay.py prompts --count 7000 --out data/replay_cycle.jsonl
+VLLM_SERVER_URL=http://localhost:8000/v1 python competition/decompile/build_replay.py collect \
+    --prompts data/replay_cycle.jsonl --model mistralai/Ministral-3-8B-Instruct-2512-BF16 --out data/replay.jsonl
+```
 
 A pilot fits in half an hour: `build_sft.py --out data/sft_pilot --max-rows 8000` takes a stratified 8,000-row
 subset, and the recipe's `dataset` line is the only thing to repoint.
@@ -138,9 +147,28 @@ python competition/decompile/make_items.py --src path/to/your/tree --package min
 python competition/decompile/eval.py --items /tmp/mine --splits eval --turns 1
 ```
 
-An OpenAI-compatible endpoint (a served vLLM, or a hosted model) works with
-`--backend openai --base-url ... --model ... --api-key-env OPENAI_API_KEY`; that path is implemented but was
-never called from here.
+A served model is the primary path: with `VLLM_SERVER_URL` in the environment the eval talks to that
+OpenAI-compatible endpoint and never loads weights itself; without it, HuggingFace `generate` is the fallback.
+The launch line for a served pair:
+
+```bash
+# the release and the adapter as one model name, then point the eval at it
+vllm serve mistralai/Ministral-3-8B-Instruct-2512-BF16 --port 8000 --max-model-len 8192 \
+    --enable-lora --lora-modules decompile=<hf-user>/pybytecode-decompile-ministral3-8b-lora
+export VLLM_SERVER_URL=http://localhost:8000/v1
+python competition/decompile/eval.py --model decompile --splits eval fresh --turns 3 --count 100
+```
+
+The route is printed before anything loads, and the report records it. A hosted OpenAI-compatible endpoint works
+the same way with `--base-url` and `--api-key-env`. Two hours per seed is the budget a served model needs for 100
+items at three turns: turn 1 is one generation per item, and each repair turn only regenerates the items that
+failed, so the cost is near a single pass plus the repair tail. On `generate` the same run takes the weight load
+plus the same generation — see the queue notes for the measured wall clock.
+
+The verifier never runs the candidate, so the eval has no sandbox to configure: `compile()` builds a code object
+and is compared, nothing else. A test pins that down with a module body that would write a file and one that
+would sleep thirty seconds — both come back exact with neither side effect, which is a stronger containment than
+`bwrap` could give a checker that executed anything.
 
 ## Results
 
@@ -167,15 +195,16 @@ CPU only, no GPU was used here.
 python -m pytest competition/decompile/tests
 ```
 
-What the tests pin down: an exact match on real stdlib functions; a one-opcode change (`BINARY_OP +` → `-`), a
+What the tests pin down: a candidate is compiled and never executed; an exact match on real stdlib functions; a one-opcode change (`BINARY_OP +` → `-`), a
 reordered constant pool, an unreferenced constant and a changed exception table each reported with both sides; a
 nested code object named in the message; typed failures for syntax errors, a missing function and an oversized
 source; a listing and a feedback line identical across two processes with different hash seeds; extraction that
 keeps a property and its setter as two items and drops a closure and a mangled method for the right reasons; a
 package split with no overlap; dedupe keeping one row per bytecode; SFT rows that fit 4096 tokens with the
-dropped rows counted per bucket; the GRPO reward at 1 / 0.5 × similarity / 0; the eval loop reporting turn 1 and
-verified@K separately with one assistant and one feedback message per failed turn; both recipes saving at an
-epoch with a legal completions marker.
+dropped rows counted per bucket; replay rows landing at about a tenth of the train set; the GRPO reward at
+1 / 0.5 × similarity / 0; the served endpoint winning over `generate` when `VLLM_SERVER_URL` is set; the eval loop reporting turn 1 and verified@K
+separately with one assistant and one feedback message per failed turn; the general check reporting all five
+areas; both recipes saving at an epoch with a legal completions marker.
 
 Measured here (Python 3.12.13, Apple CPU): the full standard library, 685 modules → 9,898 verified pairs in ten
 seconds (`freevars` 676, `instructions` 240, `consts` and `syntax` 25); a two-package sdist sample

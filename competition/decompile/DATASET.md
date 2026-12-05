@@ -1,0 +1,98 @@
+# Dataset card: `pybytecode-decompile`
+
+Python 3.12 functions as (normalised bytecode listing → source) pairs, mined from permissively licensed PyPI
+sdists. One row is one function: a system prompt, a user turn holding the disassembly normalised to instruction
+indices, and the function's canonical source as the answer. Every pair is machine-verified: the target source
+recompiles with the corpus's own interpreter to a code object identical to the original's, so no row can carry a
+wrong label and no model wrote any of them.
+
+| | |
+|---|---|
+| Hub repo (to publish) | `<hf-user>/pybytecode-decompile` |
+| Rows | about 60,000–90,000 training plus about 10% replay rows; 100 held-out eval items and 100 fresh ones shipped separately |
+| Format | JSONL, `prompt` holds Halo's conversation list (`system`, `user`, `assistant`) |
+| Language | Python 3.12 (source and listing), English (system prompt) |
+| Built by | `competition/decompile/fetch_data.py` → `make_items.py` → `build_sft.py` (`build_replay.py` for replay rows) |
+| Labels written by | `ast.unparse` and CPython's compiler, checked by `verifier.py`. No model, no distillation |
+| Licence of the rows | the union of the sources' permissive licences, one recorded per row (`MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `Apache-2.0`) |
+| Snapshot | every sdist uploaded on or before 2026-09-01 |
+
+## Files
+
+| File | What |
+|---|---|
+| `items_train.jsonl`, `items_eval.jsonl`, `items_fresh.jsonl` | the items behind the rows: package, licence, module path, qualname, listing, target, disassembly and source line counts, length bucket, bytecode hash |
+| `train.jsonl`, `eval.jsonl` | the training conversations; `eval.jsonl` is the held-out split |
+| `replay.jsonl` | general prompts answered by the base checkpoint, mixed in at about 10% of `train.jsonl` |
+| `manifest.json` | counts, drop reasons per reason, length-bucket split, token percentiles, the replay share |
+| `packages.jsonl` | the frozen corpus list: package, version, licence, sdist URL, sha256 |
+
+## What a row looks like
+
+The listing is deterministic: byte offsets are replaced by instruction indices, jump targets are instruction
+indices, set constants are sorted by their rendered form, and line numbers and column positions never appear.
+Nested code objects (a generator expression, a nested `def`) follow their parent as indented `code:` blocks.
+
+```text
+code: Cls.scaled
+qualname: Cls.scaled
+args: 2 positional, 0 posonly, 0 kwonly
+flags: (none)
+vars: self, factor
+cellvars: (none)
+freevars: (none)
+names: (none)
+consts: 0: None
+   0 RESUME 0
+   1 LOAD_FAST self
+   2 LOAD_ATTR value
+   3 LOAD_FAST factor
+   4 BINARY_OP *
+   5 RETURN_VALUE
+```
+
+and the answer is the verified source:
+
+```python
+def scaled(self, factor):
+    return self.value * factor
+```
+
+## Sources
+
+`packages.jsonl` is the source list: 1,500 PyPI projects, each with the licence found in its own metadata (a PEP
+639 expression, the `license` field or the OSI classifier), the version pinned, and the sdist's sha256. Split
+counts in the pinned list: 725 MIT, 464 Apache-2.0, 276 BSD-3-Clause, 35 BSD-2-Clause. Nothing here redistributes
+an sdist; the rows are derived (listing, source) pairs with the package, module path and licence attached.
+
+`python competition/decompile/fetch_data.py download --pins competition/decompile/data/packages.jsonl` fetches
+exactly that list (hashes checked), and `make_items.py` rebuilds the items byte-identically from it.
+
+The held-out split is by package: 5% of packages by a hash of the name, so no module of a held-out package
+reaches a training row. The fresh split is packages whose *first* PyPI release is after the snapshot date, so
+their code did not exist when the corpus was frozen.
+
+## Characteristics that matter to a reviewer
+
+- **No overlap by construction.** Items are deduplicated on a hash of the normalised code object across the whole
+  corpus, and the split is per package. `make_items.py` reports `package_overlap_eval` and `package_overlap_fresh`
+  and both must be 0.
+- **Dropped, not repaired.** 9% of stdlib functions with 12+ instructions cannot be reproduced by any top-level
+  function: closures, methods using zero-arg `super()`, name-mangled private attributes, and multi-line statements
+  where CPython emits debugger `NOP`s. Those items are removed, with the reason counted in the manifest.
+- **Length is the axis.** Every item is tagged `<100`, `100-400` or `>400` disassembly lines; the eval reports each
+  bucket, because a prior model on this task scored 84% overall and 0% above 400.
+- **Contamination.** The corpus is frozen in time. Anything first released after 2026-09-01 is outside it by
+  construction; that includes the fresh eval set and anything a judge writes today.
+- **Replay.** About 10% of training rows are general prompts answered by the base model, unedited, so the adapter
+  keeps its general voice. `manifest.json` records how many and at what share.
+
+## Known limits
+
+- Python 3.12 only: the verifier compares against the interpreter that runs it, and 3.13 renamed and reshuffled
+  opcodes.
+- Line numbers are not part of the target, so the rows never teach where a line starts; a bytecode-exact answer can
+  still be badly formatted.
+- Comments, blank lines and import layout are absent from `ast.unparse`'s output by definition.
+- Functions whose original spanned multiple lines differently from `ast.unparse`'s single-line form are dropped
+  rather than taught.
