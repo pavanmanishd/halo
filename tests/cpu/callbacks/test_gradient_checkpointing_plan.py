@@ -381,6 +381,7 @@ _CLEAN = PlanContext(
     trains_on_generated_rollouts=False,
     auto_find_batch_size=False,
     packed_rows=True,
+    fixed_length_rows=False,
     multimodal_rows=False,
     ep_group_size=1,
     looped_layers=False,
@@ -413,6 +414,14 @@ def test_each_refusal_fires_alone(change):
     with pytest.raises(ValueError, match="refused for this run") as refusal:
         reject_unplannable_run(refused)
     assert "Set gradient_checkpointing_plan: off" in str(refusal.value)
+
+
+def test_one_length_rows_take_the_plan_unpacked_and_a_varying_corpus_does_not():
+    """An unpacked corpus whose rows all hold one length fills every micro-batch to the same token count, which is all
+    the plan prices; rows of varying length leave the measured step possibly not the largest."""
+    fixed = dataclasses.replace(_CLEAN, packed_rows=False, fixed_length_rows=True)
+    assert refusal_reasons(fixed) == []
+    assert len(refusal_reasons(dataclasses.replace(fixed, fixed_length_rows=False))) == 1
 
 
 def _consensus_worker(rank: int, out_dir: str):
@@ -655,6 +664,7 @@ def test_run_context_refuses_what_the_config_and_trainer_rule_out(tmp_path):
         trainer_cls=_PlainTrainer,
         packed_rows=True,
         multimodal_rows=False,
+        fixed_length_rows=False,
     )
     clean = build(sft(packing=True))
     assert refusal_reasons(clean) == [] and clean.num_layers == LAYERS
@@ -789,6 +799,7 @@ def _builder_worker(rank: int, out_dir: str, case: str):
         _PlainTrainer,
         packed_rows=case != "unpacked",
         multimodal_rows=False,
+        fixed_length_rows=case == "fixed_length",
     )
     outcome = {}
     with (
@@ -837,20 +848,41 @@ def test_the_builder_agrees_one_plan_input_across_ranks_and_floors_on_an_unfinis
         assert all("refused for this run" in r["error"] and "does not pack" in r["error"] for r in results)
 
 
-def test_the_builder_needs_a_gpu(tmp_path):
+def test_the_builder_needs_a_gpu_unless_the_environment_only_asked_for_the_plan(tmp_path, caplog):
+    """A plan a config names stops the run it cannot serve; one ``HALO_GC_PLAN`` asks for leaves the run unplanned."""
     config = SFTConfig(output_dir=str(tmp_path), bf16=False, use_cpu=True, gradient_checkpointing=True)
-    with mock.patch.object(torch.cuda, "is_available", return_value=False), pytest.raises(ValueError, match="GPU"):
+    build = functools.partial(
+        build_gradient_checkpointing_plan_callback,
+        config,
+        _enabled("dense"),
+        ParallelismConfig(),
+        _PlainTrainer,
+        packed_rows=True,
+        multimodal_rows=False,
+    )
+    with mock.patch.object(torch.cuda, "is_available", return_value=False):
+        with pytest.raises(ValueError, match="GPU"):
+            build()
+        with caplog.at_level("WARNING", logger="halo.callbacks.gradient_checkpointing_plan"):
+            assert build(required=False) is None
+    assert "HALO_GC_PLAN asks for the checkpointing plan" in caplog.text
+
+
+def test_a_config_that_names_the_plan_hears_every_reason_at_once_gpu_included(tmp_path):
+    with mock.patch.object(torch.cuda, "is_available", return_value=False), pytest.raises(ValueError) as refusal:
         build_gradient_checkpointing_plan_callback(
-            config,
+            SFTConfig(output_dir=str(tmp_path), bf16=False, use_cpu=True, gradient_checkpointing=True, max_length=SEQ),
             _enabled("dense"),
             ParallelismConfig(),
             _PlainTrainer,
-            packed_rows=True,
+            packed_rows=False,
             multimodal_rows=False,
         )
+    assert "needs a GPU" in str(refusal.value) and "one token count" in str(refusal.value)
 
 
-def test_the_script_hands_the_plan_the_rows_its_caller_names():
+def test_the_script_hands_the_plan_the_rows_its_caller_names(monkeypatch):
+    monkeypatch.delenv("HALO_GC_PLAN", raising=False)
     context = ScriptContext(
         parallelism_config=ParallelismConfig(),
         local_rank=0,
@@ -867,13 +899,37 @@ def test_the_script_hands_the_plan_the_rows_its_caller_names():
         assert configure_balancing_and_build_callbacks(
             args, "config", "model", context, packed_rows=True, multimodal_rows=True
         ) == ["plan"]
-        assert build.call_args.kwargs == {"packed_rows": True, "multimodal_rows": True}
+        assert build.call_args.kwargs == {
+            "packed_rows": True,
+            "multimodal_rows": True,
+            "fixed_length_rows": False,
+            "required": True,
+        }
         # A script that names no rows (every trainer but SFT) hands the plan unpacked text rows, which it refuses.
         configure_balancing_and_build_callbacks(args, "config", "model", context)
-        assert build.call_args.kwargs == {"packed_rows": False, "multimodal_rows": False}
+        assert build.call_args.kwargs == {
+            "packed_rows": False,
+            "multimodal_rows": False,
+            "fixed_length_rows": False,
+            "required": True,
+        }
         args.gradient_checkpointing_plan = "off"
         assert configure_balancing_and_build_callbacks(args, "config", "model", context) == []
         assert build.call_count == 2
+        # HALO_GC_PLAN asks for the same plan where the config leaves it off, and asks without requiring it.
+        monkeypatch.setenv("HALO_GC_PLAN", "1")
+        assert configure_balancing_and_build_callbacks(args, "config", "model", context, fixed_length_rows=True) == [
+            "plan"
+        ]
+        assert build.call_args.kwargs == {
+            "packed_rows": False,
+            "multimodal_rows": False,
+            "fixed_length_rows": True,
+            "required": False,
+        }
+        # A run that cannot take it then trains unplanned instead of failing a config that asked for nothing.
+        build.return_value = None
+        assert configure_balancing_and_build_callbacks(args, "config", "model", context) == []
 
 
 class _Stop(Exception):
@@ -883,15 +939,19 @@ class _Stop(Exception):
 _TURNS = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
 
 
-def _sft_main_rows(tmp_path, yaml_body: str, *, preprocessed_packed: bool | None = None, vlm: bool = False) -> dict:
-    """The rows ``sft.py:main()`` hands the callback builder; ``preprocessed_packed=None`` keeps the dataset raw."""
+def _sft_main_rows(
+    tmp_path, yaml_body: str, *, preprocessed_packed: bool | None = None, vlm: bool = False, token_rows: bool = False
+) -> dict:
+    """The rows ``sft.py:main()`` hands the callback builder; ``preprocessed_packed=None`` keeps the dataset raw, and
+    ``token_rows`` bakes rows that all hold one token count."""
     module = load_script_module("scripts/training/sft.py", "halo_test_sft_checkpointing_plan")
     config_file = tmp_path / "config.yaml"
     config_file.write_text(
         f"model_name_or_path: stub/model\ndataset:\n- dummy/dataset\noutput_dir: {tmp_path / 'out'}\n"
         f"bf16: false\nuse_cpu: true\nmax_length: {SEQ}\ngradient_checkpointing_plan: auto\n{yaml_body}"
     )
-    rows = {"prompt": [_TURNS]}
+    tokens = [list(range(8))] * 3
+    rows = {"input_ids": tokens, "labels": tokens} if token_rows else {"prompt": [_TURNS]}
     dataset = DatasetDict({"train": Dataset.from_dict(rows), "test": Dataset.from_dict(rows)})
     runtime = SimpleNamespace(
         parallelism_config=ParallelismConfig(),
@@ -904,7 +964,11 @@ def _sft_main_rows(tmp_path, yaml_body: str, *, preprocessed_packed: bool | None
     captured = {}
 
     def build_callbacks(*_args, **kwargs):
-        captured.update(packed_rows=kwargs["packed_rows"], multimodal_rows=kwargs["multimodal_rows"])
+        captured.update(
+            packed_rows=kwargs["packed_rows"],
+            multimodal_rows=kwargs["multimodal_rows"],
+            fixed_length_rows=kwargs["fixed_length_rows"],
+        )
         raise _Stop
 
     no_op = {
@@ -949,20 +1013,37 @@ def _sft_main_rows(tmp_path, yaml_body: str, *, preprocessed_packed: bool | None
 
 
 @pytest.mark.parametrize(
-    ("yaml_body", "preprocessed_packed", "vlm", "packed_rows"),
+    ("yaml_body", "preprocessed_packed", "vlm", "packed_rows", "token_rows", "fixed_length_rows"),
     [
-        ("packing: true\n", None, False, True),
-        ("", None, False, False),
+        ("packing: true\n", None, False, True, False, False),
+        ("", None, False, False, False, False),
         # The collator builds what the corpus was baked as, whatever ``packing`` says.
-        ("", True, False, True),
-        ("packing: true\n", False, False, False),
-        ("packing: true\n", None, True, True),
+        ("", True, False, True, False, False),
+        ("packing: true\n", False, False, False, False, False),
+        ("packing: true\n", None, True, True, False, False),
+        # Rows that all hold one token count fill every micro-batch alike, so an unpacked corpus needs no packing.
+        ("", False, False, False, True, True),
     ],
-    ids=["raw_packed", "raw_unpacked", "preprocessed_packed", "preprocessed_unpacked", "vlm"],
+    ids=[
+        "raw_packed",
+        "raw_unpacked",
+        "preprocessed_packed",
+        "preprocessed_unpacked",
+        "vlm",
+        "preprocessed_one_length",
+    ],
 )
-def test_sft_hands_the_plan_the_rows_its_collator_builds(tmp_path, yaml_body, preprocessed_packed, vlm, packed_rows):
-    captured = _sft_main_rows(tmp_path, yaml_body, preprocessed_packed=preprocessed_packed, vlm=vlm)
-    assert captured == {"packed_rows": packed_rows, "multimodal_rows": vlm}
+def test_sft_hands_the_plan_the_rows_its_collator_builds(
+    tmp_path, yaml_body, preprocessed_packed, vlm, packed_rows, token_rows, fixed_length_rows
+):
+    captured = _sft_main_rows(
+        tmp_path, yaml_body, preprocessed_packed=preprocessed_packed, vlm=vlm, token_rows=token_rows
+    )
+    assert captured == {
+        "packed_rows": packed_rows,
+        "multimodal_rows": vlm,
+        "fixed_length_rows": fixed_length_rows,
+    }
 
 
 if __name__ == "__main__":

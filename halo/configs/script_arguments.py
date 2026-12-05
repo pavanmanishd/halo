@@ -281,10 +281,10 @@ class CommonScriptArguments(TorchProfilerArguments, CheckpointArguments, ModelLo
         metadata={
             "help": "auto: measure one fully checkpointed step, then checkpoint only every k-th text decoder layer "
             "(or none) while the predicted peak fits the device memory budget, one plan for every rank; a "
-            "relaunch into the same output_dir after an unfinished run checkpoints at least one step more. Packed "
-            "SFT rows only; refused under PP, torch_compile, auto_find_batch_size, RL rollouts, multimodal rows, "
-            "activation offload, an explicit every_n_layers, model-level checkpointing or gradient_checkpointing "
-            "off. "
+            "relaunch into the same output_dir after an unfinished run checkpoints at least one step more. SFT rows "
+            "only, packed or every one of the same length; refused under PP, torch_compile, auto_find_batch_size, RL "
+            "rollouts, multimodal rows, activation offload, an explicit every_n_layers, model-level checkpointing or "
+            "gradient_checkpointing off. HALO_GC_PLAN=1 asks for the same plan on a run whose config leaves it off. "
             "See agent-docs/training-methods/callbacks.md#gradientcheckpointingplancallback."
         },
     )

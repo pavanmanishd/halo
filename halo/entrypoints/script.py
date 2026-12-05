@@ -30,7 +30,7 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.entrypoints.data_setup import carry_image_refusal_above_adapters, reject_pp_media_placeholder_rows
 from halo.entrypoints.run_setup import configure_training_run, install_log_tee, prepare_distributed_resume
-from halo.env import nccl_timeout
+from halo.env import is_checkpoint_plan_requested, nccl_timeout
 from halo.log import configure_training_logging
 from halo.model_loading.parallel.peft_setup import split_expert_lora_targets
 from halo.models.attention.selection import effective_attn_implementation, enable_flash_attention_deterministic
@@ -218,10 +218,12 @@ def configure_balancing_and_build_callbacks(
     max_seq_len: int | None = None,
     packed_rows: bool = False,
     multimodal_rows: bool = False,
+    fixed_length_rows: bool = False,
     teacher_is_student_checkpoint: bool = False,
 ) -> list:
     """COLLECTIVE. Configure MoE balancing for ``context.trainer_cls``'s loss and weight-sync capabilities, then build
-    the callback roster, the checkpointing plan last. ``packed_rows`` and ``multimodal_rows`` describe the collator.
+    the callback roster, the checkpointing plan last. ``packed_rows``, ``fixed_length_rows`` and ``multimodal_rows``
+    describe the collator.
     ``teacher_is_student_checkpoint`` warns on a resolved bias update, ``auto`` included."""
     balancing_mode = configure_moe_balancing(
         args,
@@ -241,17 +243,20 @@ def configure_balancing_and_build_callbacks(
         generate_callback=generate_callback,
         max_seq_len=max_seq_len,
     )
-    if args.gradient_checkpointing_plan == "auto":
-        callbacks.append(
-            build_gradient_checkpointing_plan_callback(
-                training_config,
-                model,
-                context.parallelism_config,
-                context.trainer_cls,
-                packed_rows=packed_rows,
-                multimodal_rows=multimodal_rows,
-            )
+    plan_by_config = args.gradient_checkpointing_plan == "auto"
+    if plan_by_config or is_checkpoint_plan_requested():
+        plan = build_gradient_checkpointing_plan_callback(
+            training_config,
+            model,
+            context.parallelism_config,
+            context.trainer_cls,
+            packed_rows=packed_rows,
+            multimodal_rows=multimodal_rows,
+            fixed_length_rows=fixed_length_rows,
+            required=plan_by_config,
         )
+        if plan is not None:
+            callbacks.append(plan)
     return callbacks
 
 

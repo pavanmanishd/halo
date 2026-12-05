@@ -90,6 +90,18 @@ def test_the_weight_sync_gather_order_is_compared_across_ranks(value, expected):
     assert settings["HALO_WEIGHT_SYNC_GATHER_AHEAD"] == expected
 
 
+def test_ranks_holding_different_checkpointing_plan_requests_are_refused(monkeypatch):
+    """A plan built on some ranks alone runs a different collective sequence, so the request is compared too."""
+    per_rank = []
+    for value in (None, "1"):
+        if value is None:
+            monkeypatch.delenv("HALO_GC_PLAN", raising=False)
+        else:
+            monkeypatch.setenv("HALO_GC_PLAN", value)
+        per_rank.append(rank_uniform_env.rank_uniform_settings())
+    assert divergent_settings(per_rank) == {"HALO_GC_PLAN": ["False", "True"]}
+
+
 def test_ranks_holding_different_parity_probe_modes_are_refused(monkeypatch):
     """The probe forward is collective: 'off' on one rank and 'warn' on another must be named, not passed."""
     per_rank = []

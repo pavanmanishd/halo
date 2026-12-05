@@ -30,6 +30,7 @@ from halo.data.preprocessed.metadata import (
     load_preprocessed_metadata,
     verify_preprocessed_dataset,
 )
+from halo.data.row_lengths import rows_hold_one_length
 from halo.data.sources.loading import load_datasets_auto
 from halo.data.turn_markers import reject_unusable_response_marker, resolve_eos_token_ids
 from halo.entrypoints.data_setup import (
@@ -511,6 +512,7 @@ def main():
         generate_callback=generate_callback,
         packed_rows=_packs_rows(sft_config, metadata),
         multimodal_rows=is_vlm,
+        fixed_length_rows=rows_hold_one_length(train_dataset),
     )
     if token_run:
         callbacks.append(TokenMixCheckpointCallback(token_mix.fingerprint()))

@@ -51,6 +51,7 @@ class PlanContext:
     trains_on_generated_rollouts: bool
     auto_find_batch_size: bool
     packed_rows: bool
+    fixed_length_rows: bool
     multimodal_rows: bool
     ep_group_size: int
     looped_layers: bool
@@ -93,10 +94,11 @@ def refusal_reasons(ctx: PlanContext) -> list[str]:
         reasons.append(
             "auto_find_batch_size answers an OOM by halving the batch mid-run, under a plan measured for the full one"
         )
-    if not ctx.packed_rows:
+    if not ctx.packed_rows and not ctx.fixed_length_rows:
         reasons.append(
-            "the collator does not pack the rows, so micro-batches vary in token count and the measured step need "
-            "not be the largest (SFT packs them under packing: true or from a corpus pre-processed packed)"
+            "the collator does not pack the rows and they do not all hold one token count, so micro-batches vary in "
+            "size and the measured step need not be the largest (SFT packs them under packing: true or from a corpus "
+            "pre-processed packed, and a corpus whose rows all hold one length needs no packing)"
         )
     if ctx.multimodal_rows:
         reasons.append("multimodal rows: vision activations do not scale with the measured text shape")
@@ -108,13 +110,18 @@ def refusal_reasons(ctx: PlanContext) -> list[str]:
     return reasons
 
 
+def refusal_message(reasons: list[str]) -> str:
+    """One refusal line naming every reason and the way out of all of them."""
+    return (
+        f"gradient_checkpointing_plan: auto is refused for this run: {'; '.join(reasons)}. {PLAN_OFF_REMEDY}, "
+        "or change what a reason names."
+    )
+
+
 def reject_unplannable_run(ctx: PlanContext) -> None:
     reasons = refusal_reasons(ctx)
     if reasons:
-        raise ValueError(
-            f"gradient_checkpointing_plan: auto is refused for this run: {'; '.join(reasons)}. {PLAN_OFF_REMEDY}, "
-            "or change what a reason names."
-        )
+        raise ValueError(refusal_message(reasons))
 
 
 def checkpointed_layer_count(num_layers: int, every_n_layers: int) -> int:
