@@ -77,7 +77,12 @@ vendored, no sdist is redistributed, and no row was written by a model.
 
 The held-out split is by package: 5% of packages by a hash of the name, so no module of a held-out package
 reaches a training row. The fresh split is packages whose *first* PyPI release is after the snapshot date, so
-their code did not exist when the corpus was frozen.
+their code did not exist when the corpus was frozen. Candidate names for it come from GitHub as well as PyPI's
+feeds: `fetch_data.py discover` calls Firecrawl's Alexandria `repositories/search_repos` tool, one query per
+permissive licence, 100 repositories a page, and keeps each repository's name and any `pypi.org/project/<name>`
+homepage. Every name is then verified against PyPI's own JSON API — a first release after the snapshot, a
+permissive licence from that API, an sdist uploaded after it — and each row says whether Firecrawl or a feed
+surfaced it. Discovery costs 5 Firecrawl credits a call, at most 50 for the five licences at the default cap.
 
 ## Characteristics that matter to a reviewer
 

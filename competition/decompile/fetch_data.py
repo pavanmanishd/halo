@@ -5,12 +5,15 @@ Runs on a machine with internet and no GPU; the image's own Python is enough, si
 
     python competition/decompile/fetch_data.py pin --count 1500 --out data/packages.jsonl
     python competition/decompile/fetch_data.py download --pins data/packages.jsonl --out data/sdists
-    python competition/decompile/fetch_data.py fresh --since 2026-01-01 --count 80 --out data/fresh.jsonl
+    python competition/decompile/fetch_data.py discover --since 2026-09-01
+    python competition/decompile/fetch_data.py fresh --since 2026-09-01 --count 80 --out data/fresh.jsonl \\
+        --candidates data/fresh-candidates.jsonl
     python competition/decompile/fetch_data.py download --pins data/fresh.jsonl --out data/sdists
 
 ``pin`` freezes ``name==version`` plus the licence it found, so a rerun downloads exactly the same sdists.
 ``fresh`` picks packages whose first PyPI release is after ``--since``: nothing in the training corpus can
-hold their code, because the code did not exist when the corpus was pinned.
+hold their code, because the code did not exist when the corpus was pinned. ``discover`` widens the pool that
+``fresh`` draws from, by asking GitHub for young, permissively licensed Python repositories.
 """
 
 # ruff: noqa: T201
@@ -20,10 +23,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import re
 import shutil
 import tarfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -46,6 +52,13 @@ _CLASSIFIER_LICENCES = {
 ACCEPTED = ("MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause")
 
 DEFAULT_OUT = Path(__file__).with_name("data")
+
+ALEXANDRIA_SOURCE = "firecrawl:github-com/repositories/search_repos"
+ALEXANDRIA_CAPABILITY = "repositories/search_repos"
+ALEXANDRIA_PROVIDER = "github-com"
+ALEXANDRIA_CREDITS_PER_CALL = 5
+GITHUB_LICENCES = ("mit", "apache-2.0", "bsd-3-clause", "bsd-2-clause", "isc")
+DISCOVERED_BY = {"firecrawl": "firecrawl"}
 
 
 def fetch_json(url: str, attempts: int = 3, timeout: float = 30.0) -> dict:
@@ -161,13 +174,142 @@ def feed_names(url: str, sleep: float) -> list[str]:
     return names
 
 
+def pep503(name: str) -> str:
+    """The normalised project name every index and API agrees on."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def pypi_project_name(url: str | None) -> str | None:
+    """The project a ``pypi.org/project/<name>`` URL points at, or None for any other homepage."""
+    if not url:
+        return None
+    parts = urllib.parse.urlsplit(url)
+    if (parts.hostname or "").lower() not in {"pypi.org", "www.pypi.org"}:
+        return None
+    segments = [segment for segment in parts.path.split("/") if segment]
+    if len(segments) >= 2 and segments[0] == "project":
+        return segments[1]
+    return None
+
+
+def repository_names(repository: dict) -> list[str]:
+    """The PyPI names one repository could publish under: its own name, and the PyPI link it advertises."""
+    names = [repository.get("name") or "", pypi_project_name(repository.get("homepage")) or ""]
+    return [pep503(name) for name in names if name]
+
+
+def github_queries(since: str, min_stars: int) -> list[str]:
+    """One GitHub search per licence we accept, so no query has to page past GitHub's 1,000-result cap."""
+    return [f"language:python created:>{since} license:{licence} stars:>{min_stars}" for licence in GITHUB_LICENCES]
+
+
+class SearchFailed(Exception):
+    """The search tool reported an error, carrying the calls it billed before it did."""
+
+    def __init__(self, message: str, calls: int) -> None:
+        super().__init__(message)
+        self.calls = calls
+
+
+def search_repositories(client: object, query: str, max_pages: int) -> tuple[list[dict], int]:
+    """Every repository the query returns, and the number of billed calls it took to collect them."""
+    repositories: list[dict] = []
+    page = 1
+    calls = 0
+    while page <= max_pages:
+        result = client.scrape(
+            alexandria={
+                "provider": ALEXANDRIA_PROVIDER,
+                "capability": ALEXANDRIA_CAPABILITY,
+                "options": {"query": query, "sort": "stars", "order": "desc", "per_page": 100, "page": page},
+            }
+        )
+        calls += 1
+        hits = getattr(result, "alexandria", None) or []
+        if not hits:
+            break
+        tool = hits[0]
+        if tool.error is not None:
+            raise SearchFailed(f"{query} page {page}: {tool.error}", calls)
+        data = tool.data or {}
+        repositories.extend(data.get("repositories") or [])
+        if not data.get("has_next"):
+            break
+        page = data.get("next_page") or page + 1
+    return repositories, calls
+
+
+def firecrawl_client(key_file: Path | None) -> object:
+    """A Firecrawl client, keyed from the file or the environment; the key itself is never printed."""
+    from firecrawl import Firecrawl  # noqa: PLC0415
+
+    key = (key_file.read_text().strip() if key_file is not None else "") or os.environ.get("FIRECRAWL_API_KEY", "")
+    key = key.strip()
+    if not key:
+        raise SystemExit("no Firecrawl key: pass --key-file or set FIRECRAWL_API_KEY")
+    return Firecrawl(api_key=key)
+
+
+def discover_command(args: argparse.Namespace, client: object | None = None) -> dict:
+    """Candidate PyPI names for the fresh split, discovered from GitHub and written one JSONL row each."""
+    client = client if client is not None else firecrawl_client(args.key_file)
+    rows: dict[str, dict] = {}
+    seen = 0
+    calls = 0
+    for query in github_queries(args.since, args.min_stars):
+        try:
+            repositories, used = search_repositories(client, query, args.max_pages)
+        except SearchFailed as error:
+            calls += error.calls
+            print(f"skip query {query}: {error}")
+            continue
+        calls += used
+        for repository in repositories:
+            seen += 1
+            if repository.get("is_fork") or repository.get("archived"):
+                continue
+            licence = (repository.get("license") or {}).get("spdx_id") or ""
+            for name in repository_names(repository):
+                if name in rows:
+                    continue
+                rows[name] = {
+                    "name": name,
+                    "repo": repository.get("full_name") or "",
+                    "stars": repository.get("stars") or 0,
+                    "created_at": repository.get("created_at") or "",
+                    "licence": licence,
+                    "query": query,
+                    "source": ALEXANDRIA_SOURCE,
+                }
+    write_rows(args.out, list(rows.values()))
+    report = {
+        "candidates": len(rows),
+        "repositories": seen,
+        "calls": calls,
+        "credits": calls * ALEXANDRIA_CREDITS_PER_CALL,
+        "since": args.since,
+        "out": str(args.out),
+    }
+    print(json.dumps(report, indent=2))
+    return report
+
+
+def read_candidate_names(path: Path | None) -> list[str]:
+    """The names in a ``discover`` output file, in the order it wrote them."""
+    if path is None or not path.exists():
+        return []
+    return [row["name"] for row in read_rows(path) if row.get("name")]
+
+
 def fresh_candidates(args: argparse.Namespace) -> list[tuple[str, str]]:
     """Every name worth testing for a first release after the snapshot, each tagged with where it came from.
 
     The popular list is deep enough to hold a few packages created after any snapshot; the two feeds hold the
-    projects that were created recently, which no popularity ranking reaches yet.
+    projects that were created recently, which no popularity ranking reaches yet. A discovered list comes first,
+    because those names were chosen for age rather than popularity.
     """
     sources = [
+        ("firecrawl", read_candidate_names(getattr(args, "candidates", None))),
         ("popular", top_packages(args.pool, args.sleep)),
         ("newest", feed_names(NEW_PACKAGES, args.sleep)),
         ("updated", feed_names(UPDATED_PACKAGES, args.sleep)),
@@ -218,8 +360,9 @@ def pin_command(args: argparse.Namespace) -> None:
     print(json.dumps({"pinned": len(rows), "pool": args.pool, "before": args.before, "out": str(args.out)}, indent=2))
 
 
-def fresh_command(args: argparse.Namespace) -> None:
+def fresh_command(args: argparse.Namespace, fetch: object | None = None) -> None:
     """Packages whose first release is after --since, at the newest version that has an sdist."""
+    fetch = fetch if fetch is not None else fetch_json
     rows: list[dict] = []
     scanned: dict[str, int] = {}
     admitted: dict[str, int] = {}
@@ -228,7 +371,7 @@ def fresh_command(args: argparse.Namespace) -> None:
             break
         scanned[source] = scanned.get(source, 0) + 1
         try:
-            payload = fetch_json(PYPI.format(package=name))
+            payload = fetch(PYPI.format(package=name))
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
             print(f"skip {name}: {error}")
             continue
@@ -251,6 +394,7 @@ def fresh_command(args: argparse.Namespace) -> None:
                 "sha256": sdist.get("digests", {}).get("sha256", ""),
                 "upload_time": sdist.get("upload_time_iso_8601", ""),
                 "split": "fresh",
+                "discovered_by": DISCOVERED_BY.get(source, "pypi-feed"),
             }
         )
         admitted[source] = admitted.get(source, 0) + 1
@@ -261,7 +405,7 @@ def fresh_command(args: argparse.Namespace) -> None:
     if len(rows) < args.count:
         report["short"] = (
             f"only {len(rows)} of {args.count} wanted: raise --pool, or take a later --since, "
-            "or add names you know were created after the snapshot with --names"
+            "or widen the pool with discover and --candidates"
         )
     print(json.dumps(report, indent=2))
 
@@ -426,9 +570,18 @@ def main() -> None:
     fresh.add_argument("--count", type=int, default=80)
     fresh.add_argument("--pool", type=int, default=5000, help="how many top PyPI names to scan for new packages")
     fresh.add_argument("--names", nargs="*", help="extra package names to test, e.g. ones you know are new")
+    fresh.add_argument("--candidates", type=Path, help="a `discover` output file to test before the feeds")
     fresh.add_argument("--out", type=Path, default=DEFAULT_OUT / "fresh.jsonl")
     fresh.add_argument("--sleep", type=float, default=0.05)
     fresh.set_defaults(func=fresh_command)
+
+    discover = sub.add_parser("discover", help="candidate names from GitHub, for `fresh --candidates`")
+    discover.add_argument("--since", required=True, help="ISO date the repositories must be created after")
+    discover.add_argument("--min-stars", type=int, default=10)
+    discover.add_argument("--max-pages", type=int, default=10, help="GitHub returns at most 1,000 results per query")
+    discover.add_argument("--out", type=Path, default=DEFAULT_OUT / "fresh-candidates.jsonl")
+    discover.add_argument("--key-file", type=Path, help="Firecrawl key file; defaults to $FIRECRAWL_API_KEY")
+    discover.set_defaults(func=discover_command)
 
     download_parser = sub.add_parser("download", help="download and unpack the pinned sdists")
     download_parser.add_argument("--pins", type=Path, required=True)

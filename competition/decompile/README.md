@@ -99,6 +99,15 @@ their code did not exist when the corpus was frozen, so no overlap is possible. 
 turns them into the fresh eval split. The judges' items can be made the same way from any tree, which is also the
 documented way to check the model on your own code.
 
+PyPI's own feeds are thin on new projects, so `fetch_data.py discover --since 2026-09-01` widens the pool first: it
+asks GitHub, through Firecrawl's Alexandria `repositories/search_repos` tool, for young Python repositories, one
+query per permissive licence (`language:python created:>2026-09-01 license:mit stars:>10`), 100 results a page and
+1,000 per query. Repository names and any `pypi.org/project/<name>` homepage become PEP 503 candidate names, forks
+and archived repositories dropped, and every row keeps the repo, stars, creation date, licence and query as
+provenance. A call costs 5 credits, so one page of all five queries is 25; the summary prints the call and credit
+count. `fresh --candidates data/fresh-candidates.jsonl` tests those names before the feeds, verifies each against
+PyPI's JSON API like any other name, and records `discovered_by` as `firecrawl` or `pypi-feed`.
+
 ## Recipes
 
 `configs/sft-ministral3-8b-decompile-lora.yaml` — Ministral 3 8B (`ft-mistral`), LoRA r64 on the language

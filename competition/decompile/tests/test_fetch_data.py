@@ -8,6 +8,7 @@ import io
 import json
 import sys
 import tarfile
+import urllib.error
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -275,3 +276,144 @@ def test_feed_names_read_the_project_out_of_both_link_shapes(monkeypatch):
     monkeypatch.setattr(fetch_data.urllib.request, "urlopen", lambda request, timeout: Response())
 
     assert fetch_data.feed_names("https://pypi.org/rss/packages.xml", 0) == ["brand-new", "just-released"]
+
+
+def _repository(full_name: str, **overrides) -> dict:
+    repository = {
+        "full_name": full_name,
+        "name": full_name.split("/")[-1],
+        "created_at": "2026-10-01T00:00:00Z",
+        "stars": 40,
+        "source_url": f"https://github.com/{full_name}",
+        "homepage": None,
+        "is_fork": False,
+        "archived": False,
+        "license": {"spdx_id": "MIT"},
+    }
+    repository.update(overrides)
+    return repository
+
+
+class FakeFirecrawl:
+    """One recorded call per scrape, answering from ``pages[(query, page)] = (repositories, has_next, error)``."""
+
+    def __init__(self, pages: dict[tuple[str, int], tuple[list[dict], bool, object]]):
+        self.pages = pages
+        self.calls: list[dict] = []
+
+    def scrape(self, alexandria: dict) -> SimpleNamespace:
+        self.calls.append(alexandria)
+        options = alexandria["options"]
+        repositories, has_next, error = self.pages[(options["query"], options["page"])]
+        data = {"repositories": repositories, "has_next": has_next, "next_page": options["page"] + 1}
+        return SimpleNamespace(alexandria=[SimpleNamespace(error=error, data=data)])
+
+
+def test_a_repository_name_and_its_pypi_link_both_become_candidate_names():
+    repository = _repository("acme/fresh_tool", homepage="https://pypi.org/project/Fresh.Tool/")
+    assert fetch_data.repository_names(repository) == ["fresh-tool", "fresh-tool"]
+    assert fetch_data.repository_names(_repository("acme/other", homepage="https://example.test/other")) == ["other"]
+    assert fetch_data.pypi_project_name("https://pypi.org/project/Pkg_Name/1.2.3/") == "Pkg_Name"
+    assert fetch_data.pypi_project_name(None) is None
+
+
+def test_discover_pages_each_licence_query_and_skips_forks_and_archived_repositories(tmp_path):
+    queries = fetch_data.github_queries("2026-09-01", 10)
+    assert queries[0] == "language:python created:>2026-09-01 license:mit stars:>10"
+    assert len(queries) == len(fetch_data.GITHUB_LICENCES)
+    pages = {(query, 1): ([], False, None) for query in queries}
+    pages[(queries[0], 1)] = (
+        [
+            _repository("acme/fresh-tool", homepage="https://pypi.org/project/Fresh_Tool/"),
+            _repository("acme/forked", is_fork=True),
+        ],
+        True,
+        None,
+    )
+    pages[(queries[0], 2)] = ([_repository("acme/archived", archived=True), _repository("acme/other")], False, None)
+    client = FakeFirecrawl(pages)
+    out = tmp_path / "fresh-candidates.jsonl"
+    args = SimpleNamespace(since="2026-09-01", min_stars=10, max_pages=10, out=out)
+
+    report = fetch_data.discover_command(args, client=client)
+
+    rows = [json.loads(line) for line in out.read_text().splitlines()]
+    assert [(row["name"], row["repo"]) for row in rows] == [
+        ("fresh-tool", "acme/fresh-tool"),
+        ("other", "acme/other"),
+    ]
+    assert rows[0] == {
+        "name": "fresh-tool",
+        "repo": "acme/fresh-tool",
+        "stars": 40,
+        "created_at": "2026-10-01T00:00:00Z",
+        "licence": "MIT",
+        "query": queries[0],
+        "source": "firecrawl:github-com/repositories/search_repos",
+    }
+    assert report == {
+        "candidates": 2,
+        "repositories": 4,
+        "calls": len(queries) + 1,
+        "credits": (len(queries) + 1) * 5,
+        "since": "2026-09-01",
+        "out": str(out),
+    }
+    first = client.calls[0]
+    assert first["provider"] == "github-com"
+    assert first["capability"] == "repositories/search_repos"
+    assert first["options"] == {"query": queries[0], "sort": "stars", "order": "desc", "per_page": 100, "page": 1}
+    assert [call["options"]["page"] for call in client.calls if call["options"]["query"] == queries[0]] == [1, 2]
+
+
+def test_a_query_the_search_tool_errors_on_is_skipped_and_the_rest_still_run(tmp_path, capsys):
+    queries = fetch_data.github_queries("2026-09-01", 10)
+    pages = {(query, 1): ([], False, None) for query in queries}
+    pages[(queries[0], 1)] = ([], False, "credit limit reached")
+    pages[(queries[1], 1)] = ([_repository("acme/kept")], False, None)
+    out = tmp_path / "fresh-candidates.jsonl"
+    args = SimpleNamespace(since="2026-09-01", min_stars=10, max_pages=10, out=out)
+
+    report = fetch_data.discover_command(args, client=FakeFirecrawl(pages))
+
+    assert [json.loads(line)["name"] for line in out.read_text().splitlines()] == ["kept"]
+    assert report["calls"] == len(queries)
+    assert report["credits"] == len(queries) * 5
+    printed = capsys.readouterr().out
+    assert "skip query" in printed and "credit limit reached" in printed
+
+
+def _fresh_payload(stamp: str = "2026-10-01T00:00:00Z", licence: str = "MIT") -> dict:
+    return {"info": {"version": "1.0", "license": licence}, "releases": {"1.0": _release("1.0", stamp)}}
+
+
+def test_fresh_tests_the_candidate_file_before_the_feeds_and_records_where_a_name_came_from(tmp_path, monkeypatch):
+    candidates = tmp_path / "fresh-candidates.jsonl"
+    candidates.write_text(
+        "\n".join(json.dumps({"name": name, "repo": f"acme/{name}"}) for name in ("absent", "second")) + "\n"
+    )
+    tested: list[str] = []
+
+    def fake_fetch(url: str, attempts: int = 3, timeout: float = 30.0) -> dict:
+        name = url.split("/")[-2]
+        tested.append(name)
+        if name == "absent":
+            raise urllib.error.URLError("404 Not Found")
+        return _fresh_payload()
+
+    monkeypatch.setattr(fetch_data, "top_packages", lambda count, sleep: ["fed"])
+    monkeypatch.setattr(fetch_data, "feed_names", lambda url, sleep: [])
+    out = tmp_path / "fresh.jsonl"
+    args = SimpleNamespace(since="2026-09-01", count=10, pool=50, names=None, candidates=candidates, out=out, sleep=0)
+
+    fetch_data.fresh_command(args, fetch=fake_fetch)
+
+    rows = [json.loads(line) for line in out.read_text().splitlines()]
+    assert tested == ["absent", "second", "fed"]
+    assert [(row["package"], row["discovered_by"], row["split"]) for row in rows] == [
+        ("second", "firecrawl", "fresh"),
+        ("fed", "pypi-feed", "fresh"),
+    ]
+    assert rows[0]["licence"] == "MIT"
+    assert rows[0]["sdist_url"] == "https://files/1.0.tar.gz"
+    assert rows[0]["upload_time"] == "2026-10-01T00:00:00Z"
