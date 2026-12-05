@@ -2,6 +2,7 @@
 
 import asyncio
 import functools
+import gc
 import inspect
 import logging
 from collections.abc import Callable, Sequence
@@ -300,6 +301,9 @@ def run_trainer(
         for line in extra_start_log or ():
             logger.info(f"  {line}")
 
+    # The setup heap outlives the run: freezing it leaves every collection walking only what the steps create.
+    gc.collect()
+    gc.freeze()
     trainer.train(resume_from_checkpoint=context.resume_checkpoint)
 
     trainer.cleanup_ep()
