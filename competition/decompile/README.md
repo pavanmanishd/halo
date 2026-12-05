@@ -66,11 +66,12 @@ values (`tests/test_verifier.py`).
 `fetch_data.py pin` freezes the list: the 1,500 most downloaded PyPI projects whose licence is MIT, BSD-2,
 BSD-3 or Apache-2.0 under PEP 639 expressions, `license` metadata or the OSI classifier, at the newest release
 uploaded on or before `--before`, with the sdist URL and sha256. `download` fetches and unpacks exactly that
-list; `data/packages.jsonl` (1,500 rows, 692 KB) is the committed result, snapshot 2026-09-01.
+list; `data/packages.jsonl` (1,500 rows, 705 KB) is the committed result, snapshot 2026-09-01.
 
 `make_items.py` walks every `.py` file of every package and keeps a pair only when the canonical target —
 `ast.unparse` of the function with decorators dropped — recompiles to the original code object. On the full
-Python 3.12 standard library (685 modules) that keeps 9,898 pairs, 91% of the functions with 12+ instructions. The rest are dropped with a reason rather than repaired:
+Python 3.12 standard library (685 modules) that keeps 9,898 pairs, 91% of the functions with 12+ instructions. The
+rest are dropped with a reason rather than repaired:
 
 | Dropped | Why no source can match |
 |---|---|
@@ -184,8 +185,10 @@ Filled in as the runs land. `exact@1` is turn 1 without feedback; `verified@K` a
 | + SFT LoRA + offline GRPO | fresh | 100 | | | | | |
 | pybytecode-v3-1.5b (prior model, reported) | eval | — | 84.33 | — | — | — | 0 |
 
-The last row is self-reported by that model's author and is not measured on our items; it is the reason this
-entry reports per bucket.
+Each row is one seed of 100 items at up to three turns; the same run also reports the 30-item general check by
+area (instruction following, knowledge, math, code, tool use), which is where a decompiler fine-tune shows damage
+first. The last row is self-reported by that model's author, not measured on our items: 84.33 overall and 0 above
+400 lines is the reason this entry reports per bucket.
 
 ## Verification
 
@@ -195,16 +198,17 @@ CPU only, no GPU was used here.
 python -m pytest competition/decompile/tests
 ```
 
-What the tests pin down: a candidate is compiled and never executed; an exact match on real stdlib functions; a one-opcode change (`BINARY_OP +` → `-`), a
-reordered constant pool, an unreferenced constant and a changed exception table each reported with both sides; a
-nested code object named in the message; typed failures for syntax errors, a missing function and an oversized
-source; a listing and a feedback line identical across two processes with different hash seeds; extraction that
-keeps a property and its setter as two items and drops a closure and a mangled method for the right reasons; a
-package split with no overlap; dedupe keeping one row per bytecode; SFT rows that fit 4096 tokens with the
-dropped rows counted per bucket; replay rows landing at about a tenth of the train set; the GRPO reward at
-1 / 0.5 × similarity / 0; the served endpoint winning over `generate` when `VLLM_SERVER_URL` is set; the eval loop reporting turn 1 and verified@K
-separately with one assistant and one feedback message per failed turn; the general check reporting all five
-areas; both recipes saving at an epoch with a legal completions marker.
+What the tests pin down: a candidate is compiled and never executed; an exact match on real stdlib functions; a
+one-opcode change (`BINARY_OP +` → `-`), a reordered constant pool, an unreferenced constant and a changed
+exception table each reported with both sides; a nested code object named in the message; typed failures for
+syntax errors, a missing function and an oversized source; a listing and a feedback line identical across two
+processes with different hash seeds; extraction that keeps a property and its setter as two items and drops a
+closure and a mangled method for the right reasons; a package split with no overlap; dedupe keeping one row per
+bytecode; SFT rows that fit 4096 tokens with the dropped rows counted per bucket; replay rows landing at about a
+tenth of the train set; the GRPO reward at 1 / 0.5 × similarity / 0; the served endpoint winning over `generate`
+when `VLLM_SERVER_URL` is set; the eval loop reporting turn 1 and verified@K separately with one assistant and one
+feedback message per failed turn; the general check reporting all five areas; both recipes saving at an epoch
+with a legal completions marker.
 
 Measured here (Python 3.12.13, Apple CPU): the full standard library, 685 modules → 9,898 verified pairs in ten
 seconds (`freevars` 676, `instructions` 240, `consts` and `syntax` 25); a two-package sdist sample
