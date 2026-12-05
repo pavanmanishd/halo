@@ -226,8 +226,14 @@ with a legal completions marker.
 
 Measured here (Python 3.12.13, Apple CPU): the full standard library, 685 modules → 9,898 verified pairs in ten
 seconds (`freevars` 676, `instructions` 240, `consts` and `syntax` 25); a two-package sdist sample
-(charset-normalizer, idna) → 236 pairs, 3 of them in the `>400` bucket; five brand-new packages from the fresh
-scan → 480 items, 24 of them in `>400`.
+(charset-normalizer, idna) → 236 pairs, 3 of them in the `>400` bucket; five brand-new packages drawn from the
+fresh scan → 480 items, 24 of them in `>400`.
+
+The fresh split is the expensive part of the scan and it has its own numbers. Against the 2026-09-01 snapshot,
+`fresh --count 80 --pool 5000` admitted 72 packages in about 40 minutes: 13 from the 5,000 most-downloaded, 37
+from PyPI's new-project feed, and 22 from the updated-projects feed. The updated feed was worth nothing until a
+parser fix — its links carry the version (`/project/<name>/<version>/`) and the name was being read off the end —
+so a fresh split built before that fix is smaller than it should be.
 
 Not verified here: the HuggingFace and OpenAI backends against a real model, both Halo recipes on GPU, and the
 full 1,500-package download — those are the queue jobs the orchestrator runs.
