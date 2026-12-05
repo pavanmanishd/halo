@@ -16,6 +16,7 @@ if str(DECOMPILE_DIR) not in sys.path:
 
 import backends  # noqa: E402
 import build_grpo  # noqa: E402
+import build_replay  # noqa: E402
 import build_sft  # noqa: E402
 import eval as decompile_eval  # noqa: E402
 import general_check  # noqa: E402
@@ -92,6 +93,48 @@ def test_replay_rows_take_about_a_tenth_of_the_train_set(tmp_path):
     missing, empty = build_sft.merge_replay(rows, tmp_path / "absent.jsonl", 0.1, build_sft.CharEstimator(), 4096)
     assert missing == rows
     assert empty["rows"] == 0
+
+
+def test_replay_prompts_cycle_deterministically(tmp_path):
+    args = SimpleNamespace(prompts=build_replay.DEFAULT_PROMPTS, out=tmp_path / "cycle.jsonl", count=45)
+    build_replay.cmd_prompts(args)
+    rows = [json.loads(line) for line in (tmp_path / "cycle.jsonl").read_text().splitlines()]
+    assert len(rows) == 45
+    assert rows[0] == rows[len(build_replay.read_rows(build_replay.DEFAULT_PROMPTS))]
+    assert {row["area"] for row in rows} == {"code", "instruction", "knowledge", "math", "tool"}
+    build_replay.cmd_prompts(args)
+    assert [json.loads(line) for line in (tmp_path / "cycle.jsonl").read_text().splitlines()] == rows
+
+
+def test_replay_collection_drops_empty_answers(tmp_path, monkeypatch):
+    class Stub(backends.Backend):
+        name = "stub"
+
+        def complete(self, conversations, max_new_tokens, temperature):
+            return ["an answer" if index % 2 == 0 else "   " for index, _ in enumerate(conversations)]
+
+    monkeypatch.setattr(backends, "build_backend", lambda *args, **kwargs: Stub())
+    prompts = tmp_path / "prompts.jsonl"
+    prompts.write_text("".join(json.dumps({"prompt": f"Q{index}", "area": "math"}) + "\n" for index in range(6)))
+    out = tmp_path / "replay.jsonl"
+    build_replay.cmd_collect(
+        SimpleNamespace(
+            prompts=prompts,
+            out=out,
+            model="stub",
+            adapter=None,
+            backend="auto",
+            base_url=None,
+            api_key_env="OPENAI_API_KEY",
+            batch_size=1,
+            temperature=0.7,
+            max_new_tokens=32,
+        )
+    )
+    rows = [json.loads(line) for line in out.read_text().splitlines()]
+    assert len(rows) == 3
+    assert rows[0]["prompt"][-1] == {"role": "assistant", "content": "an answer\n"}
+    assert rows[0]["area"] == "math"
 
 
 def test_the_prompt_contract_and_code_extraction():
