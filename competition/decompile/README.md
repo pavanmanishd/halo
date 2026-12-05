@@ -100,6 +100,9 @@ documented way to check the model on your own code.
 tower's projections, `max_length` 4096, completion-only loss with the family's `[/INST]` marker, one epoch,
 `save_strategy: epoch`.
 
+A pilot fits in half an hour: `build_sft.py --out data/sft_pilot --max-rows 8000` takes a stratified 8,000-row
+subset, and the recipe's `dataset` line is the only thing to repoint.
+
 `configs/offline-grpo-ministral3-8b-decompile.yaml` — offline GRPO on the sampled-and-scored rows: reward 1 when
 the answer compiles to the original bytecode, `0.5 × opcode-sequence agreement` otherwise, 0 when it does not
 compile at all. `quantile_norm` advantages, `dapo` loss, the chunked scorer this tower needs.

@@ -180,6 +180,14 @@ def test_sampling_spreads_over_the_length_buckets():
     assert chosen == items.sample(entries, 6, stratify=True)
 
 
+def test_the_general_check_runs_through_a_backend():
+    entries = general_check.load_items()[:6]
+    report = general_check.run(backends.build_backend("dummy:gold", []), entries)
+    assert report["count"] == 6
+    assert 0.0 <= report["score"] <= 1.0
+    assert set(report["by_kind"]) <= {"exact", "contains", "words", "regex"}
+
+
 def test_the_general_check_grades_every_kind():
     graded = {item["id"]: item for item in general_check.load_items()}
     assert general_check.score_answer(graded["capital"], "Canberra!") is True

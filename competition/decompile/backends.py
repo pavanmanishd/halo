@@ -40,10 +40,16 @@ class DummyBackend(Backend):
         self.kind = kind
         self.by_question = {example["question"]: example for example in examples}
 
+    def _example(self, conversation: list[dict]) -> dict | None:
+        for message in conversation:
+            if message["role"] == "user" and message["content"] in self.by_question:
+                return self.by_question[message["content"]]
+        return None
+
     def complete(self, conversations: list[list[dict]], max_new_tokens: int, temperature: float) -> list[str]:
         outputs = []
         for conversation in conversations:
-            example = self.by_question.get(conversation[1]["content"])
+            example = self._example(conversation)
             repaired = any(message["role"] == "assistant" for message in conversation)
             if example is None:
                 outputs.append("")
