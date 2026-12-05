@@ -12,6 +12,8 @@ from halo.data.collators.offline_grpo import OfflineGRPODataCollatorWithPadding
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.trainers.grpo.offline import row_graphs
 from halo.trainers.grpo.offline.row_graphs import (
+    RowStepGraphMixin,
+    RowStepGraphs,
     build_row_inputs,
     dataset_row_lengths,
     load_row,
@@ -119,6 +121,76 @@ def test_a_split_counts_its_substituted_empty_completion():
         {"prompt_input_ids": [[1, 2], [3], [4, 5]], "completion_input_ids": [[6, 7, 8], [], [9]]}
     )
     assert sorted(dataset_row_lengths(split)) == [2, 3, 5]
+
+
+class _FakeGraph:
+    """A captured graph stood in for on a CPU: replay is a device launch, and a bucket's own buffers are what the path
+    reads."""
+
+    def __init__(self):
+        self.replays = 0
+
+    def replay(self) -> None:
+        self.replays += 1
+
+
+def _captured(batch) -> tuple[RowStepGraphs, _FakeGraph]:
+    """The graphs of one bucket, as ``capture`` leaves them."""
+    graphs = RowStepGraphs([batch["completion_input_ids"].size(1)], _PAD, scheduled_min_log_prob=False)
+    graph = _FakeGraph()
+    bucket = graphs.lengths[0]
+    inputs = build_row_inputs(bucket, _PAD, batch, torch.tensor(1.0), scheduled=False)
+    graphs._rows[bucket] = row_graphs._CapturedRow(graph, inputs, torch.zeros(()), {})
+    return graphs, graph
+
+
+class _EagerStep:
+    """The eager one-row step the mixin falls through to, standing in for ``Trainer.training_step``."""
+
+    def __init__(self):
+        self.eager: list[dict[str, torch.Tensor]] = []
+        self.sign_metrics: list[torch.Tensor] = []
+
+    def training_step(self, model, inputs, num_items_in_batch=None):
+        self.eager.append(inputs)
+        return torch.tensor(1.0)
+
+
+class _GraphsHost(RowStepGraphMixin, _EagerStep):
+    def __init__(self, graphs: RowStepGraphs):
+        super().__init__()
+        self._row_step_graphs = graphs
+        self._live_min_log_prob = None
+        self.optimizer = SimpleNamespace()
+
+    def _prepare_inputs(self, inputs):
+        return inputs
+
+    def _record_sign_metrics(self, sample_values, advantages, loss_mask):
+        self.sign_metrics.append(loss_mask)
+
+
+def test_a_row_the_buckets_do_not_cover_takes_the_eager_step():
+    """A loader that lengthens a row past every captured length must not crash or replay another row's graph."""
+    graphs, graph = _captured(_row(1.0, completion=3))
+    host = _GraphsHost(graphs)
+
+    loss = host.training_step(tiny_llama(_VOCAB, seed=0), _row(1.0, completion=124), torch.tensor(1.0))
+
+    torch.testing.assert_close(loss, torch.tensor(1.0))
+    assert len(host.eager) == 1
+    assert graph.replays == 0 and host.sign_metrics == []
+
+
+def test_a_row_a_bucket_covers_replays_the_graph():
+    graphs, graph = _captured(_row(1.0, completion=3))
+    host = _GraphsHost(graphs)
+
+    loss = host.training_step(tiny_llama(_VOCAB, seed=0), _row(1.0, completion=2), torch.tensor(1.0))
+
+    torch.testing.assert_close(loss, torch.zeros(()))
+    assert graph.replays == 1 and host.eager == []
+    assert int(host.sign_metrics[0].sum()) == 2
 
 
 def _args(**overrides) -> SimpleNamespace:

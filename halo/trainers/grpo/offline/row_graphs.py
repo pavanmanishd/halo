@@ -132,6 +132,7 @@ class RowStepGraphs:
         self._scheduled_min_log_prob = scheduled_min_log_prob
         self._rows: dict[int, _CapturedRow] = {}
         self._grads: list[tuple[nn.Parameter, torch.Tensor]] = []
+        self._uncovered: set[int] = set()
 
     @property
     def captured(self) -> bool:
@@ -169,17 +170,22 @@ class RowStepGraphs:
 
     def replay(
         self, batch: Mapping[str, torch.Tensor], normalizer: torch.Tensor, min_log_prob: float | None
-    ) -> tuple[torch.Tensor, dict[str, torch.Tensor], torch.Tensor]:
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor], torch.Tensor] | None:
         """Run one row's captured step. Returns the loss, the per-token sample values and the mask that scores them,
-        all static buffers the next replay overwrites."""
+        all static buffers the next replay overwrites, or ``None`` for a row longer than every captured length, which
+        the eager step takes instead."""
         length = batch["prompt_input_ids"].size(1) + batch["completion_input_ids"].size(1)
         bucket = next((bucket for bucket in self.lengths if bucket >= length), None)
         if bucket is None:
-            raise RuntimeError(
-                f"A {length}-token training row is longer than every captured length (up to {self.lengths[-1]}), "
-                f"which come from the training split's own rows; set HALO_ROW_STEP_GRAPHS=0 for a loader that "
-                f"lengthens them."
-            )
+            if length not in self._uncovered:
+                self._uncovered.add(length)
+                if is_global_main_process():
+                    logger.warning(
+                        f"A {length}-token training row is longer than every captured length (up to "
+                        f"{self.lengths[-1]}), which come from the training split's own rows; it runs the eager "
+                        f"step."
+                    )
+            return None
         row = self._rows[bucket]
         load_row(row.inputs, self._pad_token_id, batch, normalizer, min_log_prob)
         self._attach_grads()
@@ -195,9 +201,10 @@ class RowStepGraphs:
 
 
 class RowStepGraphMixin:
-    """Replays the captured one-row step in place of ``Trainer.training_step``'s forward and backward. It sits below
-    ``DistributedTrainerMixin``, whose token accounting and FSDP2 completion wrap the replay as they wrap the eager
-    step; the trainer supplies ``_row_step``, ``_live_min_log_prob`` and the sign metrics."""
+    """Replays the captured one-row step in place of ``Trainer.training_step``'s forward and backward, and hands a row
+    no captured length covers to that step. It sits below ``DistributedTrainerMixin``, whose token accounting and FSDP2
+    completion wrap the replay as they wrap the eager step; the trainer supplies ``_row_step``, ``_live_min_log_prob``
+    and the sign metrics."""
 
     _row_step_graphs: RowStepGraphs | None = None
 
@@ -211,6 +218,9 @@ class RowStepGraphMixin:
         inputs = self._prepare_inputs(inputs)
         if not graphs.captured:
             graphs.capture(lambda row: self._row_step(model, row), model, inputs, num_items_in_batch)
-        loss, sample_values, loss_mask = graphs.replay(inputs, num_items_in_batch, self._live_min_log_prob)
+        replayed = graphs.replay(inputs, num_items_in_batch, self._live_min_log_prob)
+        if replayed is None:
+            return super().training_step(model, inputs, num_items_in_batch)
+        loss, sample_values, loss_mask = replayed
         self._record_sign_metrics(sample_values, inputs["advantage"], loss_mask)
         return loss.clone()
