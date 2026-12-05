@@ -253,3 +253,25 @@ def test_fresh_candidates_keep_the_first_source_that_named_a_package(monkeypatch
         ("epsilon", "named"),
     ]
     assert calls == [("popular", 5000), ("feed", "NEW"), ("feed", "UPDATED")]
+
+
+def test_feed_names_read_the_project_out_of_both_link_shapes(monkeypatch):
+    feed = b"""<rss><channel>
+      <item><link>https://pypi.org/project/brand-new/</link></item>
+      <item><link>https://pypi.org/project/just-released/2026.12.5/</link></item>
+      <item><link>https://example.test/elsewhere/</link></item>
+    </channel></rss>"""
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def read(self):
+            return feed
+
+    monkeypatch.setattr(fetch_data.urllib.request, "urlopen", lambda request, timeout: Response())
+
+    assert fetch_data.feed_names("https://pypi.org/rss/packages.xml", 0) == ["brand-new", "just-released"]

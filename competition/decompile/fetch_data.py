@@ -156,7 +156,8 @@ def feed_names(url: str, sleep: float) -> list[str]:
     for item in feed.iter("item"):
         link = (item.findtext("link") or "").rstrip("/")
         if "/project/" in link:
-            names.append(link.rsplit("/", 1)[-1])
+            # the updated feed links to /project/<name>/<version>/, so the last segment is not the name
+            names.append(link.split("/project/", 1)[1].split("/")[0])
     return names
 
 
