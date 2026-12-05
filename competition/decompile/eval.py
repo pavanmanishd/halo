@@ -45,21 +45,6 @@ def load_split(items_dir: Path, split: str) -> list[items.Item]:
     return [items.Item.from_dict(json.loads(line)) for line in path.read_text().splitlines() if line.strip()]
 
 
-def sample(entries: list[items.Item], count: int, stratify: bool) -> list[items.Item]:
-    """Deterministic pick, spread over the length buckets so long functions are always in the report."""
-    ordered = sorted(entries, key=lambda entry: entry.bytecode_hash)
-    if not stratify:
-        return ordered[:count]
-    buckets = {name: [entry for entry in ordered if entry.bucket == name] for name in items.BUCKETS}
-    per_bucket = max(1, count // len(items.BUCKETS))
-    chosen: list[items.Item] = []
-    for name in items.BUCKETS:
-        available = buckets[name]
-        step = max(1, len(available) // per_bucket) if available else 1
-        chosen.extend(available[::step][:per_bucket])
-    return sorted(chosen, key=lambda entry: entry.bytecode_hash)[:count]
-
-
 def original_code(entry: items.Item):
     module = verifier.compile_source(entry.target, filename=f"<{entry.item_id}>")
     return verifier.find_function(module, entry.name)
@@ -221,7 +206,10 @@ def main() -> None:
     args = parser.parse_args()
 
     seeds = parse_seeds(args.seeds)
-    splits = {split: sample(load_split(args.items, split), args.count, not args.no_stratify) for split in args.splits}
+    splits = {
+        split: items.sample(load_split(args.items, split), args.count, stratify=not args.no_stratify)
+        for split in args.splits
+    }
     for split, entries in splits.items():
         if not entries:
             raise SystemExit(f"--split {split} sampled no items from {args.items}")

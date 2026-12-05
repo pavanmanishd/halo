@@ -247,13 +247,28 @@ def dedupe(items: list[Item]) -> tuple[list[Item], list[Item]]:
     return kept, dropped
 
 
-def summary(items: list[Item]) -> dict:
-    by_split: Counter = Counter(item.split for item in items)
-    by_bucket: Counter = Counter(item.bucket for item in items)
-    by_package: Counter = Counter(item.package for item in items)
-    lines = sorted(item.dis_lines for item in items)
+def sample(entries: list[Item], count: int, *, stratify: bool = True) -> list[Item]:
+    """A deterministic pick, spread over the length buckets so the long functions are always in the report."""
+    ordered = sorted(entries, key=lambda entry: entry.bytecode_hash)
+    if not stratify:
+        return ordered[:count]
+    buckets = {name: [entry for entry in ordered if entry.bucket == name] for name in BUCKETS}
+    per_bucket = max(1, count // len(BUCKETS))
+    chosen: list[Item] = []
+    for name in BUCKETS:
+        available = buckets[name]
+        step = max(1, len(available) // per_bucket) if available else 1
+        chosen.extend(available[::step][:per_bucket])
+    return sorted(chosen, key=lambda entry: entry.bytecode_hash)[:count]
+
+
+def summary(entries: list[Item]) -> dict:
+    by_split: Counter = Counter(entry.split for entry in entries)
+    by_bucket: Counter = Counter(entry.bucket for entry in entries)
+    by_package: Counter = Counter(entry.package for entry in entries)
+    lines = sorted(entry.dis_lines for entry in entries)
     return {
-        "items": len(items),
+        "items": len(entries),
         "rows": dict(sorted(by_split.items())),
         "buckets": {name: by_bucket.get(name, 0) for name in BUCKETS},
         "packages": len(by_package),

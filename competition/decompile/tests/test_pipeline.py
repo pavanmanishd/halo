@@ -175,9 +175,9 @@ def test_sampling_spreads_over_the_length_buckets():
         )
         for index, dis_lines in enumerate([10, 10, 10, 150, 150, 500])
     ]
-    chosen = decompile_eval.sample(entries, 6, stratify=True)
+    chosen = items.sample(entries, 6, stratify=True)
     assert {entry.bucket for entry in chosen} == set(items.BUCKETS)
-    assert chosen == decompile_eval.sample(entries, 6, stratify=True)
+    assert chosen == items.sample(entries, 6, stratify=True)
 
 
 def test_the_general_check_grades_every_kind():

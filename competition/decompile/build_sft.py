@@ -103,6 +103,7 @@ def main() -> None:
     parser.add_argument("--tokenizer", help="Hub id or local path; without it, a characters-per-token estimate")
     parser.add_argument("--revision")
     parser.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
+    parser.add_argument("--max-rows", type=int, help="keep a stratified sample of this many rows, for a pilot")
     args = parser.parse_args()
 
     counter = token_counter(args.tokenizer, args.revision)
@@ -113,6 +114,8 @@ def main() -> None:
         if not path.exists():
             continue
         entries = load_items(path)
+        if args.max_rows and split == "train":
+            entries = items.sample(entries, args.max_rows)
         rows, dropped = build_rows(entries, counter, args.max_tokens)
         if not rows:
             raise SystemExit(f"{path} produced no rows under {args.max_tokens} tokens")
