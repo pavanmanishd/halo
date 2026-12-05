@@ -8,6 +8,10 @@ import triton.language as tl
 
 # A row's scale maps its amax onto e4m3's largest magnitude.
 E4M3_MAX = 448.0
+# The reciprocal both sides multiply an amax by. torch's `/ 448.0` on CUDA is that multiply, not an IEEE divide, so the
+# eager form spells the multiply out and the kernel rounds the same way; a divide on either side lands the scale a ulp
+# away from the other.
+INV_E4M3_MAX = 1.0 / E4M3_MAX
 # The floor under a row's amax, which only has to keep an all-zero row from dividing by zero. It is 1e-12 and not e4m3's
 # own smallest normal (2**-6): a floor on the amax is a floor on the row's *magnitude*, and a cotangent's rows run at
 # 1e-4 to 1e-8 under a mean-reduced loss, where a 2**-6 floor puts every element below e4m3's smallest subnormal and
@@ -17,8 +21,9 @@ SCALE_FLOOR = 1e-12
 # second pass reads the row back out of L2.
 BLOCK_K = 1024
 # A kernel reads a module-level value only as a constexpr.
-_MAX = tl.constexpr(E4M3_MAX)
+_INV_MAX = tl.constexpr(INV_E4M3_MAX)
 _FLOOR = tl.constexpr(SCALE_FLOOR)
+_ONE = tl.constexpr(1.0)
 
 # (dtype, K) of the binaries the load-time warm-up compiled.
 _warmed: set[tuple[torch.dtype, int]] = set()
@@ -26,8 +31,9 @@ _warmed: set[tuple[torch.dtype, int]] = set()
 
 @triton.jit
 def _row_quant_kernel(x_ptr, out_ptr, scale_ptr, K: tl.constexpr, BLOCK_K: tl.constexpr):
-    """Row ``row`` of ``[M, K]``: its amax onto e4m3's largest magnitude, the fp32 scale out, and every element divided
-    by it once and cast. ``K`` is a constexpr, so one binary serves a shape and no launch compiles."""
+    """Row ``row`` of ``[M, K]``: its amax onto e4m3's largest magnitude, the fp32 scale out, and every element scaled by
+    that row's reciprocal and cast. The element loop is one multiply: a per-element divide costs more than the GEMM it
+    feeds. ``K`` is a constexpr, so one binary serves a shape and no launch compiles."""
     row = tl.program_id(0).to(tl.int64)
     row_ptr = x_ptr + row * K
     amax = 0.0
@@ -35,13 +41,15 @@ def _row_quant_kernel(x_ptr, out_ptr, scale_ptr, K: tl.constexpr, BLOCK_K: tl.co
         cols = start + tl.arange(0, BLOCK_K)
         block = tl.load(row_ptr + cols, mask=cols < K, other=0.0).to(tl.float32)
         amax = tl.maximum(amax, tl.max(tl.abs(block)))
-    # div_rn, not `/`: Triton's operator is the approximate div.full.f32, whose last bits the eager form does not share.
-    scale = tl.math.div_rn(tl.maximum(amax, _FLOOR), _MAX)
+    # mul_rn and div_rn, not Triton's `/`: its operator is the approximate div.full.f32, whose last bits the eager form
+    # does not share, and the eager reciprocal is a correctly rounded 1/x.
+    scale = tl.math.mul_rn(tl.maximum(amax, _FLOOR), _INV_MAX)
+    inv_scale = tl.math.div_rn(_ONE, scale)
     tl.store(scale_ptr + row, scale)
     for start in tl.static_range(0, K, BLOCK_K):
         cols = start + tl.arange(0, BLOCK_K)
         block = tl.load(row_ptr + cols, mask=cols < K, other=0.0).to(tl.float32)
-        quantized = tl.math.div_rn(block, scale).to(tl.float8e4nv, fp_downcast_rounding="rtne")
+        quantized = tl.math.mul_rn(block, inv_scale).to(tl.float8e4nv, fp_downcast_rounding="rtne")
         tl.store(out_ptr + row * K + cols, quantized, mask=cols < K)
 
 
@@ -51,10 +59,11 @@ def supports_row_quant(t: torch.Tensor) -> bool:
 
 
 def quantize_rows_eager(t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """e4m3 ``[M, K]`` and the fp32 ``[M, 1]`` scale per row: the arithmetic the fused kernel reproduces bit for bit."""
+    """e4m3 ``[M, K]`` and the fp32 ``[M, 1]`` scale per row: the arithmetic the fused kernel reproduces bit for bit,
+    one reciprocal and one multiply per row and one multiply per element."""
     amax = t.detach().float().abs().amax(dim=1, keepdim=True).clamp_min(SCALE_FLOOR)
-    scale = amax / E4M3_MAX
-    return (t.detach().float() / scale).to(torch.float8_e4m3fn).contiguous(), scale
+    scale = amax * INV_E4M3_MAX
+    return (t.detach().float() * scale.reciprocal()).to(torch.float8_e4m3fn).contiguous(), scale
 
 
 def quantize_rows(t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

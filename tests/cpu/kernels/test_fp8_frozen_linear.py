@@ -331,16 +331,25 @@ def test_the_fused_launcher_hands_the_kernel_rows_and_k(monkeypatch):
 
 
 def test_the_eager_quantizer_matches_its_written_out_arithmetic():
-    """The arithmetic the kernel reproduces: amax per row, the scale in fp32, one divide and one rounding to e4m3."""
+    """The arithmetic the kernel reproduces: amax per row, the scale as an fp32 multiply by the reciprocal of e4m3's
+    largest magnitude (what torch's own `/ 448.0` is on CUDA), one reciprocal per row, and one multiply per element.
+    Dividing by 448 instead puts the scale a ulp off the multiply by the reciprocal, which is the difference the GPU
+    check sees; the e4m3 cast then absorbs it, so the bytes alone cannot tell the two forms apart."""
     tensor = torch.randn(4, 512, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(6))
     tensor[1] *= 1e-6
     tensor[3] = 0.0
 
     quantized, scale = row_quant_triton.quantize_rows_eager(tensor)
 
-    written_out = tensor.float().abs().amax(dim=1, keepdim=True).clamp_min(row_quant_triton.SCALE_FLOOR) / 448.0
+    amax = tensor.float().abs().amax(dim=1, keepdim=True).clamp_min(row_quant_triton.SCALE_FLOOR)
+    written_out = amax * row_quant_triton.INV_E4M3_MAX
     assert torch.equal(scale, written_out)
-    assert torch.equal(quantized, (tensor.float() / written_out).to(torch.float8_e4m3fn))
+    # The row's reciprocal the elements multiply by is one correctly rounded 1/x, the kernel's div_rn.
+    assert torch.equal(written_out.reciprocal(), 1.0 / written_out)
+    assert torch.equal(quantized, (tensor.float() * written_out.reciprocal()).to(torch.float8_e4m3fn))
+    assert not torch.equal(written_out, amax / 448.0), (
+        "a divide must not reproduce the multiply form, or this pins nothing"
+    )
 
 
 def test_a_channel_a_global_scale_would_flush_survives_the_row_scale():

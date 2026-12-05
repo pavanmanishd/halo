@@ -9,7 +9,7 @@ import torch
 import torch.nn.functional as F
 
 from halo.kernels.lowp.frozen_linear import FrozenBaseFP8Linear, _scaled_mm
-from halo.kernels.lowp.row_quant_triton import quantize_rows, quantize_rows_eager
+from halo.kernels.lowp.row_quant_triton import quantize_rows, quantize_rows_eager, supports_row_quant
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.rank_log import log
 
@@ -224,11 +224,14 @@ def _time(fn) -> float:
 
 
 def check_speed(metrics: dict[str, float]) -> None:
-    """A step's arithmetic per shape, split so a slow run names its own cause: the quantizer alone, the scaled matmul
-    alone, bf16's ``F.linear``, the module's forward end to end, and the forward plus the input gradient a checkpointed
-    LoRA step's recompute and backward run. The gate is the last pair, at the two shapes whose rows a 4,096-token step
-    spends most of its time multiplying."""
+    """A step's arithmetic per shape, split so a slow run names its own cause. The forward's two halves: the quantizer
+    alone and the scaled matmul alone, against bf16's ``F.linear``. The backward's, likewise: the cotangent's quantizer,
+    the dx GEMM, the copy a cotangent in the other order would pay, against bf16's own ``grad @ weight``. And the two
+    end to end: the module's forward, and the forward plus the input gradient a checkpointed LoRA step's recompute and
+    backward run, which is the pair the gate reads at the two shapes whose rows a 4,096-token step spends most of its
+    time multiplying. Every shape is measured before the gate is read, so one slow shape still reports the others."""
     generator = torch.Generator(device=DEV).manual_seed(4)
+    gated: list[str] = []
     for out_features, in_features in SHAPES:
         linear = _frozen_linear(out_features, in_features)
         swapped = FrozenBaseFP8Linear(linear)
@@ -238,7 +241,19 @@ def check_speed(metrics: dict[str, float]) -> None:
         )
         rows = act.reshape(-1, in_features)
         flat_grad = grad_output.reshape(-1, out_features)
+        # The backward's cotangent has to take the fused quantizer: the eager form casts 27M elements through four
+        # kernels and would show up as a step 0.2 ms slower than its pieces add up to.
+        assert supports_row_quant(flat_grad), (
+            f"the backward's cotangent ({tuple(flat_grad.shape)}, {flat_grad.dtype}, contiguous "
+            f"{flat_grad.is_contiguous()}) takes the eager quantizer, not the kernel"
+        )
         quantized, act_scale = quantize_rows(rows)
+        quantized_grad, grad_scale = quantize_rows(flat_grad)
+        # A cotangent in any other order, the case the quantizer copies before its kernel runs: timed so the copy names
+        # itself instead of hiding inside the step.
+        strided_grad = torch.randn(TOKENS, out_features * 2, dtype=torch.bfloat16, device=DEV, generator=generator)[
+            :, ::2
+        ]
         bf16_act = rows.detach().clone().requires_grad_(True)
         fp8_act = rows.detach().clone().requires_grad_(True)
 
@@ -247,6 +262,12 @@ def check_speed(metrics: dict[str, float]) -> None:
             "scaled_mm": _time(lambda: _scaled_mm(quantized, swapped.weight_fwd.t(), act_scale, swapped.scale_fwd)),
             "bf16_forward": _time(lambda: F.linear(rows, linear.weight)),
             "fp8_forward": _time(lambda: swapped(act)),
+            "cotangent_quantize": _time(lambda: quantize_rows(flat_grad)),
+            "cotangent_copy": _time(lambda: strided_grad.contiguous()),
+            "dx_matmul": _time(
+                lambda: _scaled_mm(quantized_grad, swapped.weight_dx.t(), grad_scale, swapped.scale_dx)
+            ),
+            "bf16_dx": _time(lambda: flat_grad @ linear.weight),
             "bf16_step": _time(lambda: torch.autograd.grad(linear(bf16_act), bf16_act, flat_grad)),
             "fp8_step": _time(lambda: torch.autograd.grad(swapped(fp8_act), fp8_act, flat_grad)),
         }
@@ -256,16 +277,19 @@ def check_speed(metrics: dict[str, float]) -> None:
         step_rate = times["bf16_step"] / times["fp8_step"]
         metrics[f"{prefix}_step_rate"] = step_rate
         log(
-            f"  {prefix}: quantize {times['quantize']:.3f} ms, scaled matmul {times['scaled_mm']:.3f} ms, bf16 "
-            f"F.linear {times['bf16_forward']:.3f} ms; forward {times['bf16_forward']:.3f}/"
-            f"{times['fp8_forward']:.3f} ms, forward+input gradient {times['bf16_step']:.3f}/"
-            f"{times['fp8_step']:.3f} ms = {step_rate:.2f}x"
+            f"  {prefix}: forward quantize {times['quantize']:.3f} ms + matmul {times['scaled_mm']:.3f} ms, bf16 "
+            f"F.linear {times['bf16_forward']:.3f} ms; backward quantize {times['cotangent_quantize']:.3f} ms + dx "
+            f"matmul {times['dx_matmul']:.3f} ms, bf16 dx {times['bf16_dx']:.3f} ms, a strided cotangent's copy "
+            f"{times['cotangent_copy']:.3f} ms; forward {times['bf16_forward']:.3f}/{times['fp8_forward']:.3f} ms, "
+            f"forward+input gradient {times['bf16_step']:.3f}/{times['fp8_step']:.3f} ms = {step_rate:.2f}x"
         )
-        if in_features == GLIMMER_HIDDEN:
-            assert step_rate >= STEP_RATE_GATE, (
-                f"{prefix}: e4m3 is {step_rate:.2f}x bf16 on a step's GEMMs, under the {STEP_RATE_GATE}x gate; the "
-                f"split above names where it went"
-            )
+        if in_features == GLIMMER_HIDDEN and step_rate < STEP_RATE_GATE:
+            gated.append(f"{prefix} at {step_rate:.2f}x")
+
+    assert not gated, (
+        f"e4m3 is under the {STEP_RATE_GATE}x gate on a forward plus input gradient at {'; '.join(gated)}; the split "
+        f"above names the piece that cost it"
+    )
 
 
 @gpu_test_main(exact_world_size=1, prefix="fp8_frozen_linear", partial_state=False)

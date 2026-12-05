@@ -515,7 +515,9 @@ and comes back in its own shape — by one Triton kernel that reads a row for it
 comes from its own amax with only a `1e-12` floor under it, so a cotangent's rows at 1e-8 under a mean-reduced loss keep
 their full e4m3 range instead of rounding to zero
 (`halo/kernels/lowp/row_quant_triton.py`), compiled at load for each row length the run will hand it; the eager form a
-CPU build takes is the arithmetic that kernel reproduces bit for bit. The bf16 weight is dropped: the two copies take the bytes it did, so a swapped layer
+CPU build takes is the arithmetic that kernel reproduces bit for bit — a row's scale is its amax times `1/448` and its
+elements one multiply by the row's reciprocal, which is what torch's own CUDA divide does, so the inner loop stays a
+multiply and the two agree instead of landing a ulp apart. The bf16 weight is dropped: the two copies take the bytes it did, so a swapped layer
 changes no point's peak memory. `swap_frozen_base_linears` runs once, after the adapter is built
 (`prepare_policy_model`, and `DistributedSFTTrainer.__init__` for the TRL-built one), and leaves everything else — LoRA
 A/B and their dropout, norms, embeddings, `lm_head`, the vision tower, and every trainable parameter — in the run dtype.
