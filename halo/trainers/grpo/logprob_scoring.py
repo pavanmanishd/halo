@@ -24,6 +24,7 @@ from halo.distributed.tensor_parallel.local_linears import runs_local_forward
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.selection import (
     effective_attn_implementation,
+    flash_attention_deterministic,
     is_flash_attn_implementation,
     uses_fa4_dedicated_head_dim,
 )
@@ -414,15 +415,18 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
 
     def _packed_hidden_state(self, unwrapped_model, rows):
         """Hidden states at the rows' scored positions, from one backbone call under one EP capacity scope. A flash
-        backend's varlen backward accumulates dq with atomics unless asked for its deterministic mode, which scatters
-        a packed step's loss between identical launches; FA4's dedicated head_dim-256 backward has no validated
-        deterministic mode, so it is not asked."""
+        backend's varlen backward accumulates dq with atomics unless asked for its deterministic mode, so the call takes
+        ``FLASH_ATTENTION_DETERMINISTIC`` as the padded forward reads it: a run that asks for determinism repeats a
+        packed step bit for bit, and one that does not scatters it between launches as the base does. FA4's dedicated
+        head_dim-256 backward has no validated deterministic mode, so it is never asked."""
         bump_forward_generation()
         backbone = hidden_state_backbone(unwrapped_model)
         config = unwrapped_model.config
         attn_impl = effective_attn_implementation(config)
         fa4_dedicated = attn_impl == "flash_attention_4" and uses_fa4_dedicated_head_dim(config)
-        deterministic = is_flash_attn_implementation(attn_impl) and not fa4_dedicated
+        deterministic = (
+            flash_attention_deterministic() and is_flash_attn_implementation(attn_impl) and not fa4_dedicated
+        )
         flash_kwargs = {"deterministic": True} if deterministic else {}
         hidden = backbone(
             input_ids=rows.input_ids,

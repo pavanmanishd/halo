@@ -159,24 +159,24 @@ def flash_calls(monkeypatch):
     return calls
 
 
-def test_a_packed_micro_batch_asks_the_flash_backward_for_its_deterministic_mode(flash_calls):
-    """The varlen backward accumulates dq with atomics unless asked for the deterministic mode; a non-packed forward
-    keeps the kernel's own default, which the environment alone sets."""
+@pytest.mark.parametrize("deterministic", [False, True], ids=["default", "deterministic-run"])
+def test_a_packed_micro_batch_takes_the_runs_determinism_switch(flash_calls, monkeypatch, deterministic):
+    """The varlen backward accumulates dq with atomics unless asked for the deterministic mode. The packed call reads
+    ``FLASH_ATTENTION_DETERMINISTIC`` as the padded forward does, so a deterministic run keeps its fixed order and a
+    default one scatters the step's loss between identical launches as the base does."""
+    if deterministic:
+        monkeypatch.setenv("FLASH_ATTENTION_DETERMINISTIC", "1")
     ids, mask, keep = _round()
-    model = tiny_llama(_VOCAB, seed=0)
-    model.config._attn_implementation = "flash_attention_2"
-    packed = _host(True, model)
-    packed._use_chunked_grpo_logprobs = True
-    with torch.no_grad():
-        packed._get_per_token_logps(model, ids, mask, keep)
-    assert flash_calls.calls and all(deterministic is True for _, deterministic in flash_calls.calls)
-
-    flash_calls.calls.clear()
-    non_packed = _host(False, model)
-    non_packed._use_chunked_grpo_logprobs = True
-    with torch.no_grad():
-        non_packed._get_per_token_logps(model, ids, mask, keep)
-    assert flash_calls.calls and all(deterministic is False for _, deterministic in flash_calls.calls)
+    for packed in (False, True):
+        model = tiny_llama(_VOCAB, seed=0)
+        model.config._attn_implementation = "flash_attention_2"
+        host = _host(packed, model)
+        host._use_chunked_grpo_logprobs = True
+        flash_calls.calls.clear()
+        with torch.no_grad():
+            host._get_per_token_logps(model, ids, mask, keep)
+        assert flash_calls.calls, f"the {'packed' if packed else 'padded'} forward reached no flash kernel"
+        assert all(asked is deterministic for _, asked in flash_calls.calls), flash_calls.calls
 
 
 def test_a_fa4_head_dim_256_packed_call_leaves_the_deterministic_mode_unasked():
