@@ -31,6 +31,7 @@ a one-line reason.
 | `build_replay.py`, `data/replay_prompts.jsonl` | 38 general prompts, answered by the base model and mixed into SFT at about 10% |
 | `general_check.py`, `data/general_check.jsonl` | 30-item regression check, reported by area: instruction following, knowledge, math, code, tool use |
 | `DATASET.md` | the dataset card: shape, sources, licence accounting, known limits |
+| `writeup/` | the static Space that serves the writeup: `README.md` card plus `index.html`, numbers copied from the table below |
 | `configs/*.yaml` | Halo SFT and offline-GRPO recipes for Ministral 3 8B, LoRA, one GPU |
 | `tests/` | CPU tests: verifier, normalisation, corpus split and dedupe, reward, agent loop, configs |
 
@@ -240,11 +241,11 @@ full 1,500-package download — those are the queue jobs the orchestrator runs.
 | Dataset card | `DATASET.md`, copied to the Hub repo | every package and licence named, `data/packages.jsonl` is the ledger |
 | Eval | `competition/decompile/eval.py`, one command, judged on `VLLM_SERVER_URL` | base and tuned numbers in the results table |
 | General check | inside the same command, `--general-check` | five areas, base and tuned |
-| Writeup | HuggingFace Space (public, no sign-in), its source in the same repo | the results table, the per-bucket story, the fresh split |
+| Writeup | HuggingFace Space (public, static, no sign-in) | source in `writeup/`, the results table and the per-bucket story |
 | Post | X, linking the writeup | — |
 
-The writeup is not written here: it belongs with the Space, and its numbers come from the results table above once
-the runs land.
+The writeup is a static Space, so `writeup/README.md` and `writeup/index.html` are the whole site, published as-is
+once the numbers above are filled in. Nothing on that page is generated: it is copied from the results table.
 
 ## Limitations
 

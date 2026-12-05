@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bytecode → Python source, checked by the compiler</title>
+<style>
+  :root { --ink: #17181c; --muted: #5d626e; --rule: #d9dbe1; --bg: #fbfbf9; --accent: #2f3a8f; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 17px/1.62 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; }
+  main { max-width: 44rem; margin: 0 auto; padding: 4rem 1.5rem 6rem; }
+  h1 { font-size: 2.1rem; line-height: 1.15; letter-spacing: -0.02em; margin: 0 0 1.5rem; }
+  h2 { font-size: 1.05rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted);
+       margin: 3.2rem 0 1rem; font-weight: 600; }
+  p { margin: 0 0 1.1rem; }
+  a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset: 2px; }
+  code, pre { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace; font-size: 0.88em; }
+  code { background: #eceef2; padding: 0.1em 0.35em; border-radius: 3px; }
+  pre { background: #eceef2; padding: 1rem 1.1rem; border-radius: 6px; overflow-x: auto; line-height: 1.5; }
+  pre code { background: none; padding: 0; }
+  .table-wrap { overflow-x: auto; margin: 0 0 1rem; }
+  table { border-collapse: collapse; width: 100%; font-size: 0.92rem; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 0.55rem 0.7rem; border-bottom: 1px solid var(--rule); white-space: nowrap; }
+  th { font-weight: 600; color: var(--muted); font-size: 0.8rem; letter-spacing: 0.04em; text-transform: uppercase; }
+  td.pending { color: var(--muted); }
+  .lede { font-size: 1.12rem; color: var(--muted); }
+  ul { padding-left: 1.1rem; }
+  li { margin-bottom: 0.5rem; }
+  footer { margin-top: 4rem; padding-top: 1.5rem; border-top: 1px solid var(--rule); color: var(--muted); font-size: 0.88rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Bytecode → Python source, checked by the compiler</h1>
+  <p class="lede">A post-training entry on Ministral 3 8B. Given the normalised <code>dis</code> listing of one
+  Python 3.12 function, write source that compiles back to the same code object.</p>
+
+  <p>Nothing is executed. The checker calls <code>compile()</code> and compares two code objects field by field,
+  so an answer is either provably identical or comes back with a one-line reason:</p>
+  <pre><code>instr 37: expected LOAD_FAST x, got LOAD_GLOBAL x</code></pre>
+  <p>That line is the whole repair signal: the eval feeds it back and asks the model to try again, up to K turns.</p>
+
+  <h2>Why length</h2>
+  <p>A prior model on this task, <code>BlazingCustoms/pybytecode-v3-1.5b</code>, reported 84.33% overall and
+  <strong>0% above 400 disassembly lines</strong>. The hard end of the distribution is the open part, so every
+  number here is reported per length bucket and the eval always samples the <code>&gt;400</code> bucket.</p>
+
+  <h2>Results</h2>
+  <p>Filled in when the runs land. <code>exact@1</code> is turn 1 without feedback, <code>verified@K</code>
+  allows the repair turns.</p>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>Model</th><th>Split</th><th>Items</th><th>exact@1</th><th>verified@K</th>
+            <th>&lt;100</th><th>100–400</th><th>&gt;400</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Ministral-3-8B-Instruct (base)</td><td>eval</td><td>100</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td></tr>
+        <tr><td>+ SFT LoRA</td><td>eval</td><td>100</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td></tr>
+        <tr><td>+ SFT LoRA + offline GRPO</td><td>eval</td><td>100</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td></tr>
+        <tr><td>Ministral-3-8B-Instruct (base)</td><td>fresh</td><td>100</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td></tr>
+        <tr><td>+ SFT LoRA</td><td>fresh</td><td>100</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td></tr>
+        <tr><td>+ SFT LoRA + offline GRPO</td><td>fresh</td><td>100</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td></tr>
+        <tr><td>pybytecode-v3-1.5b (prior model, reported)</td><td>eval</td><td>—</td><td>84.33</td><td>—</td><td>—</td><td>—</td><td>0</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p><code>eval</code> is held out by package; <code>fresh</code> is packages whose first PyPI release is after
+  the corpus snapshot, so their code did not exist when the corpus was frozen.</p>
+
+  <h2>Run it yourself</h2>
+  <pre><code>VLLM_SERVER_URL=http://localhost:8000/v1 python competition/decompile/eval.py \
+    --model &lt;hf-user&gt;/pybytecode-decompile-ministral3-8b-lora \
+    --splits eval fresh --turns 3 --count 100</code></pre>
+  <p>The same checker runs on your own code:</p>
+  <pre><code>python competition/decompile/make_items.py --src path/to/your/tree \
+    --package mine --licence MIT --split eval --out /tmp/mine
+python competition/decompile/eval.py --items /tmp/mine --splits eval --turns 1</code></pre>
+
+  <h2>What ships</h2>
+  <ul>
+    <li>Adapter: <code>&lt;hf-user&gt;/pybytecode-decompile-ministral3-8b-lora</code></li>
+    <li>Training data and dataset card:
+      <code>&lt;hf-user&gt;/pybytecode-decompile-corpus</code>, every source and licence credited</li>
+    <li>Code: <code>competition/decompile/</code> in the training repo</li>
+  </ul>
+
+  <footer>
+    This page is a static Space. Its numbers are copied from the results table in
+    <code>competition/decompile/README.md</code> when the queue jobs land.
+  </footer>
+</main>
+</body>
+</html>
