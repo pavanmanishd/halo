@@ -4,13 +4,21 @@ adapter goes through, and ``DistributedSFTTrainer.__init__``, where TRL builds t
 covered in ``tests/cpu/kernels/test_fp8_frozen_linear.py``; these check it reaches the model at all, which no
 width-based assertion can see — every layer of these tiny models is refused as too narrow."""
 
+import logging
 from types import SimpleNamespace
 
 import pytest
+import torch
+import torch.nn as nn
 from datasets import Dataset
 from peft import LoraConfig
 from trl import SFTConfig
 
+from halo.kernels.lowp.frozen_linear import (
+    FP8_FROZEN_BASE_ENV,
+    FrozenBaseFP8Linear,
+    swap_frozen_base_linears,
+)
 from halo.model_loading.parallel import peft_setup
 from halo.trainers import sft as sft_module
 from halo.trainers.sft import DistributedSFTTrainer
@@ -35,6 +43,29 @@ def test_prepare_policy_model_hands_the_wrapped_model_to_the_swap(monkeypatch):
     )
 
     assert seen == [wrapped], "the swap must see the adapter-wrapped model, where the frozen base is a base_layer"
+
+
+class _Wide(nn.Module):
+    """One projection wide enough to swap, so a hook test sees the swap happen."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.q_proj = nn.Linear(640, 640, dtype=torch.bfloat16)
+
+
+def test_the_second_install_point_stays_silent_after_the_first_quantized(monkeypatch, caplog):
+    """A trainer that builds its adapter through ``prepare_policy_model`` reaches the swap again in the SFT
+    constructor, where every base is already a copy: that second call must not warn that nothing was quantized."""
+    monkeypatch.setenv(FP8_FROZEN_BASE_ENV, "1")
+    model, _ = peft_setup.prepare_policy_model(
+        _Wide(), LoraConfig(r=2, target_modules=["q_proj"]), _args(), disable_dropout=False
+    )
+    assert isinstance(model.q_proj.base_layer, FrozenBaseFP8Linear)
+
+    with caplog.at_level(logging.WARNING, logger="halo.kernels.lowp.frozen_linear"):
+        assert swap_frozen_base_linears(model) == 0
+
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
 
 
 def test_the_sft_trainer_hands_the_model_trl_wrapped_to_the_swap(monkeypatch):

@@ -510,7 +510,8 @@ SFT-only and disables entropy logging.
 forward and input gradient through `torch._scaled_mm` (`halo/kernels/lowp/frozen_linear.py`). The forward reads
 `[N, K]` with a scale per output channel; the input gradient reads the transpose, `[K, N]`, with a scale per input
 channel, because its reduction runs over `N`, where the forward's scale cannot be factored out. Activations are
-quantized per row on the fly, and the bf16 weight is dropped: the two copies take the bytes it did, so a swapped layer
+quantized per token on the fly — a projection's `[batch, seq, hidden]` input flattens into token rows for both GEMMs
+and comes back in its own shape — and the bf16 weight is dropped: the two copies take the bytes it did, so a swapped layer
 changes no point's peak memory. `swap_frozen_base_linears` runs once, after the adapter is built
 (`prepare_policy_model`, and `DistributedSFTTrainer.__init__` for the TRL-built one), and leaves everything else — LoRA
 A/B and their dropout, norms, embeddings, `lm_head`, the vision tower, and every trainable parameter — in the run dtype.

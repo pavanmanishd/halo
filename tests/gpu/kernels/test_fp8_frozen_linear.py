@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """The real ``_scaled_mm`` path the FP8 frozen base runs on a training card: the rowwise-scaled call at both of a
-layer's orientations, the forward and the input gradient against ``F.linear`` at Muse Glimmer's dense widths and 4,096
-tokens, the two e4m3 copies costing the bytes the bf16 weight did, and both GEMMs beating bf16's."""
+layer's orientations, the forward and the input gradient against ``F.linear`` at Muse Glimmer's dense widths, in the
+``[batch, seq, hidden]`` shape a model hands a projection, the two e4m3 copies costing the bytes the bf16 weight did,
+and both GEMMs beating bf16's."""
 
 import torch
 import torch.nn.functional as F
@@ -15,6 +16,9 @@ DEV = "cuda"
 # [hidden, I], as ``(out_features, in_features)``.
 SHAPES = ((6656, 6656), (19968, 6656), (6656, 19968))
 TOKENS = 4096
+# A model hands a projection [batch, seq, hidden]: two rows of TOKENS/2 keep the token count and the padding a batch can
+# bring.
+BATCH = 2
 TOLERANCE = 0.05
 MIN_COSINE = 0.999
 
@@ -69,16 +73,19 @@ def check_glimmer_forward() -> None:
     generator = torch.Generator(device=DEV).manual_seed(2)
     for out_features, in_features in SHAPES:
         linear = _frozen_linear(out_features, in_features)
-        act = torch.randn(TOKENS, in_features, dtype=torch.bfloat16, device=DEV, generator=generator)
+        act = torch.randn(BATCH, TOKENS // BATCH, in_features, dtype=torch.bfloat16, device=DEV, generator=generator)
         expected = linear(act)
 
         actual = FrozenBaseFP8Linear(linear)(act)
 
         error, cosine = _relative_error(actual, expected), _cosine(actual, expected)
+        assert actual.shape == expected.shape, f"[{out_features}, {in_features}]: {actual.shape} for {expected.shape}"
         assert actual.dtype is torch.bfloat16, f"[{out_features}, {in_features}]: {actual.dtype} output"
         assert error <= TOLERANCE, f"[{out_features}, {in_features}] forward is {error:.4f} off bf16"
         assert cosine >= MIN_COSINE, f"[{out_features}, {in_features}] forward cosine {cosine:.6f}"
-        log(f"  forward {TOKENS}x{in_features}x{out_features}: {error:.4f} relative, cosine {cosine:.6f}")
+        log(
+            f"  forward {BATCH}x{TOKENS // BATCH}x{in_features}x{out_features}: {error:.4f} relative, cosine {cosine:.6f}"
+        )
 
 
 def check_glimmer_input_gradient() -> None:
@@ -86,18 +93,30 @@ def check_glimmer_input_gradient() -> None:
     for out_features, in_features in SHAPES:
         linear = _frozen_linear(out_features, in_features)
         act = torch.randn(
-            TOKENS, in_features, dtype=torch.bfloat16, device=DEV, generator=generator, requires_grad=True
+            BATCH,
+            TOKENS // BATCH,
+            in_features,
+            dtype=torch.bfloat16,
+            device=DEV,
+            generator=generator,
+            requires_grad=True,
         )
-        grad_output = torch.randn(TOKENS, out_features, dtype=torch.bfloat16, device=DEV, generator=generator)
+        grad_output = torch.randn(
+            BATCH, TOKENS // BATCH, out_features, dtype=torch.bfloat16, device=DEV, generator=generator
+        )
         (expected,) = torch.autograd.grad(linear(act), act, grad_output)
         swapped_act = act.detach().clone().requires_grad_(True)
 
         (actual,) = torch.autograd.grad(FrozenBaseFP8Linear(linear)(swapped_act), swapped_act, grad_output)
 
         error, cosine = _relative_error(actual, expected), _cosine(actual, expected)
+        assert actual.shape == expected.shape, f"[{out_features}, {in_features}]: {actual.shape} for {expected.shape}"
         assert error <= TOLERANCE, f"[{out_features}, {in_features}] input gradient is {error:.4f} off bf16"
         assert cosine >= MIN_COSINE, f"[{out_features}, {in_features}] input gradient cosine {cosine:.6f}"
-        log(f"  input gradient {TOKENS}x{out_features}x{in_features}: {error:.4f} relative, cosine {cosine:.6f}")
+        log(
+            f"  input gradient {BATCH}x{TOKENS // BATCH}x{out_features}x{in_features}: {error:.4f} relative, "
+            f"cosine {cosine:.6f}"
+        )
 
 
 def check_memory() -> None:

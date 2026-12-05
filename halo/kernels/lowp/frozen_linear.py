@@ -73,7 +73,8 @@ class _FrozenBaseFP8LinearFn(Function):
 class FrozenBaseFP8Linear(nn.Module):
     """A frozen ``nn.Linear``'s weight as the two e4m3 copies its two GEMMs read. ``weight_fwd`` is ``[N, K]`` with a
     scale per output channel, ``weight_dx`` the transpose, ``[K, N]``, with one per input channel; together they take
-    the bytes the bf16 weight did. Only the input's gradient comes back out, which is what a frozen base owes."""
+    the bytes the bf16 weight did. Only the input's gradient comes back out, which is what a frozen base owes. A
+    batched input's leading dimensions flatten into token rows for the GEMMs and come back on the way out."""
 
     def __init__(self, linear: nn.Linear):
         super().__init__()
@@ -100,9 +101,11 @@ class FrozenBaseFP8Linear(nn.Module):
             self.bias = nn.Parameter(linear.bias.detach().clone(), requires_grad=linear.bias.requires_grad)
 
     def forward(self, act: torch.Tensor) -> torch.Tensor:
-        return _FrozenBaseFP8LinearFn.apply(
-            act, self.weight_fwd, self.scale_fwd, self.weight_dx, self.scale_dx, self.bias
+        rows = act.reshape(-1, self.in_features)
+        out = _FrozenBaseFP8LinearFn.apply(
+            rows, self.weight_fwd, self.scale_fwd, self.weight_dx, self.scale_dx, self.bias
         )
+        return out.reshape(*act.shape[:-1], self.out_features)
 
     def extra_repr(self) -> str:
         return f"in_features={self.in_features}, out_features={self.out_features}, bias={self.bias is not None}"
@@ -144,11 +147,15 @@ def swap_frozen_base_linears(model: nn.Module) -> int:
         return 0
     set_aside: dict[str, int] = {}
     targets: list[tuple[str, nn.Module, nn.Linear]] = []
+    swapped = 0
     for name, module in list(model.named_modules()):
         if not isinstance(module, LoraLayer):
             continue
         _reject_adapted_weight(module, name)
         base = module.base_layer
+        if isinstance(base, FrozenBaseFP8Linear):
+            swapped += 1
+            continue
         if not isinstance(base, nn.Linear):
             continue
         reason = _refusal(base)
@@ -159,12 +166,15 @@ def swap_frozen_base_linears(model: nn.Module) -> int:
     for _, module, base in targets:
         module.base_layer = FrozenBaseFP8Linear(base)
     if not targets:
-        logger.warning(
-            "%s is set but no frozen linear under a PEFT adapter was quantized: %s.",
-            FP8_FROZEN_BASE_ENV,
-            ", ".join(f"{count} {reason}" for reason, count in sorted(set_aside.items()))
-            or "the model holds no adapter on a plain nn.Linear",
-        )
+        # Every trainer's path installs here once; a model that already holds the copies is a second entry point, not a
+        # run the flag could not serve.
+        if not swapped:
+            logger.warning(
+                "%s is set but no frozen linear under a PEFT adapter was quantized: %s.",
+                FP8_FROZEN_BASE_ENV,
+                ", ".join(f"{count} {reason}" for reason, count in sorted(set_aside.items()))
+                or "the model holds no adapter on a plain nn.Linear",
+            )
         return 0
     logger.info(
         "Quantized %d frozen base linears to e4m3; left in the run dtype: %s.",

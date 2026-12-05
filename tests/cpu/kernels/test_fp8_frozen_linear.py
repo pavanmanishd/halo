@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from peft import LoraConfig, inject_adapter_in_model
 
+from halo.kernels.lowp import frozen_linear
 from halo.kernels.lowp.frozen_linear import (
     FP8_FROZEN_BASE_ENV,
     FrozenBaseFP8Linear,
@@ -178,6 +179,61 @@ def test_the_input_gradient_matches_bf16_within_tolerance(rows, in_features, out
 
     assert _relative_error(actual, expected) <= TOLERANCE
     assert _cosine(actual, expected) >= MIN_COSINE
+
+
+def _recording_matmul(monkeypatch) -> list[tuple[int, tuple[int, ...]]]:
+    """Every call the module makes to its matmul, as ``(mat1 rank, scale1 shape)``; the real one still runs."""
+    calls = []
+    real = frozen_linear._scaled_mm
+
+    def recording(mat1, mat2, scale1, scale2):
+        calls.append((mat1.dim(), tuple(scale1.shape)))
+        return real(mat1, mat2, scale1, scale2)
+
+    monkeypatch.setattr(frozen_linear, "_scaled_mm", recording)
+    return calls
+
+
+def test_a_batched_input_is_scaled_per_token_row(monkeypatch):
+    """A model hands a projection ``[batch, seq, hidden]``: the matmul reads 2-D only, and a scale taken across the
+    sequence axis would both miss its own operand's shape on CUDA and quantize the wrong rows."""
+    linear = _random_linear(1024, 512)
+    swapped = FrozenBaseFP8Linear(linear)
+    calls = _recording_matmul(monkeypatch)
+    act = torch.randn(2, 8, 1024, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(7))
+
+    actual = swapped(act)
+
+    assert actual.shape == linear(act).shape == (2, 8, 512)
+    assert calls == [(2, (16, 1))], f"the matmul saw {calls}"
+    assert _relative_error(actual, linear(act)) <= TOLERANCE
+
+
+def test_a_batched_input_gradient_comes_back_in_the_input_shape(monkeypatch):
+    linear = _random_linear(1024, 512)
+    swapped = FrozenBaseFP8Linear(linear)
+    calls = _recording_matmul(monkeypatch)
+    act = torch.randn(2, 8, 1024, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(8), requires_grad=True)
+    grad_output = torch.randn(2, 8, 512, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(9))
+    (expected,) = torch.autograd.grad(linear(act), act, grad_output)
+    swapped_act = act.detach().clone().requires_grad_(True)
+
+    (actual,) = torch.autograd.grad(swapped(swapped_act), swapped_act, grad_output)
+
+    assert actual.shape == expected.shape == (2, 8, 1024)
+    assert calls == [(2, (16, 1)), (2, (16, 1))], f"the two matmuls saw {calls}"
+    assert _relative_error(actual, expected) <= TOLERANCE
+
+
+def test_a_second_call_says_nothing_when_the_model_already_holds_the_copies(monkeypatch, caplog):
+    monkeypatch.setenv(FP8_FROZEN_BASE_ENV, "1")
+    model = _adapted(target_modules=["q_proj"])
+    assert swap_frozen_base_linears(model) == 1
+
+    with caplog.at_level(logging.WARNING, logger="halo.kernels.lowp.frozen_linear"):
+        assert swap_frozen_base_linears(model) == 0
+
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
 
 
 def test_the_weight_takes_no_gradient():
