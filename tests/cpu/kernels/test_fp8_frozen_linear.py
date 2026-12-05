@@ -1,0 +1,211 @@
+"""The FP8 frozen base: only an adapter's frozen linear is swapped, the swap costs no bytes, and on the CPU emulation of
+the scaled matmul its output and input gradient stay within 5% of bf16's while the weight takes no gradient."""
+
+import logging
+
+import pytest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from peft import LoraConfig, inject_adapter_in_model
+
+from halo.kernels.lowp.frozen_linear import (
+    FP8_FROZEN_BASE_ENV,
+    FrozenBaseFP8Linear,
+    _quantize_per_row,
+    swap_frozen_base_linears,
+)
+
+# Relative Frobenius error an e4m3 weight and activation scale leaves against a bf16 GEMM on a Gaussian layer, measured
+# at 3.6-3.9% over these shapes and magnitudes.
+TOLERANCE = 0.05
+# Rounding is uncorrelated, so the direction of a GEMM's output survives it far better than its magnitude.
+MIN_COSINE = 0.999
+
+
+class _Tiny(nn.Module):
+    """A wide frozen projection, a narrow one, and a head no adapter reaches."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.q_proj = nn.Linear(640, 640, bias=True, dtype=torch.bfloat16)
+        self.k_proj = nn.Linear(640, 256, bias=False, dtype=torch.bfloat16)
+        self.lm_head = nn.Linear(640, 704, bias=False, dtype=torch.bfloat16)
+
+
+class _Untileable(nn.Module):
+    """A 600-wide projection: ``_scaled_mm`` tiles its operands by 16."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.odd = nn.Linear(600, 600, bias=False, dtype=torch.bfloat16)
+
+
+def _adapted(model: nn.Module | None = None, **config) -> nn.Module:
+    return inject_adapter_in_model(LoraConfig(r=4, init_lora_weights=False, **config), model or _Tiny())
+
+
+def _random_linear(in_features: int, out_features: int, seed: int = 0) -> nn.Linear:
+    """A frozen bf16 layer whose output channels differ in magnitude, as a checkpoint's do."""
+    generator = torch.Generator().manual_seed(seed)
+    weight = torch.randn(out_features, in_features, dtype=torch.bfloat16, generator=generator)
+    weight *= torch.exp(torch.linspace(-2.3, 0.0, out_features, dtype=torch.bfloat16))[:, None]
+    linear = nn.Linear(in_features, out_features, dtype=torch.bfloat16)
+    with torch.no_grad():
+        linear.weight.copy_(weight)
+    linear.requires_grad_(False)
+    return linear
+
+
+def _relative_error(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    return ((actual.float() - expected.float()).norm() / expected.float().norm()).item()
+
+
+def _cosine(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    return F.cosine_similarity(actual.float().flatten(), expected.float().flatten(), dim=0).item()
+
+
+def test_the_flag_off_leaves_every_layer_untouched(monkeypatch):
+    monkeypatch.delenv(FP8_FROZEN_BASE_ENV, raising=False)
+    model = _adapted(target_modules=["q_proj"])
+    before = model.q_proj.base_layer
+
+    assert swap_frozen_base_linears(model) == 0
+    assert model.q_proj.base_layer is before
+    assert isinstance(model.q_proj.base_layer, nn.Linear)
+
+
+def test_only_the_adapters_frozen_base_is_swapped(monkeypatch):
+    monkeypatch.setenv(FP8_FROZEN_BASE_ENV, "1")
+    model = _adapted(target_modules=["q_proj", "k_proj"])
+
+    assert swap_frozen_base_linears(model) == 1
+    assert isinstance(model.q_proj.base_layer, FrozenBaseFP8Linear)
+    assert isinstance(model.k_proj.base_layer, nn.Linear)
+    assert model.lm_head.weight.dtype is torch.bfloat16
+
+
+def test_the_two_copies_take_the_weight_s_bytes(monkeypatch):
+    monkeypatch.setenv(FP8_FROZEN_BASE_ENV, "1")
+    model = _adapted(target_modules=["q_proj"])
+    bf16_bytes = model.q_proj.base_layer.weight.numel() * 2
+
+    swap_frozen_base_linears(model)
+    base = model.q_proj.base_layer
+    assert base.weight_fwd.numel() * base.weight_fwd.element_size() == bf16_bytes // 2
+    assert base.weight_dx.numel() * base.weight_dx.element_size() == bf16_bytes // 2
+    assert not [name for name, _ in base.named_parameters() if name == "weight"]
+
+
+def test_a_second_call_swaps_nothing(monkeypatch):
+    monkeypatch.setenv(FP8_FROZEN_BASE_ENV, "1")
+    model = _adapted(target_modules=["q_proj"])
+
+    assert swap_frozen_base_linears(model) == 1
+    assert swap_frozen_base_linears(model) == 0
+
+
+def test_a_trainable_base_is_refused():
+    linear = _random_linear(640, 640)
+    linear.weight.requires_grad_(True)
+
+    with pytest.raises(ValueError, match="frozen base layer"):
+        FrozenBaseFP8Linear(linear)
+
+
+def test_a_layer_the_kernel_cannot_tile_stays_in_bf16(monkeypatch):
+    monkeypatch.setenv(FP8_FROZEN_BASE_ENV, "1")
+    model = _adapted(target_modules=["odd"], model=_Untileable())
+
+    assert swap_frozen_base_linears(model) == 0
+    assert isinstance(model.odd.base_layer, nn.Linear)
+
+
+def test_a_layer_too_narrow_to_pay_for_its_activation_cast_stays_in_bf16(monkeypatch):
+    monkeypatch.setenv(FP8_FROZEN_BASE_ENV, "1")
+    model = _adapted(target_modules=["k_proj"])
+
+    assert swap_frozen_base_linears(model) == 0
+    assert isinstance(model.k_proj.base_layer, nn.Linear)
+
+
+def test_a_dora_layer_is_refused(monkeypatch):
+    monkeypatch.setenv(FP8_FROZEN_BASE_ENV, "1")
+    model = _adapted(target_modules=["q_proj"], use_dora=True)
+
+    with pytest.raises(ValueError, match="DoRA"):
+        swap_frozen_base_linears(model)
+
+
+def test_a_model_without_an_adapter_says_so(monkeypatch, caplog):
+    monkeypatch.setenv(FP8_FROZEN_BASE_ENV, "1")
+
+    with caplog.at_level(logging.WARNING, logger="halo.kernels.lowp.frozen_linear"):
+        assert swap_frozen_base_linears(_Tiny()) == 0
+
+    assert FP8_FROZEN_BASE_ENV in caplog.text
+
+
+@pytest.mark.parametrize(("rows", "in_features", "out_features"), [(8, 1024, 512), (32, 256, 1024), (64, 640, 640)])
+def test_the_forward_matches_bf16_within_tolerance(rows, in_features, out_features):
+    linear = _random_linear(in_features, out_features, seed=rows)
+    act = torch.randn(rows, in_features, dtype=torch.bfloat16)
+    expected = linear(act)
+
+    actual = FrozenBaseFP8Linear(linear)(act)
+
+    assert actual.dtype is torch.bfloat16
+    assert _relative_error(actual, expected) <= TOLERANCE
+    assert _cosine(actual, expected) >= MIN_COSINE
+
+
+@pytest.mark.parametrize(("rows", "in_features", "out_features"), [(8, 1024, 512), (32, 256, 1024), (64, 640, 640)])
+def test_the_input_gradient_matches_bf16_within_tolerance(rows, in_features, out_features):
+    linear = _random_linear(in_features, out_features, seed=rows)
+    act = torch.randn(rows, in_features, dtype=torch.bfloat16, requires_grad=True)
+    grad_output = torch.randn(rows, out_features, dtype=torch.bfloat16)
+    (expected,) = torch.autograd.grad(linear(act), act, grad_output)
+    swapped_act = act.detach().clone().requires_grad_(True)
+
+    (actual,) = torch.autograd.grad(FrozenBaseFP8Linear(linear)(swapped_act), swapped_act, grad_output)
+
+    assert _relative_error(actual, expected) <= TOLERANCE
+    assert _cosine(actual, expected) >= MIN_COSINE
+
+
+def test_the_weight_takes_no_gradient():
+    swapped = FrozenBaseFP8Linear(_random_linear(640, 640))
+    act = torch.randn(8, 640, dtype=torch.bfloat16, requires_grad=True)
+
+    swapped(act).sum().backward()
+
+    assert act.grad is not None
+    assert not [name for name, parameter in swapped.named_parameters() if parameter.grad is not None]
+
+
+def test_a_frozen_bias_carries_no_gradient_and_a_trainable_one_does():
+    linear = _random_linear(640, 640)
+    linear.bias.requires_grad_(True)
+    swapped = FrozenBaseFP8Linear(linear)
+
+    swapped(torch.randn(8, 640, dtype=torch.bfloat16)).sum().backward()
+
+    assert torch.equal(swapped.bias.grad, torch.full_like(swapped.bias.grad, 8.0))
+
+
+def test_a_channel_a_global_scale_would_flush_survives_the_row_scale():
+    tensor = torch.randn(4, 512, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(3))
+    tensor[1] *= 1e-6
+    tensor[3] = 0.0
+
+    quantized, scale = _quantize_per_row(tensor)
+
+    assert _cosine(quantized[1].float() * scale[1], tensor[1]) > 0.99
+    assert torch.count_nonzero(quantized[3].float()) == 0
+    assert torch.isfinite(scale).all() and (scale > 0).all()
+    global_scale = tensor.abs().amax() / 448.0
+    assert torch.count_nonzero((tensor[1] / global_scale).to(torch.float8_e4m3fn).float()) == 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

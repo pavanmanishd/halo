@@ -14,6 +14,7 @@ from trl.trainer.utils import entropy_from_logits
 
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.kernels.lowp.frozen_linear import swap_frozen_base_linears
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -146,6 +147,8 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             # The CP loss is its own mean: HF's num_items_in_batch scaling would inflate it cp_size x.
             self.model_accepts_loss_kwargs = False
         self._configure_distributed_modes()
+        # TRL built the adapter here, so the frozen base it left in place is what the swap reads.
+        swap_frozen_base_linears(self.model)
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
 

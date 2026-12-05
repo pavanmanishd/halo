@@ -504,6 +504,29 @@ base, set `optim: adamw_8bit`.
 **43.5 GiB with plain CE and 20.9 GiB with FLCE**, so by peak it fits a 24 GB GPU only with FLCE. FLCE is
 SFT-only and disables entropy logging.
 
+## An e4m3 frozen base
+
+`HALO_FP8_FROZEN_BASE=1` holds the frozen linear under each adapter as two e4m3 weight copies and runs that linear's
+forward and input gradient through `torch._scaled_mm` (`halo/kernels/lowp/frozen_linear.py`). The forward reads
+`[N, K]` with a scale per output channel; the input gradient reads the transpose, `[K, N]`, with a scale per input
+channel, because its reduction runs over `N`, where the forward's scale cannot be factored out. Activations are
+quantized per row on the fly, and the bf16 weight is dropped: the two copies take the bytes it did, so a swapped layer
+changes no point's peak memory. `swap_frozen_base_linears` runs once, after the adapter is built
+(`prepare_policy_model`, and `DistributedSFTTrainer.__init__` for the TRL-built one), and leaves everything else — LoRA
+A/B and their dropout, norms, embeddings, `lm_head`, the vision tower, and every trainable parameter — in the run dtype.
+A projection `_scaled_mm` cannot tile (an edge that is not a multiple of 16) or that is narrower than 512 channels stays
+in bf16, which keeps Glimmer's 256-wide k/v projections off the path.
+
+Both GEMMs are a rounding away from bf16's, not bit-identical: on the CPU emulation of the scaled matmul (a cast to
+e4m3 and back, then an fp32 matmul) a Gaussian layer's output and input gradient land within 4% of bf16's relative
+Frobenius error, and the direction survives at a cosine above 0.999
+(`tests/cpu/kernels/test_fp8_frozen_linear.py`). A judged point has to measure the loss drift this leaves before
+relying on it.
+
+The swap refuses a DoRA layer, whose magnitude vector rescales the weight it replaced, and a trainable base. It is a
+training-time switch: a swapped model cannot be merged or reloaded from a bf16 checkpoint, so adapters are saved and
+exported as usual and the base is re-read from the checkpoint.
+
 ## Checkpoint saving
 
 `save_model()` saves only adapter weights, a few MB, unless `merge_expert_lora_on_save` writes the merged checkpoint. Which saver writes them, from which rank and with which

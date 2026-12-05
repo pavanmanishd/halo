@@ -1,0 +1,185 @@
+#!/usr/bin/env python
+"""The real ``_scaled_mm`` path the FP8 frozen base runs on a training card: the rowwise-scaled call at both of a
+layer's orientations, the forward and the input gradient against ``F.linear`` at Muse Glimmer's dense widths and 4,096
+tokens, the two e4m3 copies costing the bytes the bf16 weight did, and both GEMMs beating bf16's."""
+
+import torch
+import torch.nn.functional as F
+
+from halo.kernels.lowp.frozen_linear import FrozenBaseFP8Linear, _scaled_mm
+from tests.common.harness import gpu_test_main, record_check
+from tests.common.rank_log import log
+
+DEV = "cuda"
+# Glimmer 30B's dense projections at 4,096 tokens: attention q/o [hidden, hidden], MLP gate/up [2I, hidden] and down
+# [hidden, I], as ``(out_features, in_features)``.
+SHAPES = ((6656, 6656), (19968, 6656), (6656, 19968))
+TOKENS = 4096
+TOLERANCE = 0.05
+MIN_COSINE = 0.999
+
+
+def _relative_error(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    return ((actual.float() - expected.float()).norm() / expected.float().norm()).item()
+
+
+def _cosine(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    return F.cosine_similarity(actual.float().flatten(), expected.float().flatten(), dim=0).item()
+
+
+def _frozen_linear(out_features: int, in_features: int, seed: int = 0) -> torch.nn.Linear:
+    generator = torch.Generator(device=DEV).manual_seed(seed)
+    weight = torch.randn(out_features, in_features, dtype=torch.bfloat16, device=DEV, generator=generator)
+    weight *= torch.exp(torch.linspace(-1.0, 0.0, out_features, dtype=torch.bfloat16, device=DEV))[:, None]
+    linear = torch.nn.Linear(in_features, out_features, dtype=torch.bfloat16, device=DEV)
+    with torch.no_grad():
+        linear.weight.copy_(weight)
+    linear.requires_grad_(False)
+    return linear
+
+
+def check_rowwise_scales() -> None:
+    """The call shape the module makes: ``scale_a`` per row of ``mat1``, ``scale_b`` per column of ``mat2``, at e4m3's
+    largest magnitude. A kernel that reads either on the wrong axis still runs, so both are checked against the
+    dequantized product."""
+    generator = torch.Generator(device=DEV).manual_seed(1)
+    mat1 = torch.randn(64, 256, dtype=torch.float32, device=DEV, generator=generator)
+    mat2 = torch.randn(256, 128, dtype=torch.float32, device=DEV, generator=generator)
+    mat1 *= torch.logspace(-1.0, 0.0, 64, device=DEV)[:, None]
+    mat2 *= torch.logspace(-1.0, 0.0, 128, device=DEV)[None, :]
+    scale1 = mat1.abs().amax(dim=1, keepdim=True) / 448.0
+    scale2 = mat2.abs().amax(dim=0, keepdim=True) / 448.0
+    quantized1 = (mat1 / scale1).to(torch.float8_e4m3fn)
+    quantized2 = (mat2 / scale2).to(torch.float8_e4m3fn)
+
+    actual = _scaled_mm(quantized1, quantized2, scale1, scale2)
+
+    expected = (quantized1.float() * scale1) @ (quantized2.float() * scale2)
+    assert _relative_error(actual, expected) <= 0.01, (
+        f"the scaled matmul is {_relative_error(actual, expected):.3f} off the dequantized product: the scales are "
+        f"not applied per row and per column"
+    )
+    log(f"  rowwise scales: {_relative_error(actual, expected):.4f} on the dequantized product")
+    # The same scales in the rows' reverse order: the check above must not pass on a call that ignores them.
+    shuffled = _scaled_mm(quantized1, quantized2, scale1.flip(0), scale2.flip(1))
+    assert _relative_error(shuffled, expected) > 0.01, "control: reversed scales still reproduce the product"
+
+
+def check_glimmer_forward() -> None:
+    generator = torch.Generator(device=DEV).manual_seed(2)
+    for out_features, in_features in SHAPES:
+        linear = _frozen_linear(out_features, in_features)
+        act = torch.randn(TOKENS, in_features, dtype=torch.bfloat16, device=DEV, generator=generator)
+        expected = linear(act)
+
+        actual = FrozenBaseFP8Linear(linear)(act)
+
+        error, cosine = _relative_error(actual, expected), _cosine(actual, expected)
+        assert actual.dtype is torch.bfloat16, f"[{out_features}, {in_features}]: {actual.dtype} output"
+        assert error <= TOLERANCE, f"[{out_features}, {in_features}] forward is {error:.4f} off bf16"
+        assert cosine >= MIN_COSINE, f"[{out_features}, {in_features}] forward cosine {cosine:.6f}"
+        log(f"  forward {TOKENS}x{in_features}x{out_features}: {error:.4f} relative, cosine {cosine:.6f}")
+
+
+def check_glimmer_input_gradient() -> None:
+    generator = torch.Generator(device=DEV).manual_seed(3)
+    for out_features, in_features in SHAPES:
+        linear = _frozen_linear(out_features, in_features)
+        act = torch.randn(
+            TOKENS, in_features, dtype=torch.bfloat16, device=DEV, generator=generator, requires_grad=True
+        )
+        grad_output = torch.randn(TOKENS, out_features, dtype=torch.bfloat16, device=DEV, generator=generator)
+        (expected,) = torch.autograd.grad(linear(act), act, grad_output)
+        swapped_act = act.detach().clone().requires_grad_(True)
+
+        (actual,) = torch.autograd.grad(FrozenBaseFP8Linear(linear)(swapped_act), swapped_act, grad_output)
+
+        error, cosine = _relative_error(actual, expected), _cosine(actual, expected)
+        assert error <= TOLERANCE, f"[{out_features}, {in_features}] input gradient is {error:.4f} off bf16"
+        assert cosine >= MIN_COSINE, f"[{out_features}, {in_features}] input gradient cosine {cosine:.6f}"
+        log(f"  input gradient {TOKENS}x{out_features}x{in_features}: {error:.4f} relative, cosine {cosine:.6f}")
+
+
+def check_memory() -> None:
+    linear = _frozen_linear(*SHAPES[1])
+    bf16_bytes = linear.weight.numel() * linear.weight.element_size()
+
+    swapped = FrozenBaseFP8Linear(linear)
+
+    copies = sum(buffer.numel() * buffer.element_size() for buffer in (swapped.weight_fwd, swapped.weight_dx))
+    assert copies == bf16_bytes, f"the two e4m3 copies take {copies} bytes where bf16 took {bf16_bytes}"
+    log(
+        f"  [{SHAPES[1][0]}, {SHAPES[1][1]}]: {copies} bytes of e4m3 for {bf16_bytes} of bf16, on {swapped.weight_fwd.device}"
+    )
+
+
+def _time(fn) -> float:
+    fn()
+    torch.cuda.synchronize()
+    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    start.record()
+    for _ in range(3):
+        fn()
+    end.record()
+    end.synchronize()
+    return start.elapsed_time(end) / 3
+
+
+def check_speed(metrics: dict[str, float]) -> None:
+    """One step's worth of each shape: the forward alone, and the forward plus the input gradient a checkpointed LoRA
+    step's recompute and backward run."""
+    generator = torch.Generator(device=DEV).manual_seed(4)
+    for out_features, in_features in SHAPES:
+        linear = _frozen_linear(out_features, in_features)
+        swapped = FrozenBaseFP8Linear(linear)
+        act = torch.randn(TOKENS, in_features, dtype=torch.bfloat16, device=DEV, generator=generator)
+        grad_output = torch.randn(TOKENS, out_features, dtype=torch.bfloat16, device=DEV, generator=generator)
+
+        def bf16_forward():
+            linear(act)
+
+        def fp8_forward():
+            swapped(act)
+
+        def bf16_step():
+            (grad,) = torch.autograd.grad(linear(act), act, grad_output)
+            return grad
+
+        def fp8_step():
+            (grad,) = torch.autograd.grad(swapped(act), act, grad_output)
+            return grad
+
+        times = {}
+        for name, fn in (
+            ("bf16_forward", bf16_forward),
+            ("fp8_forward", fp8_forward),
+            ("bf16_step", bf16_step),
+            ("fp8_step", fp8_step),
+        ):
+            times[name] = _time(fn)
+            metrics[f"{TOKENS}x{in_features}x{out_features}_{name}_ms"] = times[name]
+        forward_rate = times["bf16_forward"] / times["fp8_forward"]
+        step_rate = times["bf16_step"] / times["fp8_step"]
+        metrics[f"{TOKENS}x{in_features}x{out_features}_step_rate"] = step_rate
+        log(
+            f"  {TOKENS}x{in_features}x{out_features}: forward {times['bf16_forward']:.2f}/{times['fp8_forward']:.2f} ms, "
+            f"forward+input gradient {times['bf16_step']:.2f}/{times['fp8_step']:.2f} ms, {forward_rate:.2f}x and "
+            f"{step_rate:.2f}x"
+        )
+        assert step_rate > 1.0, f"[{out_features}, {in_features}] e4m3 is {step_rate:.2f}x bf16 on a step's GEMMs"
+
+
+@gpu_test_main(exact_world_size=1, prefix="fp8_frozen_linear", partial_state=False)
+def run(ctx) -> dict:
+    checks: dict[str, bool] = {}
+    metrics: dict[str, float] = {}
+    record_check(checks, "rowwise_scales", check_rowwise_scales)
+    record_check(checks, "glimmer_forward", check_glimmer_forward)
+    record_check(checks, "glimmer_input_gradient", check_glimmer_input_gradient)
+    record_check(checks, "memory", check_memory)
+    record_check(checks, "speed", lambda: check_speed(metrics))
+    return {"checks": checks, "metrics": metrics}
+
+
+if __name__ == "__main__":
+    run()
