@@ -145,7 +145,11 @@ def extract_module(
         return [], dropped
 
     collector = _Collector()
-    collector.visit(tree)
+    try:
+        collector.visit(tree)
+    except RecursionError:
+        dropped["module_deep"] += 1
+        return [], dropped
     codes = code_objects(module)
     items: list[Item] = []
     taken: Counter = Counter()
@@ -162,7 +166,11 @@ def extract_module(
         if dis_lines > max_dis_lines:
             dropped["long"] += 1
             continue
-        target = canonical_source(node)
+        try:
+            target = canonical_source(node)
+        except (RecursionError, ValueError):
+            dropped["unparse"] += 1
+            continue
         result = verifier.verify(target, code, node.name)
         if not result.ok:
             dropped[result.kind] += 1

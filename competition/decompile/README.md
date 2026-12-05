@@ -67,8 +67,8 @@ uploaded on or before `--before`, with the sdist URL and sha256. `download` fetc
 list; `data/packages.jsonl` (1,500 rows, 692 KB) is the committed result, snapshot 2026-09-01.
 
 `make_items.py` walks every `.py` file of every package and keeps a pair only when the canonical target —
-`ast.unparse` of the function with decorators dropped — recompiles to the original code object. On the stdlib
-that keeps 86% of functions with 12+ instructions. The rest are dropped with a reason rather than repaired:
+`ast.unparse` of the function with decorators dropped — recompiles to the original code object. On the full
+Python 3.12 standard library (685 modules) that keeps 9,898 pairs, 91% of the functions with 12+ instructions. The rest are dropped with a reason rather than repaired:
 
 | Dropped | Why no source can match |
 |---|---|
@@ -76,6 +76,7 @@ that keeps 86% of functions with 12+ instructions. The rest are dropped with a r
 | `instructions` | CPython emits `NOP`s for statements that span lines, and a name-mangled `self.__x` only mangles inside a class |
 | `consts` | a docstring-only difference, or a constant the unparsed source folds differently |
 | `short` / `long` | under 12 or over 1,500 instructions |
+| `module_deep` / `module_too_large` | the module's AST or source is past what one process can walk |
 
 Methods that use zero-arg `super()` are dropped too: the compiler gives them a `__class__` cell that a top-level
 function cannot reproduce. Items are deduped on a hash of the normalised code object, split by package (5% of
@@ -176,8 +177,10 @@ dropped rows counted per bucket; the GRPO reward at 1 / 0.5 × similarity / 0; t
 verified@K separately with one assistant and one feedback message per failed turn; both recipes saving at an
 epoch with a legal completions marker.
 
-Measured here (Python 3.12.13, Apple CPU): 8,000 stdlib functions → 6,840 verified pairs, and a two-package
-sdist sample (charset-normalizer, idna) → 236 pairs, 3 of them in the `>400` bucket.
+Measured here (Python 3.12.13, Apple CPU): the full standard library, 685 modules → 9,898 verified pairs in ten
+seconds (`freevars` 676, `instructions` 240, `consts` and `syntax` 25); a two-package sdist sample
+(charset-normalizer, idna) → 236 pairs, 3 of them in the `>400` bucket; five brand-new packages from the fresh
+scan → 480 items, 24 of them in `>400`.
 
 Not verified here: the HuggingFace and OpenAI backends against a real model, both Halo recipes on GPU, and the
 full 1,500-package download — those are the queue jobs the orchestrator runs.

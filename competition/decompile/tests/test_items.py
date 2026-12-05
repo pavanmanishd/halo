@@ -107,6 +107,16 @@ def test_a_closure_and_a_mangled_method_are_dropped_for_the_right_reason():
     assert dropped["instructions"] >= 1
 
 
+def test_a_module_too_deep_to_walk_is_dropped_rather_than_raised(monkeypatch):
+    def explode(self, node):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(items._Collector, "visit", explode)
+    found, dropped = extract()
+    assert found == []
+    assert dropped == {"module_deep": 1}
+
+
 def test_the_pool_keeps_both_a_property_and_its_setter():
     found, _dropped = extract()
     labels = [item for item in found if item.qualname == "Holder.label"]
