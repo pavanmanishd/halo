@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 
 DECOMPILE_DIR = Path(__file__).resolve().parents[1]
@@ -91,6 +92,18 @@ def test_a_nested_code_object_mismatch_names_the_nested_function():
     assert not result.ok
     assert result.feedback.startswith("in <genexpr>: instr ")
     assert result.feedback.endswith("expected LOAD_CONST 2, got LOAD_CONST 3")
+
+
+def test_the_candidate_is_compiled_and_never_executed(tmp_path):
+    marker = tmp_path / "ran"
+    original = function_of("def f(x):\n    return x + 1\n")
+    side_effect = f"import pathlib\npathlib.Path({str(marker)!r}).write_text('x')\ndef f(x):\n    return x + 1\n"
+    assert verifier.verify(side_effect, original).ok
+    assert not marker.exists()
+    slow = "import time\ntime.sleep(30)\ndef f(x):\n    return x + 1\n"
+    started = time.monotonic()
+    assert verifier.verify(slow, original).ok
+    assert time.monotonic() - started < 5
 
 
 def test_missing_function_and_syntax_errors_are_typed_not_raised():
