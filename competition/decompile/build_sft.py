@@ -20,6 +20,7 @@ import items
 import prompt
 
 DEFAULT_ITEMS = Path(__file__).with_name("data") / "items"
+DEFAULT_REPLAY = Path(__file__).with_name("data") / "replay.jsonl"
 DEFAULT_OUT = Path(__file__).with_name("data") / "sft"
 DEFAULT_MAX_TOKENS = 4096
 CHARS_PER_TOKEN = 3.4
@@ -69,6 +70,30 @@ def build_rows(entries: list[items.Item], counter, max_tokens: int) -> tuple[lis
     return rows, dropped
 
 
+def merge_replay(rows: list[dict], replay: Path, fraction: float, counter, max_tokens: int) -> tuple[list[dict], dict]:
+    """Add general prompts answered by the base model, about ``fraction`` of the final row count."""
+    empty = {"rows": 0, "fraction": 0.0, "source": None}
+    if fraction <= 0 or not replay.exists():
+        return rows, empty
+    extra = []
+    for line in replay.read_text().splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if counter.count(row["prompt"]) <= max_tokens:
+            extra.append(row)
+    if not extra or not rows:
+        return rows, {**empty, "source": str(replay)}
+    wanted = min(len(extra), max(1, round(len(rows) * fraction / (1 - fraction))))
+    step = len(extra) / wanted
+    chosen = [extra[int(index * step)] for index in range(wanted)]
+    return rows + chosen, {
+        "rows": len(chosen),
+        "fraction": round(len(chosen) / (len(rows) + len(chosen)), 4),
+        "source": str(replay),
+    }
+
+
 def write_rows(path: Path, rows: list[dict]) -> None:
     with path.open("w") as handle:
         for row in rows:
@@ -104,6 +129,13 @@ def main() -> None:
     parser.add_argument("--revision")
     parser.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
     parser.add_argument("--max-rows", type=int, help="keep a stratified sample of this many rows, for a pilot")
+    parser.add_argument(
+        "--replay",
+        type=Path,
+        default=DEFAULT_REPLAY,
+        help="general rows answered by the base model (build_replay.py); merged when the file exists",
+    )
+    parser.add_argument("--replay-fraction", type=float, default=0.1, help="share of the final train rows")
     args = parser.parse_args()
 
     counter = token_counter(args.tokenizer, args.revision)
@@ -119,8 +151,13 @@ def main() -> None:
         rows, dropped = build_rows(entries, counter, args.max_tokens)
         if not rows:
             raise SystemExit(f"{path} produced no rows under {args.max_tokens} tokens")
+        summary = summarise(rows, dropped, args.max_tokens, counter)
+        if split == "train" and args.replay:
+            rows, summary["replay"] = merge_replay(rows, args.replay, args.replay_fraction, counter, args.max_tokens)
+            if not summary["replay"]["rows"]:
+                print(f"warning: no replay rows from {args.replay}; run build_replay.py collect first", flush=True)
         write_rows(args.out / f"{split}.jsonl", rows)
-        report[split] = summarise(rows, dropped, args.max_tokens, counter)
+        report[split] = summary
         report[split]["dis_lines_median"] = statistics.median(item.dis_lines for item in entries) if entries else 0
     (args.out / "manifest.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     print(json.dumps(report, indent=2, sort_keys=True))

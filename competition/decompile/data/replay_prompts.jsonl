@@ -1,0 +1,38 @@
+{"prompt": "Reply with the three colours of a traffic light, in order, on one line.", "area": "instruction"}
+{"prompt": "Summarise what a bytecode listing is in exactly two sentences.", "area": "instruction"}
+{"prompt": "Write a haiku about compilers. Reply with the poem only.", "area": "instruction"}
+{"prompt": "List four items a first aid kit should hold, one per line, no commentary.", "area": "instruction"}
+{"prompt": "Rewrite this sentence in the active voice: 'The bug was found by the reviewer.'", "area": "instruction"}
+{"prompt": "Give me a one-line commit message for a change that adds a retry to an HTTP client.", "area": "instruction"}
+{"prompt": "Answer with only the word yes or the word no: is Python 3.12 a version of Python?", "area": "instruction"}
+{"prompt": "Reply with a bulleted list of three reasons to write tests, each under ten words.", "area": "instruction"}
+{"prompt": "Why does TCP need a handshake before data flows?", "area": "knowledge"}
+{"prompt": "What is the difference between a process and a thread?", "area": "knowledge"}
+{"prompt": "Explain what a hash table collision is, in two sentences.", "area": "knowledge"}
+{"prompt": "What does the GIL do in CPython?", "area": "knowledge"}
+{"prompt": "Name the layer of the OSI model that routes packets between networks.", "area": "knowledge"}
+{"prompt": "What is the purpose of a pull request in a code review workflow?", "area": "knowledge"}
+{"prompt": "Explain the difference between a compiler and an interpreter in one paragraph.", "area": "knowledge"}
+{"prompt": "What is a memory leak, and how does one usually show up in Python?", "area": "knowledge"}
+{"prompt": "What is 27 * 13? Reply with the number only.", "area": "math"}
+{"prompt": "A list of 1,024 items is halved until one remains. How many halvings?", "area": "math"}
+{"prompt": "What is 15% of 240?", "area": "math"}
+{"prompt": "If a task takes 45 minutes per run and runs 8 times a day, how many hours is that in a week?", "area": "math"}
+{"prompt": "What is the sum of the first ten positive integers?", "area": "math"}
+{"prompt": "A server handles 1,200 requests a second. How many in a minute? Reply with the number only.", "area": "math"}
+{"prompt": "Write a Python one-liner that returns the unique items of a list, keeping order.", "area": "code"}
+{"prompt": "Write a Python function that reverses a string without slicing.", "area": "code"}
+{"prompt": "How do you read a JSON file into a dict in Python, in one line, with the stdlib?", "area": "code"}
+{"prompt": "Write a shell command that counts the lines of every .py file under the current directory.", "area": "code"}
+{"prompt": "What does `sorted(items, key=lambda row: row[1])` do?", "area": "code"}
+{"prompt": "Write a Python expression that returns the most common element of a list.", "area": "code"}
+{"prompt": "Explain what `git rebase -i HEAD~3` lets you do.", "area": "code"}
+{"prompt": "Write a regex that matches an ISO date, and say what it does not check.", "area": "code"}
+{"prompt": "Reply with the JSON arguments for a search tool, query \"bytecode decompiler\", and nothing else.", "area": "tool"}
+{"prompt": "You can call read_file(path). Reply with the call arguments for reading setup.py, as JSON only.", "area": "tool"}
+{"prompt": "Reply with a shell command that lists the five largest files in the current directory.", "area": "tool"}
+{"prompt": "Given a tool add(a, b), reply with the call that adds 17 and 25, and nothing else.", "area": "tool"}
+{"prompt": "Reply with the JSON object for an HTTP GET with headers Accept: application/json.", "area": "tool"}
+{"prompt": "Write the curl command that fetches https://pypi.org/pypi/six/json and prints only the version.", "area": "tool"}
+{"prompt": "Reply with the JSON body that sets pagination to page 2 and size 50.", "area": "tool"}
+{"prompt": "Reply with a one-line command that shows which process holds port 8000.", "area": "tool"}

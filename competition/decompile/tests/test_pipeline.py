@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import textwrap
 from pathlib import Path
@@ -68,6 +69,29 @@ def test_rows_over_the_window_are_dropped_and_counted_per_bucket():
     assert report["rows"] == 0
     assert report["dropped_share"] == 1.0
     assert sum(bucket["dropped"] for bucket in report["buckets"].values()) == len(entries)
+
+
+def test_replay_rows_take_about_a_tenth_of_the_train_set(tmp_path):
+    entries = sample_items(MODULE + "\n\n" + MODULE.replace("accumulate", "total_up").replace("guarded", "divide"))
+    rows, _dropped = build_sft.build_rows(entries, build_sft.CharEstimator(), 4096)
+    replay = tmp_path / "replay.jsonl"
+    replay.write_text(
+        "".join(
+            json.dumps(
+                {"prompt": [{"role": "user", "content": f"Q{index}"}, {"role": "assistant", "content": f"A{index}\n"}]}
+            )
+            + "\n"
+            for index in range(40)
+        )
+    )
+    merged, report = build_sft.merge_replay(rows, replay, 0.1, build_sft.CharEstimator(), 4096)
+    assert report["rows"] == max(1, round(len(rows) * 0.1 / 0.9))
+    assert 0.05 <= report["fraction"] <= 0.20
+    assert len(merged) == len(rows) + report["rows"]
+    assert merged == build_sft.merge_replay(rows, replay, 0.1, build_sft.CharEstimator(), 4096)[0]
+    missing, empty = build_sft.merge_replay(rows, tmp_path / "absent.jsonl", 0.1, build_sft.CharEstimator(), 4096)
+    assert missing == rows
+    assert empty["rows"] == 0
 
 
 def test_the_prompt_contract_and_code_extraction():
