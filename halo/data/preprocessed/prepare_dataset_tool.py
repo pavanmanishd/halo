@@ -28,6 +28,7 @@ from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
 from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
 from halo.data.sources.s3_client import S3Client
+from halo.data.sources.sample_prefetch import arm_sample_read, start_sample_read
 from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.hardware import available_cpu_count
 from halo.model_loading.gigatoken_text import text_tokenizer_builder
@@ -64,6 +65,10 @@ class PrepareDatasetArguments:
         },
     )
 
+    def __post_init__(self) -> None:
+        # Recording the path only: the read itself starts inside the tokenizer load, which shares the clock with it.
+        arm_sample_read(self.input)
+
 
 def bake_num_proc() -> int:
     """``HALO_DATASET_NUM_PROC``, else every CPU but :data:`_BAKE_RESERVED_CPUS`: the tool runs alone on its host, so
@@ -90,7 +95,8 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     """The tokenizer of one load and one override set, kept for the process: loading the same one twice pays for the
     file twice, and each override mutates the instance, so a different set loads its own. A text bake's Rust encoder
-    starts loading here too, so the input load and the bake's own start overlap it."""
+    starts loading here too, so the input load and the bake's own start overlap it, and so does a local parquet input's
+    read, which this load starts over the columns the bake consumes."""
     global _loaded_tokenizer
     key = (
         config.model_name_or_path,
@@ -102,6 +108,7 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     )
     if _loaded_tokenizer is None or _loaded_tokenizer[0] != key:
         logger.info(f"Loading tokenizer from {config.model_name_or_path}")
+        start_sample_read([config.text_field] if config.mode == "text" and not config.is_vlm else None)
         tokenizer = AutoTokenizer.from_pretrained(
             config.model_name_or_path, trust_remote_code=config.trust_remote_code
         )

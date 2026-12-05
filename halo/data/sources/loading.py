@@ -34,6 +34,7 @@ from halo.data.sources.paths import (
 )
 from halo.data.sources.replica_identity import reject_divergent_replicas
 from halo.data.sources.s3_dataset_store import load_dataset_from_s3_uri, share_control_files
+from halo.data.sources.sample_prefetch import take_sample_read
 from halo.data.sources.sharded_dataset import ShardedDatasetLoader
 from halo.log import info_logger
 from halo.runtime.collectives import combine_across_ranks
@@ -62,8 +63,11 @@ _UNDECLARED = object()
 def _load_parquet_file(path: str) -> DatasetDict:
     """A lone local parquet file read straight into Arrow. ``load_dataset`` writes every row into a cache file of its
     own first, which a reader that opens the file once pays to write and again to read back. The file's size and mtime
-    key the fingerprint, so an edit at the same path re-keys every map that reads it."""
-    table = pq.read_table(path)
+    key the fingerprint, so an edit at the same path re-keys every map that reads it. A read the bake's tokenizer load
+    already started for this file is adopted, so the two timed loads overlap."""
+    table = take_sample_read(path)
+    if table is None:
+        table = pq.read_table(path)
     stat = os.stat(path)
     fingerprint = hashlib.md5(f"{os.path.abspath(path)}:{stat.st_size}:{stat.st_mtime_ns}".encode()).hexdigest()
     return DatasetDict({"train": Dataset(table, split="train", fingerprint=fingerprint)})

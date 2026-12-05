@@ -18,6 +18,12 @@ A lone local parquet file is read straight into Arrow rather than through the da
 row into `HF_DATASETS_CACHE` first; the file's size and mtime key the fingerprint the maps read, so an edit at the
 same path re-keys them. The tokenizer is loaded once per process, so a bake that loads it again reuses that instance.
 
+A lone local parquet input is also read on a thread the tokenizer load starts (`halo/data/sources/sample_prefetch.py`),
+over the one column a text bake tokenizes: the two loads need neither each other nor more than one CPU, so the bake
+waits for the longer one instead of their sum. The read is armed when the tool's arguments are parsed, so it starts
+inside whatever loads first, and the input load adopts the table when the file's size and mtime still match. Any other
+input source, and a bake that renders conversations, reads every column through its own loader.
+
 > [!WARNING]
 > **`--max_length` must equal the training config's `max_length` exactly**
 >
