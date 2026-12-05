@@ -211,18 +211,33 @@ class SearchFailed(Exception):
         self.calls = calls
 
 
-def search_repositories(client: object, query: str, max_pages: int) -> tuple[list[dict], int]:
+def paced_scrape(client: object, alexandria: dict, interval: float, attempts: int = 4) -> object:
+    """One Alexandria call, spaced ``interval`` seconds after the last and retried when the rate limit refuses it."""
+    for attempt in range(attempts):
+        time.sleep(interval)
+        try:
+            return client.scrape(alexandria=alexandria)
+        except Exception as error:
+            if type(error).__name__ != "RateLimitError" or attempt == attempts - 1:
+                raise
+            time.sleep(max(interval, 1.0) * 3)
+    raise AssertionError("unreachable")
+
+
+def search_repositories(client: object, query: str, max_pages: int, interval: float = 0.0) -> tuple[list[dict], int]:
     """Every repository the query returns, and the number of billed calls it took to collect them."""
     repositories: list[dict] = []
     page = 1
     calls = 0
     while page <= max_pages:
-        result = client.scrape(
-            alexandria={
+        result = paced_scrape(
+            client,
+            {
                 "provider": ALEXANDRIA_PROVIDER,
                 "capability": ALEXANDRIA_CAPABILITY,
                 "options": {"query": query, "sort": "stars", "order": "desc", "per_page": 100, "page": page},
-            }
+            },
+            interval,
         )
         calls += 1
         hits = getattr(result, "alexandria", None) or []
@@ -258,7 +273,7 @@ def discover_command(args: argparse.Namespace, client: object | None = None) -> 
     calls = 0
     for query in github_queries(args.since, args.min_stars):
         try:
-            repositories, used = search_repositories(client, query, args.max_pages)
+            repositories, used = search_repositories(client, query, args.max_pages, getattr(args, "interval", 0.0))
         except SearchFailed as error:
             calls += error.calls
             print(f"skip query {query}: {error}")
@@ -581,6 +596,9 @@ def main() -> None:
     discover.add_argument("--max-pages", type=int, default=10, help="GitHub returns at most 1,000 results per query")
     discover.add_argument("--out", type=Path, default=DEFAULT_OUT / "fresh-candidates.jsonl")
     discover.add_argument("--key-file", type=Path, help="Firecrawl key file; defaults to $FIRECRAWL_API_KEY")
+    discover.add_argument(
+        "--interval", type=float, default=6.5, help="seconds between calls; the Free plan allows 10 a minute"
+    )
     discover.set_defaults(func=discover_command)
 
     download_parser = sub.add_parser("download", help="download and unpack the pinned sdists")
