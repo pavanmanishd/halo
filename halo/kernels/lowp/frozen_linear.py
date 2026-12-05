@@ -15,15 +15,12 @@ from peft.tuners.lora.layer import LoraLayer
 from torch.autograd import Function
 
 from halo.env import env_flag
+from halo.kernels.lowp.row_quant_triton import quantize_rows, warm_row_quant
 
 logger = logging.getLogger(__name__)
 
 FP8_FROZEN_BASE_ENV = "HALO_FP8_FROZEN_BASE"
 
-# e4m3's largest magnitude and smallest normal: a row's scale maps its amax onto the first, and an all-zero row
-# clamps to the second instead of dividing by zero.
-_E4M3_MAX = 448.0
-_E4M3_TINY = torch.finfo(torch.float8_e4m3fn).tiny
 # ``_scaled_mm`` reads its operands in 16-wide tiles and refuses an unaligned edge.
 _TILE = 16
 # Narrower than this, the GEMM is one long weight read with too little arithmetic to pay for casting the activation.
@@ -35,36 +32,33 @@ def enabled() -> bool:
     return env_flag(FP8_FROZEN_BASE_ENV)
 
 
-def _quantize_per_row(t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """``t`` as e4m3 with the per-row scale that puts each row's amax on e4m3's largest magnitude, and that scale in
-    fp32. The scale is rounded to ``t``'s dtype before it divides, so the product the matmul multiplies back out is the
-    one the elements were rounded by."""
-    amax = t.detach().abs().amax(dim=1, keepdim=True).clamp_min(_E4M3_TINY)
-    scale = (amax / _E4M3_MAX).to(t.dtype)
-    return (t.detach() / scale).to(torch.float8_e4m3fn), scale.float()
-
-
 def _scaled_mm(mat1: torch.Tensor, mat2: torch.Tensor, scale1: torch.Tensor, scale2: torch.Tensor) -> torch.Tensor:
     """e4m3 ``mat1 @ mat2`` times ``scale1`` per row of ``mat1`` and ``scale2`` per column of ``mat2``, rounded once to
     bf16. A CPU build has no scaled matmul, so it dequantizes and multiplies in fp32, which is the arithmetic a tensor
     core's fp32 accumulator runs."""
-    if mat1.is_cuda:
-        return torch._scaled_mm(mat1, mat2, scale_a=scale1, scale_b=scale2, out_dtype=torch.bfloat16)
-    return ((mat1.float() * scale1) @ (mat2.float() * scale2)).to(torch.bfloat16)
+    if not mat1.is_cuda:
+        return ((mat1.float() * scale1) @ (mat2.float() * scale2)).to(torch.bfloat16)
+    # The kernel multiplies a row-major ``mat1`` by a column-major ``mat2`` and refuses any other pair, so a buffer or a
+    # cotangent that arrived in the other order is copied here rather than raising mid-step.
+    if mat1.stride(1) != 1:
+        mat1 = mat1.contiguous()
+    if mat2.stride(0) != 1:
+        mat2 = mat2.t().contiguous().t()
+    return torch._scaled_mm(mat1, mat2, scale_a=scale1, scale_b=scale2, out_dtype=torch.bfloat16)
 
 
 class _FrozenBaseFP8LinearFn(Function):
     @staticmethod
     def forward(ctx, act, weight_fwd, scale_fwd, weight_dx, scale_dx, bias) -> torch.Tensor:
         ctx.save_for_backward(weight_dx, scale_dx)
-        quantized, scale = _quantize_per_row(act)
+        quantized, scale = quantize_rows(act)
         out = _scaled_mm(quantized, weight_fwd.t(), scale, scale_fwd)
         return out if bias is None else out + bias
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         weight_dx, scale_dx = ctx.saved_tensors
-        quantized, scale = _quantize_per_row(grad_output)
+        quantized, scale = quantize_rows(grad_output)
         grad_act = _scaled_mm(quantized, weight_dx.t(), scale, scale_dx)
         grad_bias = grad_output.sum(dim=0) if ctx.needs_input_grad[5] else None
         return grad_act, None, None, None, None, grad_bias
@@ -90,8 +84,8 @@ class FrozenBaseFP8Linear(nn.Module):
             )
         weight = linear.weight.detach()
         self.in_features, self.out_features = linear.in_features, linear.out_features
-        weight_fwd, scale_fwd = _quantize_per_row(weight)
-        weight_dx, scale_dx = _quantize_per_row(weight.t())
+        weight_fwd, scale_fwd = quantize_rows(weight)
+        weight_dx, scale_dx = quantize_rows(weight.t())
         self.register_buffer("weight_fwd", weight_fwd)
         self.register_buffer("scale_fwd", scale_fwd.reshape(1, -1))
         self.register_buffer("weight_dx", weight_dx)
@@ -163,8 +157,6 @@ def swap_frozen_base_linears(model: nn.Module) -> int:
             targets.append((name, module, base))
         else:
             set_aside[reason] = set_aside.get(reason, 0) + 1
-    for _, module, base in targets:
-        module.base_layer = FrozenBaseFP8Linear(base)
     if not targets:
         # Every trainer's path installs here once; a model that already holds the copies is a second entry point, not a
         # run the flag could not serve.
@@ -176,6 +168,13 @@ def swap_frozen_base_linears(model: nn.Module) -> int:
                 or "the model holds no adapter on a plain nn.Linear",
             )
         return 0
+    # Before the weights are quantized, whose two orientations are the two row lengths the step's activations take: a
+    # binary compiled at the first training step stalls every peer at the next collective.
+    device = targets[0][2].weight.device
+    for size in sorted({size for _, _, base in targets for size in (base.in_features, base.out_features)}):
+        warm_row_quant(size, torch.bfloat16, device)
+    for _, module, base in targets:
+        module.base_layer = FrozenBaseFP8Linear(base)
     logger.info(
         "Quantized %d frozen base linears to e4m3; left in the run dtype: %s.",
         len(targets),

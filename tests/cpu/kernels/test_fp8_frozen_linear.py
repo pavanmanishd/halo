@@ -9,11 +9,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 from peft import LoraConfig, inject_adapter_in_model
 
-from halo.kernels.lowp import frozen_linear
+from halo.kernels.lowp import frozen_linear, row_quant_triton
 from halo.kernels.lowp.frozen_linear import (
     FP8_FROZEN_BASE_ENV,
     FrozenBaseFP8Linear,
-    _quantize_per_row,
     swap_frozen_base_linears,
 )
 
@@ -256,12 +255,67 @@ def test_a_frozen_bias_carries_no_gradient_and_a_trainable_one_does():
     assert torch.equal(swapped.bias.grad, torch.full_like(swapped.bias.grad, 8.0))
 
 
+def test_a_cpu_tensor_takes_the_eager_quantizer():
+    tensor = torch.randn(3, 512, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(4))
+
+    assert row_quant_triton.supports_row_quant(tensor) is False
+    quantized, scale = row_quant_triton.quantize_rows(tensor)
+
+    assert quantized.shape == tensor.shape and quantized.dtype is torch.float8_e4m3fn
+    assert quantized.is_contiguous(), "the matmul reads a row-major operand"
+    assert scale.shape == (3, 1) and scale.dtype is torch.float32
+
+
+def test_the_fused_launcher_hands_the_kernel_rows_and_k(monkeypatch):
+    """The launch a CUDA tensor gets, with the kernel stood in for by the eager form: the grid is one program per row,
+    ``K`` is the row length, and the operand handed over is contiguous, which is what the kernel's addressing assumes."""
+    launches = []
+    quantize_eager = row_quant_triton.quantize_rows_eager
+
+    class _Kernel:
+        def __getitem__(self, grid):
+            def launch(source, out, scale, *, K, BLOCK_K):
+                launches.append({"grid": grid, "K": K, "BLOCK_K": BLOCK_K, "contiguous": source.is_contiguous()})
+                eager, eager_scale = quantize_eager(source)
+                out.copy_(eager)
+                scale.copy_(eager_scale)
+
+            return launch
+
+    monkeypatch.setattr(row_quant_triton, "_row_quant_kernel", _Kernel())
+    monkeypatch.setattr(row_quant_triton, "supports_row_quant", lambda t: t.dim() == 2)
+    # A strided view, the shape a cotangent can arrive in: the kernel addresses a row as one contiguous run.
+    strided = torch.randn(9, 1280, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(5))[:, ::2]
+    assert not strided.is_contiguous()
+
+    quantized, scale = row_quant_triton.quantize_rows(strided)
+
+    expected, expected_scale = quantize_eager(strided)
+    assert launches == [{"grid": (9,), "K": 640, "BLOCK_K": row_quant_triton.BLOCK_K, "contiguous": True}]
+    assert torch.equal(quantized.view(torch.uint8), expected.view(torch.uint8))
+    assert torch.equal(scale, expected_scale)
+
+
+def test_the_eager_quantizer_matches_its_written_out_arithmetic():
+    """The arithmetic the kernel reproduces: amax per row, the scale in fp32, one divide and one rounding to e4m3."""
+    tensor = torch.randn(4, 512, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(6))
+    tensor[1] *= 1e-6
+    tensor[3] = 0.0
+
+    quantized, scale = row_quant_triton.quantize_rows_eager(tensor)
+
+    written_out = tensor.float().abs().amax(dim=1, keepdim=True).clamp_min(torch.finfo(torch.float8_e4m3fn).tiny)
+    written_out = written_out / 448.0
+    assert torch.equal(scale, written_out)
+    assert torch.equal(quantized, (tensor.float() / written_out).to(torch.float8_e4m3fn))
+
+
 def test_a_channel_a_global_scale_would_flush_survives_the_row_scale():
     tensor = torch.randn(4, 512, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(3))
     tensor[1] *= 1e-6
     tensor[3] = 0.0
 
-    quantized, scale = _quantize_per_row(tensor)
+    quantized, scale = row_quant_triton.quantize_rows(tensor)
 
     assert _cosine(quantized[1].float() * scale[1], tensor[1]) > 0.99
     assert torch.count_nonzero(quantized[3].float()) == 0

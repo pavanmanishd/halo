@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F
 
 from halo.kernels.lowp.frozen_linear import FrozenBaseFP8Linear, _scaled_mm
+from halo.kernels.lowp.row_quant_triton import quantize_rows, quantize_rows_eager
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.rank_log import log
 
@@ -21,6 +22,12 @@ TOKENS = 4096
 BATCH = 2
 TOLERANCE = 0.05
 MIN_COSINE = 0.999
+# Glimmer's hidden size: the row length of its attention and MLP gate/up projections, and every activation the step
+# quantizes on the way into them.
+GLIMMER_HIDDEN = 6656
+# The end-to-end forward-and-input-gradient rate the kit run's gate needs. A fused quantizer leaves the matmul as the
+# only other term of the step's GEMM cost, and e4m3 doubles its throughput.
+STEP_RATE_GATE = 1.3
 
 
 def _relative_error(actual: torch.Tensor, expected: torch.Tensor) -> float:
@@ -43,29 +50,34 @@ def _frozen_linear(out_features: int, in_features: int, seed: int = 0) -> torch.
 
 
 def check_rowwise_scales() -> None:
-    """The call shape the module makes: ``scale_a`` per row of ``mat1``, ``scale_b`` per column of ``mat2``, at e4m3's
-    largest magnitude. A kernel that reads either on the wrong axis still runs, so both are checked against the
-    dequantized product."""
+    """The call shape the module makes, laid out as the kernel demands it: a row-major ``mat1``, a column-major
+    ``mat2`` (the transpose of a row-major weight, as the module holds it), ``scale_a`` per row of ``mat1`` and
+    ``scale_b`` per column of ``mat2``. A kernel that reads either on the wrong axis still runs, so both are checked
+    against the dequantized product, and the row-major operand that raised on this card is checked too."""
     generator = torch.Generator(device=DEV).manual_seed(1)
     mat1 = torch.randn(64, 256, dtype=torch.float32, device=DEV, generator=generator)
-    mat2 = torch.randn(256, 128, dtype=torch.float32, device=DEV, generator=generator)
+    weight = torch.randn(128, 256, dtype=torch.float32, device=DEV, generator=generator)
     mat1 *= torch.logspace(-1.0, 0.0, 64, device=DEV)[:, None]
-    mat2 *= torch.logspace(-1.0, 0.0, 128, device=DEV)[None, :]
+    weight *= torch.logspace(-1.0, 0.0, 128, device=DEV)[:, None]
     scale1 = mat1.abs().amax(dim=1, keepdim=True) / 448.0
-    scale2 = mat2.abs().amax(dim=0, keepdim=True) / 448.0
+    scale2 = weight.abs().amax(dim=1, keepdim=True) / 448.0
     quantized1 = (mat1 / scale1).to(torch.float8_e4m3fn)
-    quantized2 = (mat2 / scale2).to(torch.float8_e4m3fn)
+    quantized_weight = (weight / scale2).to(torch.float8_e4m3fn)
+    column_major = quantized_weight.t()
+    assert column_major.stride(0) == 1
 
-    actual = _scaled_mm(quantized1, quantized2, scale1, scale2)
+    actual = _scaled_mm(quantized1, column_major, scale1, scale2.reshape(1, -1))
 
-    expected = (quantized1.float() * scale1) @ (quantized2.float() * scale2)
-    assert _relative_error(actual, expected) <= 0.01, (
-        f"the scaled matmul is {_relative_error(actual, expected):.3f} off the dequantized product: the scales are "
-        f"not applied per row and per column"
+    expected = (quantized1.float() * scale1) @ (quantized_weight.float() * scale2).t()
+    error = _relative_error(actual, expected)
+    assert error <= 0.01, f"the scaled matmul is {error:.3f} off the dequantized product: the scales are not read"
+    row_major = _scaled_mm(quantized1, quantized_weight, scale1, scale2.reshape(1, -1))
+    assert _relative_error(row_major, expected) <= 0.01, (
+        "a row-major mat2 is refused instead of copied to column-major"
     )
-    log(f"  rowwise scales: {_relative_error(actual, expected):.4f} on the dequantized product")
-    # The same scales in the rows' reverse order: the check above must not pass on a call that ignores them.
-    shuffled = _scaled_mm(quantized1, quantized2, scale1.flip(0), scale2.flip(1))
+    log(f"  rowwise scales: {error:.4f} on the dequantized product, both operand layouts")
+    # The same scales in the rows' reverse order: the checks above must not pass on a call that ignores them.
+    shuffled = _scaled_mm(quantized1, column_major, scale1.flip(0), scale2.reshape(1, -1).flip(1))
     assert _relative_error(shuffled, expected) > 0.01, "control: reversed scales still reproduce the product"
 
 
@@ -119,6 +131,26 @@ def check_glimmer_input_gradient() -> None:
         )
 
 
+def check_quantize_bitwise() -> None:
+    """The fused quantizer against the eager form this card's matmuls are fed from: the same e4m3 bytes and the same
+    fp32 scales, at a one-row launch, an odd row count, a wide row, and the two degenerate rows (1e-6 of the amax, all
+    zeros). The kernel's fp32 divide and round-to-nearest cast are the eager form's, so this is exact, not close."""
+    generator = torch.Generator(device=DEV).manual_seed(6)
+    for rows, in_features in ((1, 1024), (7, GLIMMER_HIDDEN), (512, 19968)):
+        tensor = torch.randn(rows, in_features, dtype=torch.bfloat16, device=DEV, generator=generator)
+        tensor[0] *= 1e-6
+        if rows > 1:
+            tensor[rows - 1] = 0.0
+
+        fused, fused_scale = quantize_rows(tensor)
+        eager, eager_scale = quantize_rows_eager(tensor)
+
+        differing = int((fused.view(torch.uint8) != eager.view(torch.uint8)).sum())
+        assert differing == 0, f"[{rows}, {in_features}]: {differing} e4m3 bytes differ from the eager form"
+        assert torch.equal(fused_scale, eager_scale), f"[{rows}, {in_features}]: the per-row scales differ"
+        log(f"  quantize [{rows}, {in_features}]: bit-identical to eager")
+
+
 def check_memory() -> None:
     linear = _frozen_linear(*SHAPES[1])
     bf16_bytes = linear.weight.numel() * linear.weight.element_size()
@@ -145,47 +177,48 @@ def _time(fn) -> float:
 
 
 def check_speed(metrics: dict[str, float]) -> None:
-    """One step's worth of each shape: the forward alone, and the forward plus the input gradient a checkpointed LoRA
-    step's recompute and backward run."""
+    """A step's arithmetic per shape, split so a slow run names its own cause: the quantizer alone, the scaled matmul
+    alone, bf16's ``F.linear``, the module's forward end to end, and the forward plus the input gradient a checkpointed
+    LoRA step's recompute and backward run. The gate is the last pair, at the two shapes whose rows a 4,096-token step
+    spends most of its time multiplying."""
     generator = torch.Generator(device=DEV).manual_seed(4)
     for out_features, in_features in SHAPES:
         linear = _frozen_linear(out_features, in_features)
         swapped = FrozenBaseFP8Linear(linear)
-        act = torch.randn(TOKENS, in_features, dtype=torch.bfloat16, device=DEV, generator=generator)
-        grad_output = torch.randn(TOKENS, out_features, dtype=torch.bfloat16, device=DEV, generator=generator)
-
-        def bf16_forward():
-            linear(act)
-
-        def fp8_forward():
-            swapped(act)
-
-        def bf16_step():
-            (grad,) = torch.autograd.grad(linear(act), act, grad_output)
-            return grad
-
-        def fp8_step():
-            (grad,) = torch.autograd.grad(swapped(act), act, grad_output)
-            return grad
-
-        times = {}
-        for name, fn in (
-            ("bf16_forward", bf16_forward),
-            ("fp8_forward", fp8_forward),
-            ("bf16_step", bf16_step),
-            ("fp8_step", fp8_step),
-        ):
-            times[name] = _time(fn)
-            metrics[f"{TOKENS}x{in_features}x{out_features}_{name}_ms"] = times[name]
-        forward_rate = times["bf16_forward"] / times["fp8_forward"]
-        step_rate = times["bf16_step"] / times["fp8_step"]
-        metrics[f"{TOKENS}x{in_features}x{out_features}_step_rate"] = step_rate
-        log(
-            f"  {TOKENS}x{in_features}x{out_features}: forward {times['bf16_forward']:.2f}/{times['fp8_forward']:.2f} ms, "
-            f"forward+input gradient {times['bf16_step']:.2f}/{times['fp8_step']:.2f} ms, {forward_rate:.2f}x and "
-            f"{step_rate:.2f}x"
+        act = torch.randn(BATCH, TOKENS // BATCH, in_features, dtype=torch.bfloat16, device=DEV, generator=generator)
+        grad_output = torch.randn(
+            BATCH, TOKENS // BATCH, out_features, dtype=torch.bfloat16, device=DEV, generator=generator
         )
-        assert step_rate > 1.0, f"[{out_features}, {in_features}] e4m3 is {step_rate:.2f}x bf16 on a step's GEMMs"
+        rows = act.reshape(-1, in_features)
+        flat_grad = grad_output.reshape(-1, out_features)
+        quantized, act_scale = quantize_rows(rows)
+        bf16_act = rows.detach().clone().requires_grad_(True)
+        fp8_act = rows.detach().clone().requires_grad_(True)
+
+        times = {
+            "quantize": _time(lambda: quantize_rows(rows)),
+            "scaled_mm": _time(lambda: _scaled_mm(quantized, swapped.weight_fwd.t(), act_scale, swapped.scale_fwd)),
+            "bf16_forward": _time(lambda: F.linear(rows, linear.weight)),
+            "fp8_forward": _time(lambda: swapped(act)),
+            "bf16_step": _time(lambda: torch.autograd.grad(linear(bf16_act), bf16_act, flat_grad)),
+            "fp8_step": _time(lambda: torch.autograd.grad(swapped(fp8_act), fp8_act, flat_grad)),
+        }
+        prefix = f"{TOKENS}x{in_features}x{out_features}"
+        for name, value in times.items():
+            metrics[f"{prefix}_{name}_ms"] = value
+        step_rate = times["bf16_step"] / times["fp8_step"]
+        metrics[f"{prefix}_step_rate"] = step_rate
+        log(
+            f"  {prefix}: quantize {times['quantize']:.3f} ms, scaled matmul {times['scaled_mm']:.3f} ms, bf16 "
+            f"F.linear {times['bf16_forward']:.3f} ms; forward {times['bf16_forward']:.3f}/"
+            f"{times['fp8_forward']:.3f} ms, forward+input gradient {times['bf16_step']:.3f}/"
+            f"{times['fp8_step']:.3f} ms = {step_rate:.2f}x"
+        )
+        if in_features == GLIMMER_HIDDEN:
+            assert step_rate >= STEP_RATE_GATE, (
+                f"{prefix}: e4m3 is {step_rate:.2f}x bf16 on a step's GEMMs, under the {STEP_RATE_GATE}x gate; the "
+                f"split above names where it went"
+            )
 
 
 @gpu_test_main(exact_world_size=1, prefix="fp8_frozen_linear", partial_state=False)
@@ -193,6 +226,7 @@ def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     metrics: dict[str, float] = {}
     record_check(checks, "rowwise_scales", check_rowwise_scales)
+    record_check(checks, "quantize_bitwise", check_quantize_bitwise)
     record_check(checks, "glimmer_forward", check_glimmer_forward)
     record_check(checks, "glimmer_input_gradient", check_glimmer_input_gradient)
     record_check(checks, "memory", check_memory)
