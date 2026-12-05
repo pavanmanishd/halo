@@ -180,6 +180,19 @@ def test_sampling_spreads_over_the_length_buckets():
     assert chosen == items.sample(entries, 6, stratify=True)
 
 
+def test_the_served_endpoint_is_the_primary_eval_path(monkeypatch):
+    monkeypatch.delenv("VLLM_SERVER_URL", raising=False)
+    assert not backends.served()
+    assert backends.default_base_url() == backends.LOCAL_BASE_URL
+    assert decompile_eval.backend_choice("auto", "mistralai/Ministral-3-8B-Instruct-2512-BF16") == "transformers"
+    monkeypatch.setenv("VLLM_SERVER_URL", "http://10.0.0.4:8000/v1")
+    assert backends.served()
+    assert backends.default_base_url() == "http://10.0.0.4:8000/v1"
+    assert decompile_eval.backend_choice("auto", "mistralai/Ministral-3-8B-Instruct-2512-BF16") == "openai"
+    assert decompile_eval.backend_choice("auto", "dummy:gold") == "dummy"
+    assert decompile_eval.backend_choice("transformers", "any") == "transformers"
+
+
 def test_the_general_check_runs_through_a_backend():
     entries = general_check.load_items()[:6]
     report = general_check.run(backends.build_backend("dummy:gold", []), entries)

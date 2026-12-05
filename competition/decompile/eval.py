@@ -32,6 +32,15 @@ DEFAULT_ITEMS = Path(__file__).with_name("data") / "items"
 FIRST_TURN, ALL_TURNS = "exact_at_1", "verified_at_k"
 
 
+def backend_choice(name: str, model: str) -> str:
+    """A served model is the primary path: VLLM_SERVER_URL selects it, HF generate is the fallback."""
+    if name != "auto":
+        return name
+    if model.startswith("dummy:"):
+        return "dummy"
+    return "openai" if backends.served() else "transformers"
+
+
 def parse_seeds(values: list[str]) -> list[int]:
     if len(values) == 1:
         return list(range(int(values[0])))
@@ -190,7 +199,7 @@ def main() -> None:
     parser.add_argument("--adapter", help="PEFT adapter directory or Hub id for the tuned model")
     parser.add_argument("--compare-base", action="store_true", help="also score --model without the adapter")
     parser.add_argument("--backend", choices=("auto", "dummy", "transformers", "openai"), default="auto")
-    parser.add_argument("--base-url", default="http://localhost:8000/v1")
+    parser.add_argument("--base-url", help="defaults to $VLLM_SERVER_URL, then http://localhost:8000/v1")
     parser.add_argument("--api-key-env", default="OPENAI_API_KEY")
     parser.add_argument("--items", type=Path, default=DEFAULT_ITEMS)
     parser.add_argument("--splits", nargs="+", choices=("eval", "fresh"), default=["eval"])
@@ -206,6 +215,8 @@ def main() -> None:
     args = parser.parse_args()
 
     seeds = parse_seeds(args.seeds)
+    args.backend = backend_choice(args.backend, args.model)
+    print(json.dumps({"backend": args.backend, "base_url": args.base_url or backends.default_base_url()}))
     splits = {
         split: items.sample(load_split(args.items, split), args.count, stratify=not args.no_stratify)
         for split in args.splits
@@ -233,7 +244,7 @@ def main() -> None:
             args.model,
             examples,
             backend=args.backend,
-            base_url=args.base_url,
+            base_url=args.base_url or backends.default_base_url(),
             api_key_env=args.api_key_env,
             batch_size=args.batch_size,
             revision=args.revision,
@@ -247,7 +258,7 @@ def main() -> None:
         examples,
         adapter=args.adapter,
         backend=args.backend,
-        base_url=args.base_url,
+        base_url=args.base_url or backends.default_base_url(),
         api_key_env=args.api_key_env,
         batch_size=args.batch_size,
         revision=args.revision,

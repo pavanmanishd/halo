@@ -10,6 +10,18 @@ from concurrent.futures import ThreadPoolExecutor
 
 import prompt
 
+SERVER_URL_VARIABLE = "VLLM_SERVER_URL"
+LOCAL_BASE_URL = "http://localhost:8000/v1"
+
+
+def default_base_url() -> str:
+    """The judges hand a served model through VLLM_SERVER_URL; without it, a local vLLM on the default port."""
+    return os.environ.get(SERVER_URL_VARIABLE) or LOCAL_BASE_URL
+
+
+def served() -> bool:
+    return bool(os.environ.get(SERVER_URL_VARIABLE))
+
 
 class Backend:
     name = "base"
@@ -191,7 +203,7 @@ def build_backend(
     examples: list[dict],
     adapter: str | None = None,
     backend: str = "auto",
-    base_url: str = "http://localhost:8000/v1",
+    base_url: str | None = None,
     api_key_env: str = "OPENAI_API_KEY",
     batch_size: int = 4,
     revision: str | None = None,
@@ -207,7 +219,7 @@ def build_backend(
                 "--revision pins a Hub checkpoint for the transformers backend; a served model's revision is the "
                 "server's. Drop --revision, or score the checkpoint locally."
             )
-        return OpenAICompatibleBackend(model, base_url, api_key_env=api_key_env)
+        return OpenAICompatibleBackend(model, base_url or default_base_url(), api_key_env=api_key_env)
     if backend not in {"auto", "transformers"}:
         raise ValueError(f"unknown backend {backend!r}")
     return TransformersBackend(model, adapter=adapter, batch_size=batch_size, revision=revision)

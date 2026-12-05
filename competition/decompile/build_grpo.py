@@ -96,7 +96,7 @@ def cmd_collect(args: argparse.Namespace) -> None:
         backends.examples_from_rows(prompts, meta),
         adapter=args.adapter,
         backend=args.backend,
-        base_url=args.base_url,
+        base_url=args.base_url or backends.default_base_url(),
         api_key_env=args.api_key_env,
         batch_size=args.batch_size,
     )
@@ -163,7 +163,7 @@ def main() -> None:
     collect.add_argument("--model", required=True, help="Hub id, local path, or dummy:<gold|empty|broken|repair>")
     collect.add_argument("--adapter")
     collect.add_argument("--backend", choices=("auto", "dummy", "transformers", "openai"), default="auto")
-    collect.add_argument("--base-url", default="http://localhost:8000/v1")
+    collect.add_argument("--base-url", help="defaults to $VLLM_SERVER_URL, then http://localhost:8000/v1")
     collect.add_argument("--api-key-env", default="OPENAI_API_KEY")
     collect.add_argument("--count", type=int, default=10_000)
     collect.add_argument("--batch-size", type=int, default=4)
