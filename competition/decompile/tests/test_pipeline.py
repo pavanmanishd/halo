@@ -194,11 +194,27 @@ def test_the_served_endpoint_is_the_primary_eval_path(monkeypatch):
 
 
 def test_the_general_check_runs_through_a_backend():
-    entries = general_check.load_items()[:6]
+    entries = general_check.load_items()
     report = general_check.run(backends.build_backend("dummy:gold", []), entries)
-    assert report["count"] == 6
+    assert report["count"] == len(entries)
     assert 0.0 <= report["score"] <= 1.0
     assert set(report["by_kind"]) <= {"exact", "contains", "words", "regex"}
+    assert set(report["by_area"]) == {"code", "instruction", "knowledge", "math", "tool"}
+
+
+def test_every_general_check_area_has_items_and_graded_gold_answers():
+    entries = general_check.load_items()
+    areas = {entry["area"] for entry in entries}
+    assert areas == {"code", "instruction", "knowledge", "math", "tool"}
+    assert all(entry["area"] in areas for entry in entries)
+    for entry in entries:
+        if entry["kind"] == "words":
+            answer = " ".join(["word"] * entry["count"])
+        elif entry["kind"] == "regex":
+            continue
+        else:
+            answer = entry["answers"][0]
+        assert general_check.score_answer(entry, answer), entry["id"]
 
 
 def test_the_general_check_grades_every_kind():

@@ -1,24 +1,30 @@
-{"id": "capital", "kind": "exact", "prompt": "What is the capital of Australia?", "answers": ["Canberra"]}
-{"id": "multiply", "kind": "exact", "prompt": "What is 17 * 23?", "answers": ["391"]}
-{"id": "obey", "kind": "exact", "prompt": "Reply with the word ready and nothing else.", "answers": ["ready"]}
-{"id": "five-words", "kind": "words", "prompt": "Reply with exactly five words about the sea.", "count": 5}
-{"id": "json-ada", "kind": "regex", "prompt": "Reply with a JSON object holding the key \"name\" set to \"Ada\", and nothing else.", "pattern": "\\{\\s*\"name\"\\s*:\\s*\"Ada\"\\s*\\}"}
-{"id": "leap", "kind": "exact", "prompt": "How many days are in February 2024?", "answers": ["29", "twenty nine"]}
-{"id": "dict", "kind": "contains", "prompt": "Which data structure does Python's dict use internally?", "answers": ["hash table", "hashtable", "hash map", "hashmap"]}
-{"id": "turing", "kind": "contains", "prompt": "Name the British mathematician who formalised computation in 1936.", "answers": ["Turing"]}
-{"id": "tungsten", "kind": "exact", "prompt": "What is the chemical symbol for tungsten?", "answers": ["W"]}
-{"id": "range-len", "kind": "exact", "prompt": "In Python 3.12, what does len(range(0, 10, 3)) evaluate to?", "answers": ["4"]}
-{"id": "one-word", "kind": "words", "prompt": "Reply with exactly one word: the opposite of north.", "count": 1}
-{"id": "sort-words", "kind": "exact", "prompt": "Sort these three words alphabetically and reply with them space separated: pear, apple, fig.", "answers": ["apple fig pear"]}
-{"id": "year", "kind": "regex", "prompt": "Reply with a single four-digit year from the 1900s and nothing else.", "pattern": "^\\s*19\\d\\d\\s*$"}
-{"id": "power", "kind": "exact", "prompt": "What is 2 to the power of 10?", "answers": ["1024"]}
-{"id": "rust", "kind": "contains", "prompt": "Which programming language uses the .rs file extension?", "answers": ["Rust"]}
-{"id": "sha", "kind": "exact", "prompt": "How many bytes does a SHA-256 digest hold?", "answers": ["32", "32 bytes"]}
-{"id": "first", "kind": "exact", "prompt": "Reply with the first element of the list [4, 8, 15, 16].", "answers": ["4"]}
-{"id": "three-words", "kind": "words", "prompt": "Reply with exactly three words describing a bytecode listing.", "count": 3}
-{"id": "cpu", "kind": "exact", "prompt": "What does the acronym CPU stand for?", "answers": ["central processing unit"]}
-{"id": "float-compare", "kind": "exact", "prompt": "In Python, which is larger: 0.1 + 0.2, or 0.3? Reply with the larger expression.", "answers": ["0.1 + 0.2", "0.1+0.2"]}
-{"id": "helper", "kind": "regex", "prompt": "Reply with a Python function definition named helper that takes no arguments.", "pattern": "def\\s+helper\\s*\\(\\s*\\)\\s*:"}
-{"id": "binary-search", "kind": "exact", "prompt": "What is the time complexity of binary search on a sorted list of n items? Reply as O(...).", "answers": ["O(log n)", "O(logn)", "O(log(n))"]}
-{"id": "sorting", "kind": "contains", "prompt": "Name one sorting algorithm with O(n log n) average time.", "answers": ["merge sort", "quicksort", "quick sort", "heapsort", "heap sort", "timsort", "timsort", "introsort"]}
-{"id": "immutable", "kind": "exact", "prompt": "Reply with yes or no: is Python's str immutable?", "answers": ["yes"]}
+{"answers": ["Canberra"], "area": "knowledge", "id": "capital", "kind": "exact", "prompt": "What is the capital of Australia?"}
+{"answers": ["391"], "area": "math", "id": "multiply", "kind": "exact", "prompt": "What is 17 * 23?"}
+{"answers": ["ready"], "area": "instruction", "id": "obey", "kind": "exact", "prompt": "Reply with the word ready and nothing else."}
+{"area": "instruction", "count": 5, "id": "five-words", "kind": "words", "prompt": "Reply with exactly five words about the sea."}
+{"area": "tool", "id": "json-ada", "kind": "regex", "pattern": "\\{\\s*\"name\"\\s*:\\s*\"Ada\"\\s*\\}", "prompt": "Reply with a JSON object holding the key \"name\" set to \"Ada\", and nothing else."}
+{"answers": ["29", "twenty nine"], "area": "knowledge", "id": "leap", "kind": "exact", "prompt": "How many days are in February 2024?"}
+{"answers": ["hash table", "hashtable", "hash map", "hashmap"], "area": "knowledge", "id": "dict", "kind": "contains", "prompt": "Which data structure does Python's dict use internally?"}
+{"answers": ["Turing"], "area": "knowledge", "id": "turing", "kind": "contains", "prompt": "Name the British mathematician who formalised computation in 1936."}
+{"answers": ["W"], "area": "knowledge", "id": "tungsten", "kind": "exact", "prompt": "What is the chemical symbol for tungsten?"}
+{"answers": ["4"], "area": "code", "id": "range-len", "kind": "exact", "prompt": "In Python 3.12, what does len(range(0, 10, 3)) evaluate to?"}
+{"area": "instruction", "count": 1, "id": "one-word", "kind": "words", "prompt": "Reply with exactly one word: the opposite of north."}
+{"answers": ["apple fig pear"], "area": "instruction", "id": "sort-words", "kind": "exact", "prompt": "Sort these three words alphabetically and reply with them space separated: pear, apple, fig."}
+{"area": "instruction", "id": "year", "kind": "regex", "pattern": "^\\s*19\\d\\d\\s*$", "prompt": "Reply with a single four-digit year from the 1900s and nothing else."}
+{"answers": ["1024"], "area": "math", "id": "power", "kind": "exact", "prompt": "What is 2 to the power of 10?"}
+{"answers": ["Rust"], "area": "knowledge", "id": "rust", "kind": "contains", "prompt": "Which programming language uses the .rs file extension?"}
+{"answers": ["32", "32 bytes"], "area": "code", "id": "sha", "kind": "exact", "prompt": "How many bytes does a SHA-256 digest hold?"}
+{"answers": ["4"], "area": "instruction", "id": "first", "kind": "exact", "prompt": "Reply with the first element of the list [4, 8, 15, 16]."}
+{"area": "instruction", "count": 3, "id": "three-words", "kind": "words", "prompt": "Reply with exactly three words describing a bytecode listing."}
+{"answers": ["central processing unit"], "area": "knowledge", "id": "cpu", "kind": "exact", "prompt": "What does the acronym CPU stand for?"}
+{"answers": ["0.1 + 0.2", "0.1+0.2"], "area": "code", "id": "float-compare", "kind": "exact", "prompt": "In Python, which is larger: 0.1 + 0.2, or 0.3? Reply with the larger expression."}
+{"area": "code", "id": "helper", "kind": "regex", "pattern": "def\\s+helper\\s*\\(\\s*\\)\\s*:", "prompt": "Reply with a Python function definition named helper that takes no arguments."}
+{"answers": ["O(log n)", "O(logn)", "O(log(n))"], "area": "code", "id": "binary-search", "kind": "exact", "prompt": "What is the time complexity of binary search on a sorted list of n items? Reply as O(...)."}
+{"answers": ["merge sort", "quicksort", "quick sort", "heapsort", "heap sort", "timsort", "timsort", "introsort"], "area": "code", "id": "sorting", "kind": "contains", "prompt": "Name one sorting algorithm with O(n log n) average time."}
+{"answers": ["yes"], "area": "code", "id": "immutable", "kind": "exact", "prompt": "Reply with yes or no: is Python's str immutable?"}
+{"area": "tool", "id": "tool-weather", "kind": "regex", "pattern": "\\{\\s*\"city\"\\s*:\\s*\"Paris\"\\s*,\\s*\"unit\"\\s*:\\s*\"celsius\"\\s*\\}", "prompt": "Reply with the JSON arguments for get_weather with city \"Paris\" and unit \"celsius\", and nothing else."}
+{"area": "tool", "id": "tool-search", "kind": "regex", "pattern": "\\{\\s*\"query\"\\s*:\\s*\"python bytecode\"\\s*\\}", "prompt": "Your only tool is search(query). Reply with the JSON arguments for the query python bytecode, and nothing else."}
+{"area": "tool", "id": "tool-ls", "kind": "regex", "pattern": "ls\\b[^\\n|]*\\.py", "prompt": "Reply with one shell command that lists the Python files in the current directory."}
+{"area": "tool", "id": "tool-ok", "kind": "regex", "pattern": "^\\s*\\{\\s*\"ok\"\\s*:\\s*true\\s*\\}\\s*$", "prompt": "Reply with exactly this JSON object and nothing else: {\"ok\": true}"}
+{"area": "tool", "id": "tool-call", "kind": "regex", "pattern": "add\\(\\s*2\\s*,\\s*3\\s*\\)", "prompt": "Call the function add with 2 and 3. Reply with the call only."}
+{"area": "tool", "id": "tool-fetch", "kind": "regex", "pattern": "\\{\\s*\"url\"\\s*:\\s*\"https://pypi\\.org\"\\s*\\}", "prompt": "Reply with a JSON object holding the key url set to https://pypi.org, and nothing else."}

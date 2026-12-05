@@ -1,4 +1,8 @@
-"""Short general-ability check: instruction following, arithmetic, knowledge and exact formatting."""
+"""Short general-ability check: instruction following, knowledge, math, code and tool use, per area.
+
+Scored by normalisation, word count and regex, so no judge model and no API is involved. The areas are reported
+separately because a decompiler fine-tune tends to cost formatting first and knowledge last.
+"""
 
 from __future__ import annotations
 
@@ -38,15 +42,29 @@ def run(backend, entries: list[dict], max_new_tokens: int = 200) -> dict:
     conversations = [[{"role": "user", "content": item["prompt"]}] for item in entries]
     answers = backend.complete(conversations, max_new_tokens=max_new_tokens, temperature=0.0)
     results = [
-        {"id": item["id"], "kind": item["kind"], "correct": score_answer(item, answer), "answer": answer[:200]}
+        {
+            "id": item["id"],
+            "kind": item["kind"],
+            "area": item["area"],
+            "correct": score_answer(item, answer),
+            "answer": answer[:200],
+        }
         for item, answer in zip(entries, answers, strict=True)
     ]
     return {
-        "score": sum(result["correct"] for result in results) / len(results) if results else 0.0,
+        "score": _mean([result["correct"] for result in results]),
         "count": len(results),
+        "by_area": {
+            area: _mean(
+                [result["correct"] for result, item in zip(results, entries, strict=True) if item["area"] == area]
+            )
+            for area in sorted({item["area"] for item in entries})
+        },
         "by_kind": {
-            kind: _mean([result["correct"] for result in results if result["kind"] == kind])
-            for kind in sorted({result["kind"] for result in results})
+            kind: _mean(
+                [result["correct"] for result, item in zip(results, entries, strict=True) if item["kind"] == kind]
+            )
+            for kind in sorted({item["kind"] for item in entries})
         },
         "results": results,
     }
