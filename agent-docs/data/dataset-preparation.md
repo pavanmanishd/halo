@@ -24,6 +24,13 @@ waits for the longer one instead of their sum. The read is armed when the tool's
 inside whatever loads first, and the input load adopts the table when the file's size and mtime still match. Any other
 input source, and a bake that renders conversations, reads every column through its own loader.
 
+A local tokenizer directory whose `tokenizer_config.json` omits `added_tokens_decoder` — Mistral Small 4's lists its
+1,000 specials in `extra_special_tokens` and no table — is loaded with that table handed to `AutoTokenizer`
+(`halo/model_loading/tokenizer_added_tokens.py`), read from a prefix of `tokenizer.json`. transformers otherwise rebuilds
+it by parsing the whole file in Python, which a 17 MB `tokenizer.json` pays twice over the Rust parse. The table is the
+file's own entries, so the tokenizer keeps the ids, the specials and the serialized backend. Any other release,
+directory, or file layout takes today's call.
+
 > [!WARNING]
 > **`--max_length` must equal the training config's `max_length` exactly**
 >

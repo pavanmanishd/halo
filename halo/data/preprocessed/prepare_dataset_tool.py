@@ -32,6 +32,7 @@ from halo.data.sources.sample_prefetch import arm_sample_read, start_sample_read
 from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.hardware import available_cpu_count
 from halo.model_loading.gigatoken_text import text_tokenizer_builder
+from halo.model_loading.tokenizer_added_tokens import added_tokens_kwargs
 from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
 
 logger = logging.getLogger(__name__)
@@ -110,7 +111,9 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
         logger.info(f"Loading tokenizer from {config.model_name_or_path}")
         start_sample_read([config.text_field] if config.mode == "text" and not config.is_vlm else None)
         tokenizer = AutoTokenizer.from_pretrained(
-            config.model_name_or_path, trust_remote_code=config.trust_remote_code
+            config.model_name_or_path,
+            trust_remote_code=config.trust_remote_code,
+            **added_tokens_kwargs(config.model_name_or_path),
         )
         apply_tokenizer_overrides(tokenizer, config)
         if config.mode == "text" and not config.is_vlm:
