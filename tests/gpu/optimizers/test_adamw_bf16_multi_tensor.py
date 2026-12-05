@@ -46,8 +46,6 @@ def _named_params() -> tuple[list[tuple[str, nn.Parameter]], list[tuple[str, nn.
         cursor += n
     decay = [*aligned, *odd, *shifted]
     other = [nn.Parameter(randn(shape)) for shape in (2048, 3, 1031, 17)]
-    # _grads hands the last of the flat list an fp32 grad; it declares that dtype, as a model's own parameters do.
-    other[-1].grad_dtype = torch.float32
     return [(f"d{i}", p) for i, p in enumerate(decay)], [(f"n{i}", p) for i, p in enumerate(other)]
 
 
@@ -63,6 +61,14 @@ def _grads(named, step: int) -> list[torch.Tensor]:
     generator = torch.Generator(device="cuda").manual_seed(100 + step)
     grads = [torch.randn(p.shape, generator=generator, device="cuda") for _, p in named]
     return [grad.to(torch.float32) if i == len(grads) - 1 else grad.bfloat16() for i, grad in enumerate(grads)]
+
+
+def _set_grads(named, step: int) -> None:
+    """Step's gradients onto their parameters, each declaring its gradient's dtype first: torch refuses a gradient
+    whose dtype is not the one the parameter declares, and that declaration defaults to the parameter's own."""
+    for (_, p), grad in zip(named, _grads(named, step), strict=True):
+        p.grad_dtype = grad.dtype
+        p.grad = grad
 
 
 def _state_mismatches(fused, oracle, params_f, params_o, label: str) -> list[str]:
@@ -104,10 +110,8 @@ def test_step_matches_per_parameter_over_several_steps():
     oracle = PerParameterAdamWBF16(_groups(decay_o, other_o), lr=1e-2)
 
     for step in range(1, _STEPS + 1):
-        for p, grad in zip(params_f, _grads(named_f, step), strict=True):
-            p.grad = grad
-        for p, grad in zip(params_o, _grads(named_o, step), strict=True):
-            p.grad = grad
+        _set_grads(named_f, step)
+        _set_grads(named_o, step)
         if step == _SCALED_STEP:
             fused.defer_grad_scale(torch.tensor(0.3, device="cuda"))
             oracle.defer_grad_scale(torch.tensor(0.3, device="cuda"))
@@ -126,8 +130,7 @@ def test_step_launches_at_the_device_width_and_keeps_its_tables():
     decay, other = _named_params()
     named = [*decay, *other]
     optimizer = AdamWBF16(_groups(decay, other), lr=1e-2)
-    for (_, p), grad in zip(named, _grads(named, 1), strict=True):
-        p.grad = grad
+    _set_grads(named, 1)
     width = _launch_width()
     launches, builds = [], []
     table_build, launch = adamw_bf16._launch_tables, adamw_bf16._launch_fused
