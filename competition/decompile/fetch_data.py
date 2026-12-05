@@ -1,7 +1,7 @@
 """Pin, download and unpack permissively licensed PyPI sdists for the corpus, plus a fresh eval set.
 
 Runs on a machine with internet and no GPU; the image's own Python is enough, since everything here is
-``urllib`` and ``tarfile``.
+``urllib``, ``tarfile`` and ``zipfile``.
 
     python competition/decompile/fetch_data.py pin --count 1500 --out data/packages.jsonl
     python competition/decompile/fetch_data.py download --pins data/packages.jsonl --out data/sdists
@@ -25,12 +25,14 @@ import tarfile
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from pathlib import Path
 from xml.etree import ElementTree
 
 PYPI = "https://pypi.org/pypi/{package}/json"
 TOP_PACKAGES = "https://hugovk.github.io/top-pypi-packages/top-pypi-packages-30-days.min.json"
 NEW_PACKAGES = "https://pypi.org/rss/packages.xml"
+UPDATED_PACKAGES = "https://pypi.org/rss/updates.xml"
 USER_AGENT = "halo-decompile-corpus/1.0 (+https://whitecircle.com/halo)"
 
 _CLASSIFIER_LICENCES = {
@@ -140,9 +142,9 @@ def top_packages(count: int, sleep: float) -> list[str]:
     return names[:count]
 
 
-def newest_packages(sleep: float) -> list[str]:
-    """The names on PyPI's new-project feed: brand new projects never reach the popular list."""
-    request = urllib.request.Request(NEW_PACKAGES, headers={"User-Agent": USER_AGENT})
+def feed_names(url: str, sleep: float) -> list[str]:
+    """Project names on one of PyPI's RSS feeds: new projects, or projects that just released."""
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             feed = ElementTree.fromstring(response.read())
@@ -156,6 +158,29 @@ def newest_packages(sleep: float) -> list[str]:
         if "/project/" in link:
             names.append(link.rsplit("/", 1)[-1])
     return names
+
+
+def fresh_candidates(args: argparse.Namespace) -> list[tuple[str, str]]:
+    """Every name worth testing for a first release after the snapshot, each tagged with where it came from.
+
+    The popular list is deep enough to hold a few packages created after any snapshot; the two feeds hold the
+    projects that were created recently, which no popularity ranking reaches yet.
+    """
+    sources = [
+        ("popular", top_packages(args.pool, args.sleep)),
+        ("newest", feed_names(NEW_PACKAGES, args.sleep)),
+        ("updated", feed_names(UPDATED_PACKAGES, args.sleep)),
+        ("named", list(args.names or ())),
+    ]
+    seen: dict[str, str] = {}
+    ordered: list[tuple[str, str]] = []
+    for source, names in sources:
+        for name in names:
+            if name in seen:
+                continue
+            seen[name] = source
+            ordered.append((name, source))
+    return ordered
 
 
 def pin_command(args: argparse.Namespace) -> None:
@@ -195,13 +220,12 @@ def pin_command(args: argparse.Namespace) -> None:
 def fresh_command(args: argparse.Namespace) -> None:
     """Packages whose first release is after --since, at the newest version that has an sdist."""
     rows: list[dict] = []
-    candidates = list(top_packages(args.pool, args.sleep))
-    for name in [*newest_packages(args.sleep), *(args.names or ())]:
-        if name not in candidates:
-            candidates.append(name)
-    for name in candidates:
+    scanned: dict[str, int] = {}
+    admitted: dict[str, int] = {}
+    for name, source in fresh_candidates(args):
         if len(rows) >= args.count:
             break
+        scanned[source] = scanned.get(source, 0) + 1
         try:
             payload = fetch_json(PYPI.format(package=name))
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
@@ -228,12 +252,17 @@ def fresh_command(args: argparse.Namespace) -> None:
                 "split": "fresh",
             }
         )
+        admitted[source] = admitted.get(source, 0) + 1
         if args.sleep:
             time.sleep(args.sleep)
     write_rows(args.out, rows)
+    report = {"fresh": len(rows), "since": args.since, "out": str(args.out), "scanned": scanned, "admitted": admitted}
     if len(rows) < args.count:
-        print(f"only {len(rows)} packages first released after {args.since} in the top {args.pool}")
-    print(json.dumps({"fresh": len(rows), "since": args.since, "out": str(args.out)}, indent=2))
+        report["short"] = (
+            f"only {len(rows)} of {args.count} wanted: raise --pool, or take a later --since, "
+            "or add names you know were created after the snapshot with --names"
+        )
+    print(json.dumps(report, indent=2))
 
 
 def download(url: str, target: Path, sha256: str, timeout: float = 120.0) -> None:
@@ -248,64 +277,124 @@ def download(url: str, target: Path, sha256: str, timeout: float = 120.0) -> Non
         raise ValueError(f"sha256 mismatch for {url}")
 
 
-def extract(tarball: Path, target: Path) -> Path:
-    """Unpack one sdist and return its top directory; members escaping the target are refused."""
+class UnsupportedArchive(Exception):
+    """The bytes are neither a tar nor a zip: an HTML error page, a truncated download, a placeholder."""
+
+
+class Skipped(Exception):
+    """A package this run deliberately does not vendor, carrying the reason for the counter."""
+
+
+def archive_kind(path: Path) -> str | None:
+    """The payload the download actually holds, not the suffix PyPI served it under."""
+    if tarfile.is_tarfile(path):
+        return "tar"
+    if zipfile.is_zipfile(path):
+        return "zip"
+    return None
+
+
+def extract(archive: Path, target: Path) -> Path:
+    """Unpack one sdist, tar or zip, and return its top directory."""
+    kind = archive_kind(archive)
+    if kind is None:
+        raise UnsupportedArchive(archive.name)
     target.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(tarball) as archive:
-        archive.extractall(target, filter="data")
+    if kind == "tar":
+        with tarfile.open(archive) as handle:
+            handle.extractall(target, filter="data")
+    else:
+        with zipfile.ZipFile(archive) as handle:
+            handle.extractall(target)
     tops = [path for path in target.iterdir() if path.is_dir()]
     return tops[0] if len(tops) == 1 else target
 
 
 def download_command(args: argparse.Namespace) -> None:
+    """Download and unpack, appending one manifest line per package so a crash loses nothing.
+
+    Rerunning on the same output directory resumes: a package already extracted is not fetched again, and its
+    manifest line is restored from the directory, so a partial run costs only the packages it never reached.
+    """
     rows = read_rows(args.pins)
     args.out.mkdir(parents=True, exist_ok=True)
-    tarballs = args.out / "tarballs"
-    tarballs.mkdir(exist_ok=True)
-    manifest = []
-    for index, row in enumerate(rows, start=1):
-        split = row.get("split") or args.split
-        directory = args.out / f"{row['package']}-{row['version']}"
-        if args.only and row["package"] not in args.only:
-            continue
-        if not (directory / "manifest.json").exists():
-            tarball = tarballs / f"{row['package']}-{row['version']}.tar.gz"
-            if not tarball.exists():
-                try:
-                    download(row["sdist_url"], tarball, row.get("sha256", ""))
-                except (urllib.error.URLError, TimeoutError, ValueError) as error:
-                    print(f"skip {row['package']}: {error}")
-                    continue
-            if tarball.stat().st_size > args.max_mb * 1_000_000:
-                tarball.unlink()
-                print(f"skip {row['package']}: sdist is over {args.max_mb} MB")
+    staging = args.out / "archives"
+    staging.mkdir(exist_ok=True)
+    manifest_path = args.out / f"manifest-{args.split}.jsonl"
+    done = {entry["package"]: entry for entry in read_rows(manifest_path)} if manifest_path.exists() else {}
+    skipped: dict[str, int] = {}
+    fetched = 0
+
+    def skip(package: str, reason: str, detail: object) -> None:
+        skipped[reason] = skipped.get(reason, 0) + 1
+        print(f"skip {package} ({reason}): {detail}", flush=True)
+
+    with manifest_path.open("a") as manifest_handle:
+        for index, row in enumerate(rows, start=1):
+            package = row["package"]
+            split = row.get("split") or args.split
+            if args.only and package not in args.only:
                 continue
-            directory.mkdir(parents=True, exist_ok=True)
+            if package in done:
+                continue
+            directory = args.out / f"{package}-{row['version']}"
+            archive = staging / f"{package}-{row['version']}"
             try:
-                root = extract(tarball, directory)
-            except (tarfile.TarError, EOFError, OSError) as error:
-                shutil.rmtree(directory, ignore_errors=True)
-                tarball.unlink(missing_ok=True)
-                print(f"skip {row['package']}: not a readable tar archive ({error})")
+                if not (directory / "manifest.json").exists():
+                    if not archive.exists():
+                        download(row["sdist_url"], archive, row.get("sha256", ""))
+                    if archive.stat().st_size > args.max_mb * 1_000_000:
+                        raise Skipped(f"sdist is over {args.max_mb} MB")
+                    root = extract(archive, directory)
+                    (directory / "manifest.json").write_text(
+                        json.dumps({**row, "root": str(root), "archive": archive_kind(archive)}, indent=2)
+                    )
+                    archive.unlink(missing_ok=True)
+                    fetched += 1
+                recorded = json.loads((directory / "manifest.json").read_text())
+            except Skipped as error:
+                archive.unlink(missing_ok=True)
+                skip(package, "size", error)
                 continue
-            (directory / "manifest.json").write_text(json.dumps({**row, "root": str(root)}, indent=2))
-            tarball.unlink()
-        recorded = json.loads((directory / "manifest.json").read_text())
-        manifest.append(
-            {
-                "package": recorded["package"],
-                "version": recorded["version"],
-                "licence": recorded["licence"],
-                "path": recorded["root"],
-                "split": split,
-            }
+            except UnsupportedArchive as error:
+                shutil.rmtree(directory, ignore_errors=True)
+                archive.unlink(missing_ok=True)
+                skip(package, "not_an_archive", error)
+                continue
+            except (tarfile.TarError, zipfile.BadZipFile, EOFError, OSError) as error:
+                shutil.rmtree(directory, ignore_errors=True)
+                archive.unlink(missing_ok=True)
+                skip(package, "archive", error)
+                continue
+            except (urllib.error.URLError, TimeoutError, ValueError) as error:
+                archive.unlink(missing_ok=True)
+                skip(package, "download", error)
+                continue
+            done[package] = recorded
+            manifest_handle.write(
+                json.dumps(
+                    {
+                        "package": recorded["package"],
+                        "version": recorded["version"],
+                        "licence": recorded["licence"],
+                        "path": recorded["root"],
+                        "archive": recorded.get("archive"),
+                        "split": split,
+                    },
+                    sort_keys=True,
+                )
+                + "\n"
+            )
+            manifest_handle.flush()
+            if index % 50 == 0:
+                print(f"{index}/{len(rows)} read, {len(done)} in the manifest", flush=True)
+            if args.sleep:
+                time.sleep(args.sleep)
+    print(
+        json.dumps(
+            {"manifest": str(manifest_path), "packages": len(done), "fetched": fetched, "skipped": skipped}, indent=2
         )
-        if index % 50 == 0:
-            print(f"{index}/{len(rows)} downloaded")
-        if args.sleep:
-            time.sleep(args.sleep)
-    write_rows(args.out / f"manifest-{args.split}.jsonl", manifest)
-    print(json.dumps({"downloaded": len(manifest), "out": str(args.out)}, indent=2))
+    )
 
 
 def read_rows(path: Path) -> list[dict]:
@@ -334,7 +423,7 @@ def main() -> None:
     fresh = sub.add_parser("fresh", help="pin packages whose first release is after --since")
     fresh.add_argument("--since", required=True, help="ISO date, e.g. 2026-01-01")
     fresh.add_argument("--count", type=int, default=80)
-    fresh.add_argument("--pool", type=int, default=6000)
+    fresh.add_argument("--pool", type=int, default=5000, help="how many top PyPI names to scan for new packages")
     fresh.add_argument("--names", nargs="*", help="extra package names to test, e.g. ones you know are new")
     fresh.add_argument("--out", type=Path, default=DEFAULT_OUT / "fresh.jsonl")
     fresh.add_argument("--sleep", type=float, default=0.05)

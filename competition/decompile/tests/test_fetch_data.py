@@ -8,7 +8,9 @@ import io
 import json
 import sys
 import tarfile
+import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -118,6 +120,76 @@ def test_unpacking_returns_the_single_top_directory(tmp_path):
     assert (root / "demo" / "__init__.py").read_text() == "VALUE = 1\n"
 
 
+def _zip_sdist(path: Path, name: str = "demo-1.0") -> Path:
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(f"{name}/demo/__init__.py", "VALUE = 1\n")
+        archive.writestr(f"{name}/setup.py", "from setuptools import setup\n")
+    return path
+
+
+def test_a_zip_sdist_is_unpacked_like_a_tarball(tmp_path):
+    archive = _zip_sdist(tmp_path / "demo-1.0.zip")
+    assert fetch_data.archive_kind(archive) == "zip"
+    root = fetch_data.extract(archive, tmp_path / "unpacked")
+    assert root.name == "demo-1.0"
+    assert (root / "demo" / "__init__.py").read_text() == "VALUE = 1\n"
+
+
+def test_the_payload_decides_the_archive_kind_not_the_suffix(tmp_path):
+    tarball_named_zip = tmp_path / "awkward.zip"
+    with tarfile.open(tarball_named_zip, "w:gz") as handle:
+        payload = b"VALUE = 1\n"
+        member = tarfile.TarInfo("demo-1.0/demo.py")
+        member.size = len(payload)
+        handle.addfile(member, io.BytesIO(payload))
+    assert fetch_data.archive_kind(tarball_named_zip) == "tar"
+    html = tmp_path / "error.tar.gz"
+    html.write_bytes(b"<!DOCTYPE html><title>502</title>")
+    assert fetch_data.archive_kind(html) is None
+    with pytest.raises(fetch_data.UnsupportedArchive):
+        fetch_data.extract(html, tmp_path / "unpacked")
+
+
+def test_the_download_manifest_is_appended_as_it_goes_and_resumes(tmp_path, capsys):
+    good = _zip_sdist(tmp_path / "good-1.0.zip", "good-1.0")
+    broken = tmp_path / "broken-1.0.tar.gz"
+    broken.write_bytes(b"<!DOCTYPE html><title>502 Bad Gateway</title>")
+    rows = [
+        {"package": "broken", "version": "1.0", "licence": "MIT", "sdist_url": broken.as_uri(), "sha256": ""},
+        {"package": "good", "version": "1.0", "licence": "MIT", "sdist_url": good.as_uri(), "sha256": ""},
+    ]
+    pins = tmp_path / "pins.jsonl"
+    pins.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    out = tmp_path / "sdists"
+    args = SimpleNamespace(pins=pins, out=out, split="train", only=None, max_mb=50, sleep=0)
+
+    fetch_data.download_command(args)
+    manifest_file = out / "manifest-train.jsonl"
+    manifest = [json.loads(line) for line in manifest_file.read_text().splitlines()]
+    assert [entry["package"] for entry in manifest] == ["good"]
+    assert manifest[0]["archive"] == "zip"
+    assert json.loads((out / "good-1.0" / "manifest.json").read_text())["archive"] == "zip"
+    printed = capsys.readouterr().out
+    assert '"skipped": {' in printed and '"not_an_archive": 1' in printed
+    assert '"fetched": 1' in printed
+
+    # a second run on the same volume downloads nothing and appends no duplicate line
+    fetch_data.download_command(args)
+    resumed = capsys.readouterr().out
+    assert '"fetched": 0' in resumed
+    assert '"packages": 1' in resumed
+    lines = manifest_file.read_text().splitlines()
+    assert len(lines) == 1
+
+    # a package directory with no manifest of its own (a crash mid-extract) is rebuilt, not trusted
+    (out / "good-1.0" / "manifest.json").unlink()
+    manifest_file.unlink()
+    fetch_data.download_command(args)
+    rebuilt = capsys.readouterr().out
+    assert '"fetched": 1' in rebuilt
+    assert [json.loads(line)["package"] for line in manifest_file.read_text().splitlines()] == ["good"]
+
+
 def test_a_downloaded_file_is_checked_against_its_sha256(tmp_path):
     source = tmp_path / "payload.bin"
     source.write_bytes(b"abc")
@@ -152,3 +224,32 @@ def test_a_download_that_is_not_a_tar_archive_is_skipped_and_the_rest_continue(t
     assert [entry["package"] for entry in manifest] == ["good"]
     assert not (out / "bad-1.0").exists()
     assert not (out / "tarballs" / "bad-1.0.tar.gz").exists()
+
+
+def test_fresh_candidates_keep_the_first_source_that_named_a_package(monkeypatch):
+    calls = []
+
+    def fake_top(pool, sleep):
+        calls.append(("popular", pool))
+        return ["alpha", "beta"]
+
+    def fake_feed(url, sleep):
+        calls.append(("feed", url))
+        return ["gamma", "alpha"] if "NEW" in url else ["beta", "delta"]
+
+    monkeypatch.setattr(fetch_data, "top_packages", fake_top)
+    monkeypatch.setattr(fetch_data, "feed_names", fake_feed)
+    monkeypatch.setattr(fetch_data, "NEW_PACKAGES", "NEW")
+    monkeypatch.setattr(fetch_data, "UPDATED_PACKAGES", "UPDATED")
+    args = SimpleNamespace(pool=5000, sleep=0, names=["delta", "epsilon"])
+
+    candidates = fetch_data.fresh_candidates(args)
+
+    assert candidates == [
+        ("alpha", "popular"),
+        ("beta", "popular"),
+        ("gamma", "newest"),
+        ("delta", "updated"),
+        ("epsilon", "named"),
+    ]
+    assert calls == [("popular", 5000), ("feed", "NEW"), ("feed", "UPDATED")]
