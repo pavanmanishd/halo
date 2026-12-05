@@ -148,7 +148,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             self.model_accepts_loss_kwargs = False
         self._configure_distributed_modes()
         # TRL built the adapter here, so the frozen base it left in place is what the swap reads.
-        swap_frozen_base_linears(self.model)
+        swap_frozen_base_linears(self.model, training_config=self.args)
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
 

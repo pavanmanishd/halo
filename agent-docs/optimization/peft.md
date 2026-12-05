@@ -526,6 +526,16 @@ in bf16, which keeps Glimmer's 256-wide k/v projections off the path. There is n
 have to dequantize the weight inside the forward, which costs more than the GEMM it replaces, so the swap is decided
 once at load and not per row count.
 
+Which is why the swap is also gated on the micro-batch that will feed it. e4m3's GEMM is about twice bf16's, but the
+per-row quantization is a flat pass over the activation while the GEMM's gain grows with the rows, and the crossover is
+around 2,048 tokens: on one H200 with the checkpointing plan stacked on top, `1024x1` read 2.07x with the plan alone and
+1.95x with the swap on — the swap *cost* 6% there — while `4096x1` read 1.38x against 1.49x. `HALO_FP8_MIN_TOKENS`
+(default 2,048) is the floor, read as `max_length` times the per-device micro-batch, or as the token budget where the
+batch is a budget rather than a row count (a reference row's `batch: max`, capped at its `max_batch_tokens`); a config
+that states neither (a hand-built model, a policy with no `max_length`) keeps the swap, since the flag is an explicit
+ask. Each side logs one info line naming the count it judged and the knob it judged it against. The sweep's
+1,024-token points therefore train in bf16 even with the flag on, and 2,048 up swap.
+
 Both GEMMs are a rounding away from bf16's, not bit-identical: on the CPU emulation of the scaled matmul (a cast to
 e4m3 and back, then an fp32 matmul) a Gaussian layer's output and input gradient land within 4% of bf16's relative
 Frobenius error, and the direction survives at a cosine above 0.999

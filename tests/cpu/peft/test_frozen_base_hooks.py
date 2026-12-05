@@ -28,21 +28,36 @@ from tests.common.tiny_models import TINY_DENSE_FAMILY, tiny_family_model, word_
 WORDS = ("hello", "world", "again")
 
 
-def _args() -> SimpleNamespace:
-    return SimpleNamespace(gradient_checkpointing=False, bf16=False)
+def _args(**fields) -> SimpleNamespace:
+    """A run's arguments: the two knobs ``prepare_policy_model`` reads, and the shape the swap's token gate reads."""
+    return SimpleNamespace(gradient_checkpointing=False, bf16=False, **fields)
 
 
-def test_prepare_policy_model_hands_the_wrapped_model_to_the_swap(monkeypatch):
-    seen = []
-    monkeypatch.setattr(peft_setup, "swap_frozen_base_linears", seen.append)
+def _swap_calls(monkeypatch, module) -> list[tuple[nn.Module, object]]:
+    """Record what each install point hands the swap: the model, and the run arguments its token gate reads."""
+    seen: list[tuple[nn.Module, object]] = []
+
+    def record(model, *, training_config=None):
+        seen.append((model, training_config))
+
+    monkeypatch.setattr(module, "swap_frozen_base_linears", record)
+    return seen
+
+
+def test_prepare_policy_model_hands_the_wrapped_model_and_the_run_s_args_to_the_swap(monkeypatch):
+    args = _args(max_length=2048, per_device_train_batch_size=1)
+    seen = _swap_calls(monkeypatch, peft_setup)
     tokenizer = word_level_tokenizer(WORDS)
     model = tiny_family_model(TINY_DENSE_FAMILY, tokenizer)
 
     wrapped, _ = peft_setup.prepare_policy_model(
-        model, LoraConfig(r=2, target_modules=["q_proj"]), _args(), disable_dropout=True
+        model, LoraConfig(r=2, target_modules=["q_proj"]), args, disable_dropout=True
     )
 
-    assert seen == [wrapped], "the swap must see the adapter-wrapped model, where the frozen base is a base_layer"
+    assert seen == [(wrapped, args)], (
+        "the swap must see the adapter-wrapped model, where the frozen base is a base_layer, and the arguments its "
+        "micro-batch token gate reads"
+    )
 
 
 class _Wide(nn.Module):
@@ -86,8 +101,7 @@ def test_the_sft_trainer_hands_the_model_trl_wrapped_to_the_swap(monkeypatch):
         save_strategy="no",
         report_to="none",
     )
-    seen = []
-    monkeypatch.setattr(sft_module, "swap_frozen_base_linears", seen.append)
+    seen = _swap_calls(monkeypatch, sft_module)
 
     trainer = DistributedSFTTrainer(
         model=tiny_family_model(TINY_DENSE_FAMILY, tokenizer),
@@ -99,7 +113,10 @@ def test_the_sft_trainer_hands_the_model_trl_wrapped_to_the_swap(monkeypatch):
         moe_balancing="none",
     )
 
-    assert seen == [trainer.model], "the swap must see the trainer's model, which TRL has wrapped by now"
+    assert seen == [(trainer.model, args)], (
+        "the swap must see the trainer's model, which TRL has wrapped by now, and the arguments it read the "
+        "micro-batch size from"
+    )
     assert trainer.model is not None
 
 

@@ -509,7 +509,7 @@ def prepare_policy_model(model, peft_config, args, *, disable_dropout: bool, mer
     casted = False
     if peft_config is not None:
         model, casted = build_peft_model(model, peft_config, args, merge_existing=merge_existing)
-    swap_frozen_base_linears(model)
+    swap_frozen_base_linears(model, training_config=args)
     if disable_dropout:
         disable_dropout_in_model(model)
     return model, casted

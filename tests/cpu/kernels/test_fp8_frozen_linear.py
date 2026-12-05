@@ -2,6 +2,7 @@
 the scaled matmul its output and input gradient stay within 5% of bf16's while the weight takes no gradient."""
 
 import logging
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -12,6 +13,7 @@ from peft import LoraConfig, inject_adapter_in_model
 from halo.kernels.lowp import frozen_linear, row_quant_triton
 from halo.kernels.lowp.frozen_linear import (
     FP8_FROZEN_BASE_ENV,
+    FP8_MIN_TOKENS_ENV,
     FrozenBaseFP8Linear,
     swap_frozen_base_linears,
 )
@@ -233,6 +235,85 @@ def test_a_second_call_says_nothing_when_the_model_already_holds_the_copies(monk
         assert swap_frozen_base_linears(model) == 0
 
     assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+def _run_config(**fields) -> SimpleNamespace:
+    """A run's arguments, as far as the swap reads them: its sequence length, its per-device micro-batch, and the token
+    budget a ``batch: max`` point is capped at."""
+    return SimpleNamespace(**fields)
+
+
+def _info_lines(caplog) -> list[str]:
+    return [record.getMessage() for record in caplog.records if record.levelno == logging.INFO]
+
+
+def test_a_micro_batch_under_the_floor_is_left_in_bf16_and_says_so(monkeypatch, caplog):
+    """The quantizer is a flat pass over the activation while the GEMM's gain grows with the rows, so a 1,024-token
+    micro-batch was measured slower with the swap than without: under ``HALO_FP8_MIN_TOKENS`` the base stays bf16, and
+    one info line names the count and the knob."""
+    monkeypatch.setenv(FP8_FROZEN_BASE_ENV, "1")
+    model = _adapted(target_modules=["q_proj"])
+
+    with caplog.at_level(logging.INFO, logger="halo.kernels.lowp.frozen_linear"):
+        swapped = swap_frozen_base_linears(
+            model, training_config=_run_config(max_length=1024, per_device_train_batch_size=1)
+        )
+
+    assert swapped == 0
+    assert isinstance(model.q_proj.base_layer, nn.Linear)
+    (line,) = [text for text in _info_lines(caplog) if "micro-batch" in text]
+    assert "1024 tokens" in line and "HALO_FP8_MIN_TOKENS=2048" in line
+
+
+def test_the_floor_itself_swaps(monkeypatch, caplog):
+    """2,048 tokens is the boundary the measurement put the crossover at, and a micro-batch of exactly that swaps."""
+    monkeypatch.setenv(FP8_FROZEN_BASE_ENV, "1")
+    model = _adapted(target_modules=["q_proj"])
+
+    with caplog.at_level(logging.INFO, logger="halo.kernels.lowp.frozen_linear"):
+        swapped = swap_frozen_base_linears(
+            model, training_config=_run_config(max_length=2048, per_device_train_batch_size=1)
+        )
+
+    assert swapped == 1
+    assert isinstance(model.q_proj.base_layer, FrozenBaseFP8Linear)
+    (line,) = [text for text in _info_lines(caplog) if "Quantized" in text]
+    assert "2048 tokens" in line
+
+
+def test_the_floor_is_an_env_knob(monkeypatch):
+    """A run that measured its own crossover at a shorter row sets the floor down, and the same 1,024-token
+    micro-batch then swaps."""
+    monkeypatch.setenv(FP8_FROZEN_BASE_ENV, "1")
+    monkeypatch.setenv(FP8_MIN_TOKENS_ENV, "1024")
+    model = _adapted(target_modules=["q_proj"])
+
+    assert (
+        swap_frozen_base_linears(model, training_config=_run_config(max_length=1024, per_device_train_batch_size=1))
+        == 1
+    )
+    assert isinstance(model.q_proj.base_layer, FrozenBaseFP8Linear)
+
+
+def test_a_batch_stated_as_a_token_budget_is_judged_on_the_budget(monkeypatch):
+    """A ``batch: max`` point states no row count — the kit caps the search at the row's ``max_batch_tokens`` — so the
+    budget is the count the gate reads, and both sides of it follow."""
+    monkeypatch.setenv(FP8_FROZEN_BASE_ENV, "1")
+    budgeted = _run_config(per_device_train_batch_size="max", max_batch_tokens=1024)
+
+    assert swap_frozen_base_linears(_adapted(target_modules=["q_proj"]), training_config=budgeted) == 0
+    budgeted.max_batch_tokens = 4096
+    assert swap_frozen_base_linears(_adapted(target_modules=["q_proj"]), training_config=budgeted) == 1
+
+
+def test_a_config_that_states_no_sequence_length_is_not_judged(monkeypatch):
+    """A caller with no length to multiply (a hand-built model, a policy on its own rows) keeps the swap: the flag is
+    an explicit ask, and a count the config does not state is no evidence of a small micro-batch."""
+    monkeypatch.setenv(FP8_FROZEN_BASE_ENV, "1")
+    model = _adapted(target_modules=["q_proj"])
+
+    assert swap_frozen_base_linears(model, training_config=_run_config(per_device_train_batch_size=1)) == 1
+    assert swap_frozen_base_linears(_adapted(target_modules=["q_proj"])) == 1
 
 
 def test_the_weight_takes_no_gradient():

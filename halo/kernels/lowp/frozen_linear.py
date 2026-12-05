@@ -14,22 +14,48 @@ import torch.nn as nn
 from peft.tuners.lora.layer import LoraLayer
 from torch.autograd import Function
 
-from halo.env import env_flag
+from halo.env import env_flag, env_int
 from halo.kernels.lowp.row_quant_triton import quantize_rows, warm_row_quant
 
 logger = logging.getLogger(__name__)
 
 FP8_FROZEN_BASE_ENV = "HALO_FP8_FROZEN_BASE"
+FP8_MIN_TOKENS_ENV = "HALO_FP8_MIN_TOKENS"
 
 # ``_scaled_mm`` reads its operands in 16-wide tiles and refuses an unaligned edge.
 _TILE = 16
 # Narrower than this, the GEMM is one long weight read with too little arithmetic to pay for casting the activation.
 # Glimmer's k/v projections are 256 wide, its dense MLP and attention projections 6,656 or 19,968.
 _MIN_CHANNELS = 512
+# The token rows a micro-batch needs before the swap pays. Its two terms move in opposite directions: e4m3's GEMM runs
+# about twice bf16's, while the per-row quantization is a flat pass over the activation, so at 1,024 tokens a step the
+# quantizer costs more than the GEMM saves — measured on one H200 with the checkpointing plan stacked on top,
+# 1,024x1 read 2.07x plan alone against 1.95x with the swap, and 4,096x1 read 1.38x against 1.49x. From 2,048 up the
+# GEMM wins.
+DEFAULT_MIN_TOKENS = 2048
 
 
 def enabled() -> bool:
     return env_flag(FP8_FROZEN_BASE_ENV)
+
+
+def min_tokens() -> int:
+    """The micro-batch token count under which the swap is left off: ``HALO_FP8_MIN_TOKENS``, 2,048 by default."""
+    return env_int(FP8_MIN_TOKENS_ENV, DEFAULT_MIN_TOKENS)
+
+
+def tokens_per_micro_batch(training_config: object | None) -> int | None:
+    """The token rows one micro-batch of this run carries: its sequence length times its per-device micro-batch, or,
+    where the batch is stated as a budget instead of a row count (a ``batch: max`` point, which the kit caps at the
+    row's ``max_batch_tokens``), that budget. ``None`` where the config states neither, a caller the gate cannot judge."""
+    if training_config is None:
+        return None
+    length = getattr(training_config, "max_length", None)
+    batch = getattr(training_config, "per_device_train_batch_size", None)
+    if isinstance(length, int) and isinstance(batch, int):
+        return length * batch
+    budget = getattr(training_config, "max_batch_tokens", None)
+    return budget if isinstance(budget, int) else None
 
 
 def _scaled_mm(mat1: torch.Tensor, mat2: torch.Tensor, scale1: torch.Tensor, scale2: torch.Tensor) -> torch.Tensor:
@@ -133,11 +159,25 @@ def _reject_adapted_weight(module: LoraLayer, name: str) -> None:
         )
 
 
-def swap_frozen_base_linears(model: nn.Module) -> int:
+def swap_frozen_base_linears(model: nn.Module, *, training_config: object | None = None) -> int:
     """Replace every frozen linear a PEFT adapter sits on with :class:`FrozenBaseFP8Linear`; returns how many. A linear
     outside an adapter — the head, an embedding, the vision tower, a norm — is not a base and is left alone, as is a
-    layer whose geometry ``_scaled_mm`` cannot tile. Reads the flag at call time, so it is inert unless the run asks."""
+    layer whose geometry ``_scaled_mm`` cannot tile. Reads the flag at call time, so it is inert unless the run asks,
+    and leaves the base alone under :func:`min_tokens` token rows a micro-batch, where the per-row quantization costs
+    more than the GEMM saves. ``training_config`` is the run's own arguments, read for that count alone."""
     if not enabled():
+        return 0
+    floor, tokens = min_tokens(), tokens_per_micro_batch(training_config)
+    if tokens is not None and tokens < floor:
+        logger.info(
+            "%s is set, but a micro-batch carries %d tokens, under %s=%d, where the per-row quantization costs more "
+            "than the e4m3 GEMM saves: the frozen base stays in the run dtype. Lower %s to swap at this shape.",
+            FP8_FROZEN_BASE_ENV,
+            tokens,
+            FP8_MIN_TOKENS_ENV,
+            floor,
+            FP8_MIN_TOKENS_ENV,
+        )
         return 0
     set_aside: dict[str, int] = {}
     targets: list[tuple[str, nn.Module, nn.Linear]] = []
@@ -176,8 +216,11 @@ def swap_frozen_base_linears(model: nn.Module) -> int:
     for _, module, base in targets:
         module.base_layer = FrozenBaseFP8Linear(base)
     logger.info(
-        "Quantized %d frozen base linears to e4m3; left in the run dtype: %s.",
+        "Quantized %d frozen base linears to e4m3, since %s; left in the run dtype: %s.",
         len(targets),
+        f"a micro-batch carries {tokens} tokens, at or over {FP8_MIN_TOKENS_ENV}={floor}"
+        if tokens is not None
+        else f"the config states no micro-batch size to hold against {FP8_MIN_TOKENS_ENV}",
         ", ".join(f"{count} {reason}" for reason, count in sorted(set_aside.items())) or "none",
     )
     return len(targets)
