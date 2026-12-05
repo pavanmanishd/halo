@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import shutil
 import tarfile
 import time
 import urllib.error
@@ -280,7 +281,13 @@ def download_command(args: argparse.Namespace) -> None:
                 print(f"skip {row['package']}: sdist is over {args.max_mb} MB")
                 continue
             directory.mkdir(parents=True, exist_ok=True)
-            root = extract(tarball, directory)
+            try:
+                root = extract(tarball, directory)
+            except (tarfile.TarError, EOFError, OSError) as error:
+                shutil.rmtree(directory, ignore_errors=True)
+                tarball.unlink(missing_ok=True)
+                print(f"skip {row['package']}: not a readable tar archive ({error})")
+                continue
             (directory / "manifest.json").write_text(json.dumps({**row, "root": str(root)}, indent=2))
             tarball.unlink()
         recorded = json.loads((directory / "manifest.json").read_text())

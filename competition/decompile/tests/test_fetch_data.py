@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import io
+import json
 import sys
 import tarfile
 from pathlib import Path
@@ -126,3 +128,27 @@ def test_a_downloaded_file_is_checked_against_its_sha256(tmp_path):
     with pytest.raises(ValueError, match="sha256 mismatch"):
         fetch_data.download(source.as_uri(), tmp_path / "copy2.bin", "0" * 64)
     assert not (tmp_path / "copy2.bin").exists()
+
+
+def test_a_download_that_is_not_a_tar_archive_is_skipped_and_the_rest_continue(tmp_path):
+    good = tmp_path / "good-1.0.tar.gz"
+    with tarfile.open(good, "w:gz") as archive:
+        payload = b"VALUE = 1\n"
+        member = tarfile.TarInfo("good-1.0/good.py")
+        member.size = len(payload)
+        archive.addfile(member, io.BytesIO(payload))
+    bad = tmp_path / "bad-1.0.zip"
+    bad.write_bytes(b"PK\x03\x04 not a tarball")
+    pins = tmp_path / "pins.jsonl"
+    rows = [
+        {"package": "bad", "version": "1.0", "sdist_url": bad.as_uri(), "sha256": "", "licence": "MIT"},
+        {"package": "good", "version": "1.0", "sdist_url": good.as_uri(), "sha256": "", "licence": "MIT"},
+    ]
+    pins.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    out = tmp_path / "sdists"
+    args = argparse.Namespace(pins=pins, out=out, split="train", only=None, max_mb=50, sleep=0)
+    fetch_data.download_command(args)
+    manifest = [json.loads(line) for line in (out / "manifest-train.jsonl").read_text().splitlines()]
+    assert [entry["package"] for entry in manifest] == ["good"]
+    assert not (out / "bad-1.0").exists()
+    assert not (out / "tarballs" / "bad-1.0.tar.gz").exists()

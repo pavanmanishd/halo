@@ -297,3 +297,15 @@ def test_the_general_check_grades_every_kind():
     assert general_check.score_answer(regex["year"], "2075") is False
     with pytest.raises(ValueError, match="unknown check kind"):
         general_check.score_answer({"kind": "nonsense"}, "x")
+
+
+def test_the_hub_tokenizer_counts_token_ids_not_the_fields_of_an_encoding():
+    class Tokenizer:
+        def apply_chat_template(self, conversation, tokenize, add_generation_prompt, return_dict):
+            ids = [index for message in conversation for index in range(len(message["content"].split()))]
+            return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+
+    counter = object.__new__(build_sft.HubTokenizer)
+    counter.tokenizer = Tokenizer()
+    conversation = [{"role": "user", "content": "one two three"}, {"role": "assistant", "content": "four five"}]
+    assert counter.count(conversation) == 5

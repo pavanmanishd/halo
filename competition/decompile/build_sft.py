@@ -45,7 +45,10 @@ class HubTokenizer:
         self.tokenizer = AutoTokenizer.from_pretrained(model, revision=revision)
 
     def count(self, conversation: list[dict]) -> int:
-        return len(self.tokenizer.apply_chat_template(conversation, tokenize=True, add_generation_prompt=False))
+        encoded = self.tokenizer.apply_chat_template(
+            conversation, tokenize=True, add_generation_prompt=False, return_dict=True
+        )
+        return len(encoded["input_ids"])
 
 
 def token_counter(model: str | None, revision: str | None) -> CharEstimator | HubTokenizer:
