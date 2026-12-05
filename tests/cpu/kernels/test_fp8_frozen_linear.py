@@ -1,5 +1,6 @@
-"""The FP8 frozen base: only an adapter's frozen linear is swapped, the swap costs no bytes, and on the CPU emulation of
-the scaled matmul its output and input gradient stay within 5% of bf16's while the weight takes no gradient."""
+"""The FP8 frozen base: only an adapter's frozen linear is swapped, only where a micro-batch carries the tokens the
+swap pays for, the swap costs no bytes, and on the CPU emulation of the scaled matmul its output and input gradient stay
+within 5% of bf16's while the weight takes no gradient."""
 
 import logging
 from types import SimpleNamespace
