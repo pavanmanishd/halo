@@ -68,6 +68,13 @@ an sdist; the rows are derived (listing, source) pairs with the package, module 
 `python competition/decompile/fetch_data.py download --pins competition/decompile/data/packages.jsonl` fetches
 exactly that list (hashes checked), and `make_items.py` rebuilds the items byte-identically from it.
 
+**Crediting every source.** `packages.jsonl` is the ledger and ships with the dataset: one row per source holding
+the project name, the pinned version, the canonical licence id, the evidence the id came from (a PEP 639
+`license_expression`, the `license` field or the exact OSI classifier string), the sdist URL and its sha256. Every
+item row repeats its `package` and `licence`, so any row in the shipped JSONL traces to one project and one
+licence without consulting anything else. The stdlib portion is credited to CPython under `PSF-2.0`. No source is
+vendored, no sdist is redistributed, and no row was written by a model.
+
 The held-out split is by package: 5% of packages by a hash of the name, so no module of a held-out package
 reaches a training row. The fresh split is packages whose *first* PyPI release is after the snapshot date, so
 their code did not exist when the corpus was frozen.
@@ -86,6 +93,20 @@ their code did not exist when the corpus was frozen.
   construction; that includes the fresh eval set and anything a judge writes today.
 - **Replay.** About 10% of training rows are general prompts answered by the base model, unedited, so the adapter
   keeps its general voice. `manifest.json` records how many and at what share.
+
+## Publishing
+
+```bash
+# the rows, the card and the ledger, private until the final submission
+hf repos create pybytecode-decompile --repo-type dataset --private
+cp DATASET.md data/items/README.md
+hf upload <hf-user>/pybytecode-decompile data/sft data/items data/replay.jsonl --repo-type dataset
+# then the card is the repo README, and Settings flips the repo public at submission time
+```
+
+The rows are what a reviewer opens first, so the card leads with the shape of a row and the verification rule, not
+with the pipeline. `manifest.json` from `make_items.py` and `build_sft.py` goes up beside them: counts, drop
+reasons, bucket split and token percentiles are the review evidence for the data claim.
 
 ## Known limits
 
