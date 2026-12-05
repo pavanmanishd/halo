@@ -160,6 +160,9 @@ export VLLM_SERVER_URL=http://localhost:8000/v1
 python competition/decompile/eval.py --model decompile --splits eval fresh --turns 3 --count 100
 ```
 
+Those two lines can be one script: the eval reads the endpoint from the environment just as happily after the
+command itself started `vllm serve` in the background and waited for `/v1/models`.
+
 The route is printed before anything loads, and the report records it. A hosted OpenAI-compatible endpoint works
 the same way with `--base-url` and `--api-key-env`.
 
@@ -217,7 +220,7 @@ closure and a mangled method for the right reasons; a package split with no over
 bytecode; SFT rows that fit 4096 tokens with the dropped rows counted per bucket; replay rows landing at about a
 tenth of the train set; the GRPO reward at 1 / 0.5 × similarity / 0; the served endpoint winning over `generate`
 when `VLLM_SERVER_URL` is set; the eval loop reporting turn 1 and verified@K separately with one assistant and one
-feedback message per failed turn; the general check reporting all five areas; both recipes saving at an epoch
+feedback message per failed turn, its elapsed time per turn and its over-budget flag; the general check reporting all five areas; both recipes saving at an epoch
 with a legal completions marker.
 
 Measured here (Python 3.12.13, Apple CPU): the full standard library, 685 modules → 9,898 verified pairs in ten
