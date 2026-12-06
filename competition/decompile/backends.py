@@ -251,6 +251,7 @@ def build_backend(
     api_key_env: str = "OPENAI_API_KEY",
     batch_size: int = 4,
     revision: str | None = None,
+    concurrency: int = 8,
 ) -> Backend:
     dummy_kind = model.split(":", 1)[1] if model.startswith("dummy:") else None
     if backend == "dummy" or dummy_kind is not None:
@@ -263,7 +264,9 @@ def build_backend(
                 "--revision pins a Hub checkpoint for the transformers backend; a served model's revision is the "
                 "server's. Drop --revision, or score the checkpoint locally."
             )
-        return OpenAICompatibleBackend(model, base_url or default_base_url(), api_key_env=api_key_env)
+        return OpenAICompatibleBackend(
+            model, base_url or default_base_url(), api_key_env=api_key_env, concurrency=concurrency
+        )
     if backend not in {"auto", "transformers"}:
         raise ValueError(f"unknown backend {backend!r}")
     return TransformersBackend(model, adapter=adapter, batch_size=batch_size, revision=revision)

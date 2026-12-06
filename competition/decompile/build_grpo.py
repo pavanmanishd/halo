@@ -4,8 +4,10 @@
     python competition/decompile/build_grpo.py collect --prompts data/grpo/prompts.jsonl \\
         --model mistralai/Ministral-3-8B-Instruct-2512-BF16 --adapter checkpoints/decompile-lora \\
         --completions 8 --out data/grpo/scored.jsonl --failures-out data/grpo/round2_prompts.jsonl
+    python competition/decompile/build_grpo.py whitecircle --rows data/grpo/scored.jsonl --out data/grpo/final.jsonl
 
-A row holds one prompt and its whole group of completions, the shape Halo's offline GRPO expects.
+A row holds one prompt and its whole group of completions, the shape Halo's offline GRPO expects. ``whitecircle``
+is optional and off the training path: it multiplies each reward by White Circle's policy score for that answer.
 """
 
 # ruff: noqa: T201
@@ -22,6 +24,7 @@ import backends
 import items
 import prompt
 import verifier
+import whitecircle
 
 DEFAULT_ITEMS = Path(__file__).with_name("data") / "items" / "items_train.jsonl"
 EXACT_REWARD = 1.0
@@ -99,6 +102,7 @@ def cmd_collect(args: argparse.Namespace) -> None:
         base_url=args.base_url or backends.default_base_url(),
         api_key_env=args.api_key_env,
         batch_size=args.batch_size,
+        concurrency=args.concurrency,
     )
     conversations = [row["prompt"] for row in prompts]
     groups: list[list[str]] = [[] for _ in prompts]
@@ -145,6 +149,28 @@ def cmd_collect(args: argparse.Namespace) -> None:
     print(f"wrote {args.out}")
 
 
+def cmd_whitecircle(args: argparse.Namespace) -> None:
+    rows = read_rows(args.rows)
+    before = [reward for row in rows for reward in row["rewards"]]
+    merged, stats = whitecircle.apply(rows, args.weight)
+    write_rows(args.out, merged)
+    after = [reward for row in merged for reward in row["rewards"]]
+    print(
+        json.dumps(
+            {
+                **stats,
+                "rows": len(merged),
+                "completions": len(after),
+                "mean_reward_before": statistics.fmean(before) if before else 0.0,
+                "mean_reward_after": statistics.fmean(after) if after else 0.0,
+                "tied_groups": sum(len(set(row["rewards"])) == 1 for row in merged),
+            },
+            indent=2,
+        )
+    )
+    print(f"wrote {args.out}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -170,7 +196,14 @@ def main() -> None:
     collect.add_argument("--completions", type=int, default=4)
     collect.add_argument("--temperature", type=float, default=0.8)
     collect.add_argument("--max-new-tokens", type=int, default=800)
+    collect.add_argument("--concurrency", type=int, default=8, help="requests in flight against a served model")
     collect.set_defaults(func=cmd_collect)
+
+    policy = sub.add_parser("whitecircle", help="penalise rows with White Circle's policy scores")
+    policy.add_argument("--rows", type=Path, required=True)
+    policy.add_argument("--out", type=Path, required=True)
+    policy.add_argument("--weight", type=float, default=whitecircle.DEFAULT_WEIGHT)
+    policy.set_defaults(func=cmd_whitecircle)
 
     args = parser.parse_args()
     args.func(args)

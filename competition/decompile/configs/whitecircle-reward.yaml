@@ -1,0 +1,14 @@
+# Scoring-only reward config for `halo run score-offline-grpo`, used by competition/decompile/whitecircle.py.
+# Create the policies once with:
+#   halo run create-whitecircle-policies -- --environment-id "$WHITECIRCLE_ENVIRONMENT_ID" \
+#       --policies competition/decompile/configs/whitecircle-policies.json --region us --dry-run
+# Then copy the ids it prints into `policies` below, or leave the list out to apply every policy in the
+# environment. WHITECIRCLE_API_KEY must be set; this file is never loaded by the offline-GRPO trainer.
+rewards:
+  - source: whitecircle
+    name: policy
+    weight: 1.0
+    environment_id: YOUR_ENVIRONMENT_ID
+    region: us
+    view: final
+    policies: [runtime-code, added-side-effects, not-bare-source]
