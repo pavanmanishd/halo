@@ -52,4 +52,4 @@ a real game needs its rules written down before this applies.
 
 ## Acknowledgment
 
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD: the participant fills this in -->
+- Rules read and accepted by: @pavanmanishd, 2026-12-02
