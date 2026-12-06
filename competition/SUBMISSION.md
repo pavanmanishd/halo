@@ -1,45 +1,52 @@
 # Submission
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
-
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: opt-nemotron
+- Model: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+- Category (optimization tracks): tokenization
+- Reference row (optimization tracks): nemotron-3.5-lightning-tokenization-cpu16
+- Best-use tracks: modal
+- Team lead: @pavanmanishd
+- Branch of the public fork that holds the final code: opt-nemotron-final
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+The raw-text bake tokenized documents one dataset-map row at a time. halo/data now splits the pinned text into spans encoded by forked workers, each batch through a chunk dictionary that reuses repeated pieces and through gigatoken's numpy bulk encoder behind the existing `hf` tokenizer backend, with a fail-closed probe that checks the bulk ids against the tokenizer on every batch. The bake loads its tokenizer once per process and together with its input, reads a local parquet straight into Arrow, and packs text units inside the span workers. Ids, batch digests and the packed output are unchanged.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+`nemotron-3.5-lightning-tokenization-cpu16` on 16 pinned CPUs, base f08583f6 and this branch in the same job, a cold launch per repeat, 3 interleaved
+repeats a side: text-tokens/s go from 2,408,084.5 to 26,362,585.9, a gain of 10.948. Every check passed on every repeat:
+inputs, batch_digests, cold_launches, whole_launch. The manifest holds the full block as `compare.py report` printed it.
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-tokenization-cpu16
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+CPU only, 16 CPUs, about 3 minutes for the pair of launches. Run it in a checkout of
+`f08583f65e4bb927f0f3d61d6d16daaa01ef7824` and in this branch.
+
+## Platforms used
+
+| Platform | What we used it for |
+|---|---|
+| Modal | The intermediate 16-CPU A/B launches while the change was built |
+| Hugging Face Jobs | The official measurement, on a cpu-xl node with 16 CPUs |
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+- gigatoken 0.9.0, the Rust batch tokenizer Halo takes as an optional extra: span batches are encoded through its
+  bulk encoder.
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+Measured on 16 pinned CPUs with a cold launch per repeat; the speedup is the bake's, so a GPU step does not change.
+gigatoken is an optional extra: without it the chunk-dictionary path still runs, slower. Absolute rates depend on the
+CPU. The same preparation code is submitted for the CPU rows of several tracks; each is measured on its own row.
 
 ## Acknowledgment
-
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
 - Rules read and accepted by: @pavanmanishd, 2026-12-02
