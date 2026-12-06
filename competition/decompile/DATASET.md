@@ -84,6 +84,35 @@ homepage. Every name is then verified against PyPI's own JSON API — a first re
 permissive licence from that API, an sdist uploaded after it — and each row says whether Firecrawl or a feed
 surfaced it. Discovery costs 5 Firecrawl credits a call, at most 50 for the five licences at the default cap.
 
+## The replay pool
+
+About 10% of the training rows are replay rows: a general question answered by the base checkpoint, unedited, so
+the adapter keeps its general voice. The questions are real Stack Exchange questions rather than our own
+one-liners, so no prompt has to be repeated across the thousands of replay rows.
+
+`build_replay.py fetch` asks Firecrawl's Alexandria `questions/accepted_answers` tool for the highest-voted
+questions that carry an accepted answer, 100 a page, once per site — Stack Overflow once per tag (python,
+javascript, sql, bash, regex, git) — across 19 sites mapped to the five areas `general_check.py` reports: code,
+knowledge, math, instruction, writing. Only the question is kept, as a title plus the body converted to text with
+its code blocks intact; the accepted answer is discarded, because the base model writes the answer during
+`collect`.
+
+Filters, each counted in the summary the fetch prints: body 40–2,500 characters; no images, and no question that
+is only a link; question score at least 3; no question that points at a picture, a screenshot, an attachment or
+"the link below", since a row is text and nothing else; one question per title after normalisation; and nothing
+that repeats a prompt in `data/general_check.jsonl` (substring, or more than 80% token Jaccard), so the pool can
+never teach the check.
+
+Every row carries its provenance: `site`, `source_url`, `score` and `license`. Stack Exchange content is licensed
+CC BY-SA (4.0 on most sites, 3.0 on some), so each row keeps the licence reported for the question and the URL
+that attributes it, which is what the licence asks for. The pool is fetched once, committed, and the committed
+file is the one the pipeline reads.
+
+One call costs 5 credits, and without a Stack Exchange app key only pages 1–25 of a site are reachable; the Free
+plan allows 10 calls a minute, so the fetch waits 6.5 seconds between calls and retries a rate-limited one. The
+defaults — 150 prompts per site, at most 5 pages of 100 — aim at the 2,000–4,000 range, and the printed summary
+reports the calls and credits spent.
+
 ## Characteristics that matter to a reviewer
 
 - **No overlap by construction.** Items are deduplicated on a hash of the normalised code object across the whole

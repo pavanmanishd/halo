@@ -28,7 +28,7 @@ a one-line reason.
 | `build_grpo.py` | Offline-GRPO rows: sample answers, score them with the compiler, one group per prompt |
 | `eval.py` | One-command eval: the agent loop (`--turns K`), turn-1 vs verified@K, per bucket, held-out vs fresh |
 | `backends.py` | Dummy (gold/empty/broken/repair), HuggingFace Transformers, OpenAI-compatible |
-| `build_replay.py`, `data/replay_prompts.jsonl` | 38 general prompts, answered by the base model and mixed into SFT at about 10% |
+| `build_replay.py`, `data/replay_prompts.jsonl` | 38 general prompts, answered by the base model and mixed into SFT at about 10%; `fetch` rebuilds the pool from Stack Exchange through Firecrawl |
 | `general_check.py`, `data/general_check.jsonl` | 30-item regression check, reported by area: instruction following, knowledge, math, code, tool use |
 | `DATASET.md` | the dataset card: shape, sources, licence accounting, known limits |
 | `writeup/` | the static Space that serves the writeup: `README.md` card plus `index.html`, numbers copied from the table below |
