@@ -91,8 +91,8 @@ the adapter keeps its general voice. The questions are real Stack Exchange quest
 one-liners, so no prompt has to be repeated across the thousands of replay rows.
 
 `build_replay.py fetch` asks Firecrawl's Alexandria `questions/accepted_answers` tool for the highest-voted
-questions that carry an accepted answer, 100 a page, once per site — Stack Overflow once per tag (python,
-javascript, sql, bash, regex, git) — across 19 sites mapped to the five areas `general_check.py` reports: code,
+questions that carry an accepted answer, 30 a page (the tool's cap), once per site and tag, since the tool
+refuses a call without one: 66 tags across 19 sites mapped to the five areas `general_check.py` reports: code,
 knowledge, math, instruction, writing. Only the question is kept, as a title plus the body converted to text with
 its code blocks intact; the accepted answer is discarded, because the base model writes the answer during
 `collect`.

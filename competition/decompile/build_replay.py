@@ -35,34 +35,37 @@ ALEXANDRIA_PROVIDER = "stackexchange-com"
 ALEXANDRIA_CAPABILITY = "questions/accepted_answers"
 ALEXANDRIA_SOURCE = f"firecrawl:{ALEXANDRIA_PROVIDER}/{ALEXANDRIA_CAPABILITY}"
 ALEXANDRIA_CREDITS_PER_CALL = 5
-PAGE_SIZE = 100
+PAGE_SIZE = 30
 
 MIN_BODY_CHARS = 40
 MAX_BODY_CHARS = 2500
 MIN_SCORE = 3
 CONTEXT_REFERENCES = ("this image", "the link below", "screenshot", "attached")
 
-# site: (area the rows land in, the tags to ask for; an empty tuple means the whole site)
+# site: (area the rows land in, the tags to ask for); the tool refuses a call without a tag.
 DEFAULT_SITES: dict[str, tuple[str, tuple[str, ...]]] = {
-    "stackoverflow": ("code", ("python", "javascript", "sql", "bash", "regex", "git")),
-    "datascience": ("code", ()),
-    "softwareengineering": ("code", ()),
-    "superuser": ("code", ()),
-    "unix": ("code", ()),
-    "codereview": ("code", ()),
-    "math": ("math", ()),
-    "physics": ("knowledge", ()),
-    "biology": ("knowledge", ()),
-    "chemistry": ("knowledge", ()),
-    "history": ("knowledge", ()),
-    "cooking": ("knowledge", ()),
-    "travel": ("knowledge", ()),
-    "money": ("knowledge", ()),
-    "law": ("knowledge", ()),
-    "puzzling": ("knowledge", ()),
-    "english": ("instruction", ()),
-    "ell": ("instruction", ()),
-    "writing": ("writing", ()),
+    "stackoverflow": ("code", ("python", "javascript", "sql", "bash", "regex", "git", "c", "java", "excel")),
+    "datascience": ("code", ("machine-learning", "deep-learning", "pandas")),
+    "softwareengineering": ("code", ("design-patterns", "architecture", "object-oriented")),
+    "superuser": ("code", ("windows", "linux", "networking")),
+    "unix": ("code", ("bash", "shell-script", "files")),
+    "codereview": ("code", ("python", "c", "performance")),
+    "math": (
+        "math",
+        ("calculus", "probability", "linear-algebra", "algebra-precalculus", "combinatorics", "geometry"),
+    ),
+    "physics": ("knowledge", ("newtonian-mechanics", "thermodynamics", "electromagnetism")),
+    "biology": ("knowledge", ("evolution", "human-biology", "genetics")),
+    "chemistry": ("knowledge", ("organic-chemistry", "physical-chemistry", "acid-base")),
+    "history": ("knowledge", ("world-war-two", "ancient-history", "middle-ages")),
+    "cooking": ("knowledge", ("baking", "food-safety", "substitutions")),
+    "travel": ("knowledge", ("visas", "air-travel", "trains")),
+    "money": ("knowledge", ("taxes", "investing", "credit-card")),
+    "law": ("knowledge", ("contract-law", "copyright", "united-states")),
+    "puzzling": ("knowledge", ("logical-deduction", "riddle", "mathematics")),
+    "english": ("instruction", ("grammar", "word-choice", "meaning")),
+    "ell": ("instruction", ("grammar", "word-usage", "meaning")),
+    "writing": ("writing", ("fiction", "technical-writing", "style")),
 }
 
 AREA_FALLBACK = "knowledge"
@@ -247,7 +250,7 @@ def fetch_units(names: list[str] | None) -> list[tuple[str, str | None]]:
         elif defaults:
             units.extend((site, default) for default in defaults)
         else:
-            units.append((site, None))
+            raise SystemExit(f"{site} has no default tags and the tool needs one: ask for {site}:<tag>")
     return units
 
 
@@ -340,8 +343,8 @@ def main() -> None:
 
     fetch = sub.add_parser("fetch", help="build the prompt pool from Stack Exchange through Firecrawl")
     fetch.add_argument("--sites", nargs="+", help="sites to ask, or site:tag pairs; defaults to a broad mix")
-    fetch.add_argument("--per-site", type=int, default=150, help="prompts wanted per site, or per site:tag")
-    fetch.add_argument("--max-pages", type=int, default=5, help="pages to walk per site; 100 questions a page")
+    fetch.add_argument("--per-site", type=int, default=60, help="prompts wanted per site, or per site:tag")
+    fetch.add_argument("--max-pages", type=int, default=5, help="pages to walk per site and tag; 30 questions a page")
     fetch.add_argument("--out", type=Path, help="defaults to data/replay_prompts.jsonl, which needs --force")
     fetch.add_argument("--force", action="store_true", help="overwrite an existing pool file")
     fetch.add_argument("--key-file", type=Path, help="Firecrawl key file; defaults to $FIRECRAWL_API_KEY")

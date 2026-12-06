@@ -108,17 +108,17 @@ def _rows(path: Path) -> list[dict]:
 
 def test_fetch_walks_pages_and_keeps_the_question_with_its_provenance(tmp_path):
     pages = {
-        ("math", None, 1): _page(
+        ("math", "t", 1): _page(
             [_entry("Why is the sum one short?", url="https://math.stackexchange.com/q/1")], has_more=True
         ),
-        ("math", None, 2): _page([_entry("How do I count rows per day?", url="https://math.stackexchange.com/q/2")]),
-        ("cooking", None, 1): _page(
+        ("math", "t", 2): _page([_entry("How do I count rows per day?", url="https://math.stackexchange.com/q/2")]),
+        ("cooking", "t", 1): _page(
             [_entry("Why does my bread collapse?", url="https://cooking.stackexchange.com/q/3")]
         ),
     }
     client = FakeStackExchange(pages)
 
-    report = build_replay.fetch_command(_args(tmp_path, ["math", "cooking"]), client=client)
+    report = build_replay.fetch_command(_args(tmp_path, ["math:t", "cooking:t"]), client=client)
 
     rows = _rows(tmp_path / "pool.jsonl")
     assert [row["site"] for row in rows] == ["math", "math", "cooking"]
@@ -143,7 +143,14 @@ def test_fetch_walks_pages_and_keeps_the_question_with_its_provenance(tmp_path):
     first = client.calls[0]
     assert first["provider"] == "stackexchange-com"
     assert first["capability"] == "questions/accepted_answers"
-    assert first["options"] == {"site": "math", "pagesize": 100, "page": 1, "include_body": True, "sort": "votes"}
+    assert first["options"] == {
+        "site": "math",
+        "tagged": ["t"],
+        "pagesize": 30,
+        "page": 1,
+        "include_body": True,
+        "sort": "votes",
+    }
     assert [call["options"]["page"] for call in client.calls[:2]] == [1, 2]
 
 
@@ -176,9 +183,9 @@ def test_each_unusable_question_is_dropped_with_its_reason(tmp_path):
         _entry("Never answered", answer=None),
         _entry("No body at all", body="   "),
     ]
-    client = FakeStackExchange({("unix", None, 1): _page(entries)})
+    client = FakeStackExchange({("unix", "t", 1): _page(entries)})
 
-    report = build_replay.fetch_command(_args(tmp_path, ["unix"]), client=client)
+    report = build_replay.fetch_command(_args(tmp_path, ["unix:t"]), client=client)
 
     assert report["prompts"] == 0
     assert report["dropped"] == {
@@ -196,9 +203,9 @@ def test_each_unusable_question_is_dropped_with_its_reason(tmp_path):
 
 def test_two_questions_with_the_same_title_are_kept_once(tmp_path):
     entries = [_entry("Why is the sum One short?"), _entry("why is the sum one short"), _entry("A different fault")]
-    client = FakeStackExchange({("math", None, 1): _page(entries)})
+    client = FakeStackExchange({("math", "t", 1): _page(entries)})
 
-    report = build_replay.fetch_command(_args(tmp_path, ["math"]), client=client)
+    report = build_replay.fetch_command(_args(tmp_path, ["math:t"]), client=client)
 
     assert report["kept_by_site"] == {"math": 2}
     assert report["dropped"] == {"duplicate_title": 1}
@@ -219,9 +226,9 @@ def test_a_question_that_repeats_the_general_check_is_dropped(tmp_path, monkeypa
         ),
         _entry("Row counts", body=BODY),
     ]
-    client = FakeStackExchange({("travel", None, 1): _page(entries)})
+    client = FakeStackExchange({("travel", "t", 1): _page(entries)})
 
-    report = build_replay.fetch_command(_args(tmp_path, ["travel"]), client=client)
+    report = build_replay.fetch_command(_args(tmp_path, ["travel:t"]), client=client)
 
     assert report["dropped"] == {"general_check": 1}
     assert [row["prompt"].splitlines()[0] for row in _rows(tmp_path / "pool.jsonl")] == ["Row counts"]
@@ -230,10 +237,10 @@ def test_a_question_that_repeats_the_general_check_is_dropped(tmp_path, monkeypa
 def test_a_rate_limited_call_is_retried_and_billed_once(tmp_path, monkeypatch):
     slept: list[float] = []
     monkeypatch.setattr(fetch_data.time, "sleep", lambda seconds: slept.append(seconds))
-    pages = {("math", None, 1): _page([_entry("Why is the sum one short?")])}
+    pages = {("math", "t", 1): _page([_entry("Why is the sum one short?")])}
     client = Flaky(pages)
 
-    report = build_replay.fetch_command(_args(tmp_path, ["math"]), client=client)
+    report = build_replay.fetch_command(_args(tmp_path, ["math:t"]), client=client)
 
     assert client.attempts == 2
     assert report["prompts"] == 1
@@ -243,10 +250,10 @@ def test_a_rate_limited_call_is_retried_and_billed_once(tmp_path, monkeypatch):
 
 def test_a_failed_call_is_counted_and_the_next_site_still_runs(tmp_path, capsys):
     pages = {
-        ("math", None, 1): _page([], error="credit limit reached"),
-        ("cooking", None, 1): _page([_entry("Why does my bread collapse?")]),
+        ("math", "t", 1): _page([], error="credit limit reached"),
+        ("cooking", "t", 1): _page([_entry("Why does my bread collapse?")]),
     }
-    report = build_replay.fetch_command(_args(tmp_path, ["math", "cooking"]), client=FakeStackExchange(pages))
+    report = build_replay.fetch_command(_args(tmp_path, ["math:t", "cooking:t"]), client=FakeStackExchange(pages))
 
     assert [row["site"] for row in _rows(tmp_path / "pool.jsonl")] == ["cooking"]
     assert report["calls"] == 2
@@ -262,8 +269,8 @@ def test_a_client_that_raises_is_recorded_and_the_fetch_continues(tmp_path):
                 raise OSError("connection reset by peer")
             return super().scrape(alexandria)
 
-    pages = {("cooking", None, 1): _page([_entry("Why does my bread collapse?")])}
-    report = build_replay.fetch_command(_args(tmp_path, ["math", "cooking"]), client=HalfBroken(pages))
+    pages = {("cooking", "t", 1): _page([_entry("Why does my bread collapse?")])}
+    report = build_replay.fetch_command(_args(tmp_path, ["math:t", "cooking:t"]), client=HalfBroken(pages))
 
     assert report["dropped"] == {"call_failed": 1}
     assert report["kept_by_site"] == {"cooking": 1}
@@ -271,10 +278,10 @@ def test_a_client_that_raises_is_recorded_and_the_fetch_continues(tmp_path):
 
 def test_the_fetch_stops_at_the_per_site_quota(tmp_path):
     pages = {
-        ("math", None, 1): _page([_entry(f"Question one about number {index}") for index in range(3)], has_more=True),
-        ("math", None, 2): _page([_entry("A page that should never be read")]),
+        ("math", "t", 1): _page([_entry(f"Question one about number {index}") for index in range(3)], has_more=True),
+        ("math", "t", 2): _page([_entry("A page that should never be read")]),
     }
-    report = build_replay.fetch_command(_args(tmp_path, ["math"], per_site=2), client=FakeStackExchange(pages))
+    report = build_replay.fetch_command(_args(tmp_path, ["math:t"], per_site=2), client=FakeStackExchange(pages))
 
     assert report["prompts"] == 2
     assert report["calls"] == 1
@@ -293,12 +300,15 @@ def test_an_existing_pool_is_only_overwritten_with_force(tmp_path, monkeypatch):
 def test_the_default_sites_expand_to_one_unit_per_tag_and_cover_every_area():
     units = build_replay.fetch_units(None)
     assert ("stackoverflow", "python") in units
-    assert ("math", None) in units
-    assert len(units) == sum(len(tags) or 1 for _, tags in build_replay.DEFAULT_SITES.values())
+    assert ("math", "probability") in units
+    assert all(tag for _, tag in units)
+    assert len(units) == sum(len(tags) for _, tags in build_replay.DEFAULT_SITES.values())
     assert build_replay.fetch_units(["stackoverflow:sql", "cooking"]) == [
         ("stackoverflow", "sql"),
-        ("cooking", None),
+        *(("cooking", tag) for tag in build_replay.DEFAULT_SITES["cooking"][1]),
     ]
+    with pytest.raises(SystemExit, match="needs one"):
+        build_replay.fetch_units(["a-site-we-never-mapped"])
     assert build_replay.area_of("math") == "math"
     assert build_replay.area_of("cooking") == "knowledge"
     assert build_replay.area_of("a-site-we-never-mapped") == "knowledge"
