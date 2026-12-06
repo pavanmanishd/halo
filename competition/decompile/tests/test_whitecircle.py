@@ -234,7 +234,7 @@ def test_the_whitecircle_command_writes_the_merged_rows(monkeypatch, tmp_path, c
     monkeypatch.setattr(
         whitecircle,
         "apply",
-        lambda rows, weight, scores_out=None: (
+        lambda rows, weight, scores_out=None, spare_at=None: (
             rows,
             {"scored_completions": 1, "unscored_completions": 0, "penalised_completions": 1},
         ),
@@ -242,7 +242,9 @@ def test_the_whitecircle_command_writes_the_merged_rows(monkeypatch, tmp_path, c
     rows = tmp_path / "scored.jsonl"
     rows.write_text(json.dumps(make_row("Q1", ["a"], [0.5])) + "\n")
     out = tmp_path / "final.jsonl"
-    build_grpo.cmd_whitecircle(SimpleNamespace(rows=rows, out=out, weight=0.5, scores_out=None))
+    build_grpo.cmd_whitecircle(
+        SimpleNamespace(rows=rows, out=out, weight=0.5, scores_out=None, scores_in=None, spare_exact=False)
+    )
 
     written = [json.loads(line) for line in out.read_text().splitlines()]
     assert written[0]["rewards"] == [0.5]
@@ -253,3 +255,30 @@ def test_the_whitecircle_command_writes_the_merged_rows(monkeypatch, tmp_path, c
     assert printed["mean_reward_before"] == 0.5
     assert printed["mean_reward_after"] == 0.5
     assert printed["tied_groups"] == 1
+
+
+def test_spare_at_leaves_exact_answers_unpenalised():
+    prompt = [{"role": "user", "content": "listing"}]
+    rows = [
+        {
+            "prompt": prompt,
+            "completions": [[{"role": "assistant", "content": "a"}], [{"role": "assistant", "content": "b"}]],
+            "rewards": [1.0, 0.5],
+        }
+    ]
+    scored = [{"prompt": prompt, "completions": rows[0]["completions"], "rewards": [0.0, 0.0]}]
+    merged = whitecircle.merge_penalty(rows, scored, 0.5, spare_at=1.0)
+    assert merged[0]["rewards"] == [1.0, 0.25]
+
+
+def test_scores_in_merges_saved_scores_without_the_api(tmp_path, monkeypatch, capsys):
+    prompt = [{"role": "user", "content": "listing"}]
+    completions = [[{"role": "assistant", "content": "a"}], [{"role": "assistant", "content": "b"}]]
+    rows_path, scores_path, out = tmp_path / "rows.jsonl", tmp_path / "wc.jsonl", tmp_path / "out.jsonl"
+    rows_path.write_text(json.dumps({"prompt": prompt, "completions": completions, "rewards": [1.0, 0.5]}) + "\n")
+    scores_path.write_text(json.dumps({"prompt": prompt, "completions": completions, "rewards": [0.0, 0.0]}) + "\n")
+    monkeypatch.setattr(whitecircle, "apply", lambda *args, **kwargs: pytest.fail("the API path ran"))
+    build_grpo.cmd_whitecircle(
+        SimpleNamespace(rows=rows_path, out=out, weight=0.5, scores_out=None, scores_in=scores_path, spare_exact=True)
+    )
+    assert json.loads(out.read_text())["rewards"] == [1.0, 0.25]

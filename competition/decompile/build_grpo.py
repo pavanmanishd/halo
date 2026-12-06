@@ -152,7 +152,14 @@ def cmd_collect(args: argparse.Namespace) -> None:
 def cmd_whitecircle(args: argparse.Namespace) -> None:
     rows = read_rows(args.rows)
     before = [reward for row in rows for reward in row["rewards"]]
-    merged, stats = whitecircle.apply(rows, args.weight, args.scores_out)
+    spare_at = EXACT_REWARD if args.spare_exact else None
+    if args.scores_in:
+        scored = read_rows(args.scores_in)
+        scores = [score for row in scored for score in row["rewards"]]
+        merged = whitecircle.merge_penalty(rows, scored, args.weight, spare_at)
+        stats = {"scored_completions": len(scores), "flagged_completions": sum(score < 1.0 for score in scores)}
+    else:
+        merged, stats = whitecircle.apply(rows, args.weight, args.scores_out, spare_at)
     write_rows(args.out, merged)
     after = [reward for row in merged for reward in row["rewards"]]
     print(
@@ -203,6 +210,8 @@ def main() -> None:
     policy.add_argument("--rows", type=Path, required=True)
     policy.add_argument("--out", type=Path, required=True)
     policy.add_argument("--weight", type=float, default=whitecircle.DEFAULT_WEIGHT)
+    policy.add_argument("--scores-in", type=Path, help="merge White Circle scores saved by --scores-out, no API call")
+    policy.add_argument("--spare-exact", action="store_true", help="never penalise an exact answer")
     policy.add_argument("--scores-out", type=Path, help="also keep White Circle's own per-completion scores")
     policy.set_defaults(func=cmd_whitecircle)
 

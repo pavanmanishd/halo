@@ -48,8 +48,12 @@ def _yaml(term: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def merge_penalty(rows: list[dict], scored: list[dict], weight: float) -> list[dict]:
-    """``reward *= 1 - weight * (1 - whitecircle_score)`` for every completion the API scored."""
+def merge_penalty(rows: list[dict], scored: list[dict], weight: float, spare_at: float | None = None) -> list[dict]:
+    """``reward *= 1 - weight * (1 - whitecircle_score)`` for every completion the API scored.
+
+    A reward at or above ``spare_at`` is left alone: the compiler already proved that answer reproduces the
+    original bytecode, so a policy flag on it is a false positive.
+    """
     if not 0.0 <= weight <= 1.0:
         raise ValueError(f"whitecircle weight must be in [0, 1], got {weight}")
     by_prompt = {}
@@ -62,12 +66,14 @@ def merge_penalty(rows: list[dict], scored: list[dict], weight: float) -> list[d
         scores = by_prompt.get(row["prompt"][-1]["content"], {})
         for index, (completion, reward) in enumerate(zip(row["completions"], row["rewards"], strict=True)):
             policy_score = scores.get(completion[-1]["content"]) if scores else None
-            if policy_score is not None:
+            if policy_score is not None and (spare_at is None or reward < spare_at):
                 row["rewards"][index] = max(0.0, reward * (1.0 - weight * (1.0 - policy_score)))
     return rows
 
 
-def apply(rows: list[dict], weight: float = DEFAULT_WEIGHT, scores_out: Path | None = None) -> tuple[list[dict], dict]:
+def apply(
+    rows: list[dict], weight: float = DEFAULT_WEIGHT, scores_out: Path | None = None, spare_at: float | None = None
+) -> tuple[list[dict], dict]:
     key = os.environ.get("WHITECIRCLE_API_KEY")
     environment_id = os.environ.get("WHITECIRCLE_ENVIRONMENT_ID")
     if not key:
@@ -94,7 +100,7 @@ def apply(rows: list[dict], weight: float = DEFAULT_WEIGHT, scores_out: Path | N
         scored = [json.loads(line) for line in output.read_text().splitlines() if line.strip()]
         if scores_out is not None:
             shutil.copyfile(output, scores_out)
-    merged = merge_penalty(rows, scored, weight)
+    merged = merge_penalty(rows, scored, weight, spare_at)
     whitecircle_scores = [reward for row in scored for reward in row["rewards"]]
     stats = {
         "scored_completions": len(whitecircle_scores),
