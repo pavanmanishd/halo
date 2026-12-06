@@ -45,3 +45,20 @@ def test_no_ledger_sends_no_usage_field(monkeypatch):
     backend = backends.OpenAICompatibleBackend("m", "https://example.invalid/v1", concurrency=1)
     backend.complete([[{"role": "user", "content": "x"}]], 16, 0.0)
     assert "usage" not in sent[0] and backend.ledger is None
+
+
+def test_rate_limited_call_is_retried(monkeypatch):
+    monkeypatch.delenv(backends.LEDGER_VARIABLE, raising=False)
+    monkeypatch.setattr(backends.time, "sleep", lambda seconds: None)
+    calls = []
+
+    def urlopen(request, timeout=None):
+        calls.append(1)
+        if len(calls) < 3:
+            raise backends.urllib.error.HTTPError(request.full_url, 429, "rate", {}, io.BytesIO(b"slow down"))
+        return io.BytesIO(json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode())
+
+    monkeypatch.setattr(backends.urllib.request, "urlopen", urlopen)
+    backend = backends.OpenAICompatibleBackend("m", "https://example.invalid/v1", concurrency=1)
+    assert backend.complete([[{"role": "user", "content": "x"}]], 16, 0.0) == ["ok"]
+    assert len(calls) == 3

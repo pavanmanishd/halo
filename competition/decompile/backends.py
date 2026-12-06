@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -16,6 +17,10 @@ SERVER_URL_VARIABLE = "VLLM_SERVER_URL"
 LOCAL_BASE_URL = "http://localhost:8000/v1"
 LEDGER_VARIABLE = "API_COST_LEDGER"
 BUDGET_VARIABLE = "API_BUDGET_USD"
+RETRY_CODES = {429, 500, 502, 503, 504}
+RETRIES = 8
+RETRY_BASE_S = 4.0
+RETRY_CAP_S = 60.0
 
 
 class CostLedger:
@@ -214,11 +219,15 @@ class OpenAICompatibleBackend(Backend):
             data=json.dumps(payload).encode(),
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key or 'none'}"},
         )
-        try:
-            with urllib.request.urlopen(request, timeout=600) as response:
-                body = json.load(response)
-        except urllib.error.HTTPError as error:
-            raise RuntimeError(f"{self.base_url} answered {error.code}: {error.read()[:400]!r}") from None
+        for attempt in range(RETRIES + 1):
+            try:
+                with urllib.request.urlopen(request, timeout=600) as response:
+                    body = json.load(response)
+                break
+            except urllib.error.HTTPError as error:
+                if error.code not in RETRY_CODES or attempt == RETRIES:
+                    raise RuntimeError(f"{self.base_url} answered {error.code}: {error.read()[:400]!r}") from None
+                time.sleep(min(RETRY_CAP_S, RETRY_BASE_S * 2**attempt))
         if self.ledger:
             self.ledger.add(float((body.get("usage") or {}).get("cost") or 0.0))
         return body["choices"][0]["message"].get("content") or ""
