@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -66,7 +67,7 @@ def merge_penalty(rows: list[dict], scored: list[dict], weight: float) -> list[d
     return rows
 
 
-def apply(rows: list[dict], weight: float = DEFAULT_WEIGHT) -> tuple[list[dict], dict]:
+def apply(rows: list[dict], weight: float = DEFAULT_WEIGHT, scores_out: Path | None = None) -> tuple[list[dict], dict]:
     key = os.environ.get("WHITECIRCLE_API_KEY")
     environment_id = os.environ.get("WHITECIRCLE_ENVIRONMENT_ID")
     if not key:
@@ -91,6 +92,8 @@ def apply(rows: list[dict], weight: float = DEFAULT_WEIGHT) -> tuple[list[dict],
         if completed.returncode != 0:
             raise RuntimeError(f"White Circle scoring failed: {completed.stderr[-2000:]}")
         scored = [json.loads(line) for line in output.read_text().splitlines() if line.strip()]
+        if scores_out is not None:
+            shutil.copyfile(output, scores_out)
     merged = merge_penalty(rows, scored, weight)
     whitecircle_scores = [reward for row in scored for reward in row["rewards"]]
     stats = {

@@ -152,7 +152,7 @@ def cmd_collect(args: argparse.Namespace) -> None:
 def cmd_whitecircle(args: argparse.Namespace) -> None:
     rows = read_rows(args.rows)
     before = [reward for row in rows for reward in row["rewards"]]
-    merged, stats = whitecircle.apply(rows, args.weight)
+    merged, stats = whitecircle.apply(rows, args.weight, args.scores_out)
     write_rows(args.out, merged)
     after = [reward for row in merged for reward in row["rewards"]]
     print(
@@ -203,6 +203,7 @@ def main() -> None:
     policy.add_argument("--rows", type=Path, required=True)
     policy.add_argument("--out", type=Path, required=True)
     policy.add_argument("--weight", type=float, default=whitecircle.DEFAULT_WEIGHT)
+    policy.add_argument("--scores-out", type=Path, help="also keep White Circle's own per-completion scores")
     policy.set_defaults(func=cmd_whitecircle)
 
     args = parser.parse_args()
