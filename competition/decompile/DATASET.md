@@ -8,8 +8,8 @@ wrong label and no model wrote any of them.
 
 | | |
 |---|---|
-| Hub repo (to publish) | `<hf-user>/pybytecode-decompile` |
-| Rows | about 60,000–90,000 training plus about 10% replay rows; 100 held-out eval items and 100 fresh ones shipped separately |
+| Hub repo | [`pavanmanishd/pybytecode-decompile`](https://huggingface.co/datasets/pavanmanishd/pybytecode-decompile) |
+| Rows | 37,182 training rows: 33,464 verified pairs (every 100–400 and >400-line item that fits 8,192 tokens, plus 20,000 short ones) and 3,718 replay rows; 3,061 held-out rows; items: 87,020 train, 3,087 held-out, 1,114 fresh |
 | Format | JSONL, `prompt` holds Halo's conversation list (`system`, `user`, `assistant`) |
 | Language | Python 3.12 (source and listing), English (system prompt) |
 | Built by | `competition/decompile/fetch_data.py` → `make_items.py` → `build_sft.py` (`build_replay.py` for replay rows) |
@@ -21,11 +21,11 @@ wrong label and no model wrote any of them.
 
 | File | What |
 |---|---|
-| `items_train.jsonl`, `items_eval.jsonl`, `items_fresh.jsonl` | the items behind the rows: package, licence, module path, qualname, listing, target, disassembly and source line counts, length bucket, bytecode hash |
-| `train.jsonl`, `eval.jsonl` | the training conversations; `eval.jsonl` is the held-out split |
-| `replay.jsonl` | general prompts answered by the base checkpoint, mixed in at about 10% of `train.jsonl` |
+| `items/items_train.jsonl`, `items/items_eval.jsonl`, `items/items_fresh.jsonl` | the items behind the rows: package, licence, module path, qualname, listing, target, disassembly and source line counts, length bucket, bytecode hash |
+| `sft/train.jsonl`, `sft/eval.jsonl`, `sft/manifest.json` | the training conversations as trained (8,192-token cap), the held-out split, and the build manifest |
+| `replay/replay_se.jsonl`, `replay/replay_prompts_firecrawl.jsonl` | Stack Exchange questions answered by the base checkpoint (mixed in at 10%), and the question pool with its provenance |
 | `manifest.json` | counts, drop reasons per reason, length-bucket split, token percentiles, the replay share |
-| `packages.jsonl` | the frozen corpus list: package, version, licence, sdist URL, sha256 |
+| `items/packages.jsonl` | the frozen corpus list: package, version, licence, sdist URL, sha256 |
 
 ## What a row looks like
 
@@ -95,7 +95,7 @@ questions that carry an accepted answer, 30 a page (the tool's cap), once per si
 refuses a call without one: 66 tags across 19 sites mapped to the five areas `general_check.py` reports: code,
 knowledge, math, instruction, writing. Only the question is kept, as a title plus the body converted to text with
 its code blocks intact; the accepted answer is discarded, because the base model writes the answer during
-`collect`.
+`collect`. The committed pool holds 3,848 questions from 194 calls (970 credits); 3,718 answered rows made the training mix.
 
 Filters, each counted in the summary the fetch prints: body 40–2,500 characters; no images, and no question that
 is only a link; question score at least 3; no question that points at a picture, a screenshot, an attachment or
@@ -110,8 +110,7 @@ file is the one the pipeline reads.
 
 One call costs 5 credits, and without a Stack Exchange app key only pages 1–25 of a site are reachable; the Free
 plan allows 10 calls a minute, so the fetch waits 6.5 seconds between calls and retries a rate-limited one. The
-defaults — 150 prompts per site, at most 5 pages of 100 — aim at the 2,000–4,000 range, and the printed summary
-reports the calls and credits spent.
+default asks for 60 prompts per site and tag, 30 a page, and the printed summary reports the calls and credits spent.
 
 ## Characteristics that matter to a reviewer
 
@@ -130,17 +129,10 @@ reports the calls and credits spent.
 
 ## Publishing
 
-```bash
-# the rows, the card and the ledger, private until the final submission
-hf repos create pybytecode-decompile --repo-type dataset --private
-cp DATASET.md data/items/README.md
-hf upload <hf-user>/pybytecode-decompile data/sft data/items data/replay.jsonl --repo-type dataset
-# then the card is the repo README, and Settings flips the repo public at submission time
-```
-
-The rows are what a reviewer opens first, so the card leads with the shape of a row and the verification rule, not
-with the pipeline. `manifest.json` from `make_items.py` and `build_sft.py` goes up beside them: counts, drop
-reasons, bucket split and token percentiles are the review evidence for the data claim.
+The rows, the items, the replay pool and this card are in
+[`pavanmanishd/pybytecode-decompile`](https://huggingface.co/datasets/pavanmanishd/pybytecode-decompile), the adapter in
+[`pavanmanishd/Ministral-3-8B-pybytecode-decompile-lora`](https://huggingface.co/pavanmanishd/Ministral-3-8B-pybytecode-decompile-lora).
+Both were made for the White Circle Halo competition and trained with [Halo](https://github.com/whitecircle/halo).
 
 ## Known limits
 

@@ -23,18 +23,24 @@ schema: 1
 #   optimization    opt-<model>   make Halo train that model faster or with less memory
 #   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
 # The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
-track: ""
+track: "ft-mistral"
 
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: []
+partner_tracks: [modal, firecrawl, openrouter, white-circle]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Ministral-3-8B decompiles CPython 3.12 bytecode to verified Python source: 9.1% -> 65.7% exact on unseen packages"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: >-
+  A LoRA on Ministral-3-8B that reads a normalised CPython 3.12 bytecode listing and writes the function's Python
+  source. CPython is the judge: an answer counts only when it compiles to a code object identical to the original's.
+  Training rows come from 1,397 permissively licensed PyPI sdists, every target verified by the compiler, plus 10%
+  Stack Exchange questions answered by the base model to keep its general voice. Evaluation is on packages the
+  adapter never saw, and on packages first released after the corpus snapshot (2026-09-01), stratified by
+  listing length. Code is in competition/decompile/.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +60,11 @@ base_commit: ""
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
+  command: "hf download pavanmanishd/pybytecode-decompile --repo-type dataset --include 'items/items_eval.jsonl' 'items/items_fresh.jsonl' --local-dir competition/decompile/data && python competition/decompile/eval.py --model mistralai/Ministral-3-8B-Instruct-2512-BF16 --adapter pavanmanishd/Ministral-3-8B-pybytecode-decompile-lora --items competition/decompile/data/items --splits eval fresh --count 100 --seeds 3 --turns 1 --batch-size 16 --temperature 0.0 --max-new-tokens 2048 --general-check --compare-base"       # ONE command that reproduces your result
+  config: "competition/decompile/configs/sft-ministral3-8b-decompile-lora-8k.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  minutes: 35     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +74,27 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
+  metric: "exact@1 on held-out packages: first answer compiles to the original's code object"        # what you measured, for example "tokens per second per GPU" or "task success"
+  unit: "percent"
+  baseline: 9.1    # headline number WITHOUT your change (base commit, or the base model)
+  value: 65.7       # the same WITH it
+  repeats: 1     # how many times you measured each side. At least 3.
+  seed: 42
+  conditions: "greedy (temperature 0), one attempt, 2,048 new tokens; 99 held-out and 88 fresh items, a third each of <100, 100-400 and >400 listing lines; training seed 42"    # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  points:
+    - {label: "held-out, all", baseline: 9.1, value: 65.7}
+    - {label: "held-out, <100 lines", baseline: 24.2, value: 97.0}
+    - {label: "held-out, 100-400 lines", baseline: 3.0, value: 66.7}
+    - {label: "held-out, >400 lines", baseline: 0.0, value: 33.3}
+    - {label: "fresh (released after 2026-09-01), all", baseline: 5.7, value: 64.8}
+    - {label: "fresh, <100 lines", baseline: 12.1, value: 87.9}
+    - {label: "fresh, 100-400 lines", baseline: 3.0, value: 69.7}
+    - {label: "fresh, >400 lines", baseline: 0.0, value: 22.7}
+    - {label: "general check, 30 prompts (score)", baseline: 53.3, value: 60.0}        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -102,15 +117,15 @@ optimization:
 # 5. Post-training tracks                                                                         (ft-* only)
 # ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: ""        # HuggingFace repo with your checkpoint or adapter. Private while you work;
+  checkpoint: "https://huggingface.co/pavanmanishd/Ministral-3-8B-pybytecode-decompile-lora"        # HuggingFace repo with your checkpoint or adapter. Private while you work;
                         # make it public for your final submission.
-  recipe: ""            # path of the Halo config you trained with
-  command: ""           # the training command you ran. Its seed goes in result.seed.
-  dataset: ""           # where your FULL training dataset is, on HuggingFace
-  dataset_code: ""      # path of the code that generated it
-  generated_with: []    # models that generated the data, each as "<service>: <model>"
-  eval_command: ""      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
-  eval_data: ""         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
+  recipe: "competition/decompile/configs/sft-ministral3-8b-decompile-lora-8k.yaml"            # path of the Halo config you trained with
+  command: "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/training/sft.py competition/decompile/configs/sft-ministral3-8b-decompile-lora-8k.yaml"           # the training command you ran. Its seed goes in result.seed.
+  dataset: "https://huggingface.co/datasets/pavanmanishd/pybytecode-decompile"           # where your FULL training dataset is, on HuggingFace
+  dataset_code: "competition/decompile/ (fetch_data.py, make_items.py, build_sft.py, build_replay.py)"      # path of the code that generated it
+  generated_with: ["local: mistralai/Ministral-3-8B-Instruct-2512-BF16 (replay answers only; every decompilation target comes from ast.unparse and is verified by CPython)"]    # models that generated the data, each as "<service>: <model>"
+  eval_command: "hf download pavanmanishd/pybytecode-decompile --repo-type dataset --include 'items/items_eval.jsonl' 'items/items_fresh.jsonl' --local-dir competition/decompile/data && python competition/decompile/eval.py --model mistralai/Ministral-3-8B-Instruct-2512-BF16 --adapter pavanmanishd/Ministral-3-8B-pybytecode-decompile-lora --items competition/decompile/data/items --splits eval fresh --count 100 --seeds 3 --turns 1 --batch-size 16 --temperature 0.0 --max-new-tokens 2048 --general-check --compare-base"      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
+  eval_data: "https://huggingface.co/datasets/pavanmanishd/pybytecode-decompile (items/items_eval.jsonl, items/items_fresh.jsonl)"         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
   post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
 
@@ -120,7 +135,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
+  used: "Modal: corpus build, SFT and evaluation runs (H200, CPU). Firecrawl Alexandria: GitHub repository search for fresh-split candidates and the Stack Exchange replay question pool (about 1,300 credits). OpenRouter: frontier baselines on the same eval items (deepseek-v4.1-flash, claude-haiku-5.5, qwen4-35b-a3b, gpt-6.2-sol; $2.98). White Circle: three policies scored 2,712 offline-GRPO completions as a reward penalty; that GRPO round regressed and is reported, not shipped."          # which partner platforms you used, and for what
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -158,8 +173,8 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
 artifacts: []       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+limitations: "Python 3.12 only. Long functions stay hard (33% of >400-line held-out items vs 73% for gpt-6.2-sol). Targets are ast.unparse output, so comments and formatting are not recovered. An offline GRPO round with a White Circle penalty lowered held-out exact@1 to 56.6%, so the SFT adapter is the submission. Greedy decoding makes the three eval seeds identical."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra: {model: "mistralai/Ministral-3-8B-Instruct-2512-BF16"}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}

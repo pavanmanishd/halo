@@ -1,0 +1,60 @@
+# Bytecode → Python source SFT — Ministral 3 8B, LoRA on the language tower, one GPU, 8,192 tokens. The submitted run.
+# Data: hf download pavanmanishd/pybytecode-decompile --repo-type dataset --include 'sft/*' --local-dir /tmp/pbd
+#       mkdir -p competition/decompile/data/sft_full && cp /tmp/pbd/sft/train.jsonl competition/decompile/data/sft_full/
+#   or rebuild: build_sft.py --max-rows 60000 --max-tokens 8192 --replay <replay_se.jsonl> --replay-fraction 0.1
+# Launch: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/training/sft.py \
+#     competition/decompile/configs/sft-ministral3-8b-decompile-lora-8k.yaml
+
+# --- Model ---
+model_name_or_path: mistralai/Ministral-3-8B-Instruct-2512-BF16
+use_liger_kernel: false               # Liger has no applier for this class
+
+# --- Dataset ---
+dataset:
+- competition/decompile/data/sft_full/train.jsonl
+conversation_field: prompt
+test_size: 0.01
+
+# --- LoRA (the language model's projections only; the vision tower is never reached by text rows) ---
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+
+# --- Training ---
+per_device_train_batch_size: 2
+per_device_eval_batch_size: 2
+gradient_accumulation_steps: 8
+num_train_epochs: 1.0
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine
+warmup_steps: 32
+max_grad_norm: 1.0
+
+# --- Sequence length and packing (a listing plus its target: build_sft.py drops rows over 4096) ---
+max_length: 8192
+packing: true
+
+# --- Loss (the answer is the source: the listing is the prompt) ---
+train_on_completions_only: true
+
+# --- Output ---
+output_dir: checkpoints/decompile-ministral3-8b-lora-8k
+eval_strategy: steps
+eval_steps: 150
+save_strategy: epoch
+save_total_limit: 2
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: none
+seed: 42
+
+# --- Data loading ---
+dataloader_num_workers: 4
+
+# --- Tokens and chat template ---
+assistant_message_template: "[/INST]"
