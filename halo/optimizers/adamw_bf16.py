@@ -56,9 +56,12 @@ _ROW_ONE_MINUS_BETA1 = tl.constexpr(6)
 _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
 # Each program binary-searches its launch's first-program row, one probe per halving: 8 probes at this cap.
 _MAX_TENSORS_PER_LAUNCH = 256
-# B200 and B300, where the multi-tensor launch is measured. Elsewhere each launch steps one tensor at TABLE_SIZE 1,
-# which compiles to a lone tensor's per-element code.
-_MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(10, 0), (10, 3)})
+# Hopper and Blackwell, where the multi-tensor launch compiles to a lone tensor's per-element code: the CPU test holds
+# each of these targets to the per-parameter kernel. Elsewhere each launch steps one tensor at TABLE_SIZE 1.
+_MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3), (12, 0)})
+# Plans kept per optimizer: a wide model's step at this width, with room for each launch's previous layout when a grad
+# moves.
+_MAX_LAUNCH_PLANS = 16
 # A program's lookup and table reads run once for all its blocks (the two 1 - beta reads run per block), so a block
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
 # the GPU.
@@ -208,6 +211,12 @@ class _FusedUpdate(NamedTuple):
         return (*((tensor.device, tensor.dtype) for tensor in self.tensors), self.divisible)
 
 
+class _LaunchPlan(NamedTuple):
+    index: Tensor  # device
+    hparams: Tensor  # device
+    num_programs: int
+
+
 def _step_hparams(group: dict, step: int) -> tuple[float, float, float, float, float, float]:
     """In ``_ROW_BETA1 .. _ROW_WD_FACTOR`` order."""
     beta1, beta2 = group["betas"]
@@ -255,9 +264,13 @@ def _fused_update(p: Tensor, name: str, state: dict, group: dict) -> _FusedUpdat
     return _FusedUpdate(p, tensors, hparams, seed, _divisibility(tensors))
 
 
+def _hparam_table(updates: Sequence[_FusedUpdate]) -> Tensor:
+    """The fp32 scalar table, rounded from Python floats as the launcher rounds a float argument."""
+    return torch.tensor(list(zip(*(update.hparams for update in updates), strict=True)), dtype=torch.float32)
+
+
 def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int]:
-    """The int64 index table, the fp32 scalar table (rounded from Python floats as the launcher rounds a float
-    argument) and the total program count. An empty update owns no program."""
+    """The int64 index table, the fp32 scalar table and the total program count. An empty update owns no program."""
     # One launch shares each role's dtype, so the first update's tensors give every role's base and element size.
     bases = [tensor.data_ptr() for tensor in updates[0].tensors]
     sizes = [tensor.element_size() for tensor in updates[0].tensors]
@@ -281,9 +294,39 @@ def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int
                 )
             column.append(byte_offset // size)
         num_programs += (n + per_program - 1) // per_program
-    index = torch.tensor(rows, dtype=torch.int64)
-    hparams = torch.tensor(list(zip(*(update.hparams for update in updates), strict=True)), dtype=torch.float32)
-    return index, hparams, num_programs
+    return torch.tensor(rows, dtype=torch.int64), _hparam_table(updates), num_programs
+
+
+def _launch_layout(updates: Sequence[_FusedUpdate]) -> tuple:
+    """What a launch's table depends on: its specialization, and where each role's local shard starts, how far it runs
+    and whether it is contiguous."""
+    return updates[0].group_key, tuple(
+        (tensor.data_ptr(), tensor.numel(), tensor.is_contiguous()) for update in updates for tensor in update.tensors
+    )
+
+
+def _launch_plan(updates: Sequence[_FusedUpdate], plans: dict[tuple, _LaunchPlan]) -> _LaunchPlan:
+    """The device tables of ``updates``, built once per layout: the seed row and the scalars move every step, the
+    offsets and programs only when a tensor does."""
+    layout = _launch_layout(updates)
+    plan = plans.pop(layout, None)
+    if plan is None:
+        index, hparams, num_programs = _launch_tables(updates)
+        device = updates[0].tensors[0].device
+        # A pageable copy would synchronize the stream at the step's head.
+        plan = _LaunchPlan(
+            index.pin_memory().to(device, non_blocking=True),
+            hparams.pin_memory().to(device, non_blocking=True),
+            num_programs,
+        )
+        while len(plans) >= _MAX_LAUNCH_PLANS:
+            plans.pop(next(iter(plans)))
+    else:
+        seeds = torch.tensor([update.seed for update in updates], dtype=torch.int64).pin_memory()
+        plan.index[_ROW_SEED.value].copy_(seeds, non_blocking=True)
+        plan.hparams.copy_(_hparam_table(updates).pin_memory(), non_blocking=True)
+    plans[layout] = plan
+    return plan
 
 
 def _launch_fused(
@@ -329,14 +372,13 @@ def _tensors_per_launch(device: torch.device) -> int:
     return 1
 
 
-def _fused_adam_bf16_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None) -> None:
+def _fused_adam_bf16_step(
+    updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None, plans: dict[tuple, _LaunchPlan]
+) -> None:
     """Step non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one kernel launch."""
-    index, hparams, num_programs = _launch_tables(updates)
-    device = updates[0].tensors[0].device
-    # A pageable copy would synchronize the stream at the step's head.
-    index = index.pin_memory().to(device, non_blocking=True)
-    hparams = hparams.pin_memory().to(device, non_blocking=True)
-    _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, _tensors_per_launch(device))
+    plan = _launch_plan(updates, plans)
+    device = plan.index.device
+    _launch_fused(updates, plan.index, plan.hparams, plan.num_programs, grad_scale, skip, _tensors_per_launch(device))
 
 
 def _scaled_grad(grad: Tensor, grad_scale: Tensor | None) -> Tensor:
@@ -386,8 +428,8 @@ def _eager_adam_bf16_step(
 
 
 class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
-    """bf16 params take the fused Triton step (eager with ``use_triton=False`` or off CUDA), many per launch on
-    sm_100/103 and one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW."""
+    """bf16 params take the fused Triton step (eager with ``use_triton=False`` or off CUDA), many per launch on Hopper
+    and Blackwell and one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW."""
 
     def __init__(
         self,
@@ -411,6 +453,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         require_param_names(self.param_groups, type(self).__name__)
         self._use_triton = use_triton
         self._grad_scale: Tensor | None = None
+        self._launch_plans: dict[tuple, _LaunchPlan] = {}
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
@@ -457,7 +500,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     launch = pending[update.group_key]
                     launch.append(update)
                     if len(launch) == _tensors_per_launch(update.tensors[0].device):
-                        _fused_adam_bf16_step(launch, grad_scale, skip)
+                        _fused_adam_bf16_step(launch, grad_scale, skip, self._launch_plans)
                         launch.clear()
                     continue
                 beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
@@ -503,7 +546,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
         for launch in pending.values():
             if launch:
-                _fused_adam_bf16_step(launch, grad_scale, skip)
+                _fused_adam_bf16_step(launch, grad_scale, skip, self._launch_plans)
         if fused_params:
             torch.autograd.graph.increment_version(fused_params)
         return loss

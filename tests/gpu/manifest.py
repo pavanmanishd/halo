@@ -651,6 +651,7 @@ MANIFEST: dict[str, TestSpec] = {
     ),
     "kernels/test_lowp_production.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_frozen_bank_fused_dequant.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
+    "kernels/test_fp8_frozen_linear.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     # pytorch/pytorch#196678: forced cuDNN on an affected Hopper is the control, so the guard's check is not vacuous.
     "kernels/test_cudnn_sdpa_hopper_guard.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "models/test_inkling2_relative_flex.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
@@ -686,6 +687,7 @@ MANIFEST: dict[str, TestSpec] = {
     "optimizers/test_adamw_bf16.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     # Pure FSDP2, so no parallelism-axis marker.
     "optimizers/test_adamw_bf16_fused.py": TestSpec(nproc=2, markers=("gpu", "core", "2gpu"), timeout=600),
+    "optimizers/test_adamw_bf16_multi_tensor.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "optimizers/test_bf16_optimizer_ep.py": TestSpec(
         nproc=8, markers=("gpu", "full", "8gpu", "ep", "moe", "gptoss"), timeout=1000
     ),

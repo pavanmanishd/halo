@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-"""The fused AdamWBF16 launch: its host tables, and its kernel against the per-parameter one. In a fresh process,
-since ``TRITON_INTERPRET`` is read at kernel definition."""
+"""The fused AdamWBF16 launch: its host tables, the tables it keeps across steps, and its kernel against the
+per-parameter one. In a fresh process, since ``TRITON_INTERPRET`` is read at kernel definition."""
 
 import collections
 import math
@@ -20,6 +20,7 @@ from halo.optimizers.adamw_bf16 import (
     _ADAM_MAX_REGISTERS,
     _ADAM_NUM_WARPS,
     _BLOCKS_PER_PROGRAM,
+    _MAX_LAUNCH_PLANS,
     _MAX_TENSORS_PER_LAUNCH,
     _MULTI_TENSOR_LAUNCH_CAPABILITIES,
     _ROLE_ROWS,
@@ -33,6 +34,7 @@ from halo.optimizers.adamw_bf16 import (
     _fused_update,
     _FusedUpdate,
     _launch_fused,
+    _launch_plan,
     _launch_tables,
     _specialization,
     _tensors_per_launch,
@@ -73,8 +75,8 @@ os.environ["TRITON_INTERPRET"] = "1"
 from tests.common.adamw_bf16_reference import first_step_eager_mismatches
 print({_FIRST_STEP_MARKER!r} + "|".join(first_step_eager_mismatches()))
 """
-_TARGETS = tuple(GPUTarget("cuda", arch, 32) for arch in (90, 100, 103))
-# Hopper, the two Blackwell capabilities the multi-tensor launch is gated to, and two Blackwell ones outside it.
+_TARGETS = tuple(GPUTarget("cuda", arch, 32) for arch in (90, 100, 103, 120))
+# Every capability the multi-tensor launch is gated to, and one it is not.
 _CAPABILITIES = ((9, 0), (10, 0), (10, 3), (11, 0), (12, 0))
 _LAYOUT_DEF = re.compile(r"^(#\w+) = (#ttg\.\w+<.*>)$", re.M)
 _TENSOR_OP = re.compile(r"^\s*(?:(%[\w.]+) = )?(\w+\.\w+)\b(.*)$")
@@ -116,6 +118,16 @@ def _update(
     return _FusedUpdate(p, tensors, hparams, seed, _divisibility(tensors))
 
 
+def _restepped(update: _FusedUpdate, seed: int, hparams: tuple = _HPARAMS) -> _FusedUpdate:
+    """The same tensors at another step: the seed and the scalars move, the layout does not."""
+    return update._replace(seed=seed, hparams=hparams)
+
+
+def _regraded(update: _FusedUpdate, grad: torch.Tensor) -> _FusedUpdate:
+    tensors = (update.tensors[0], grad, *update.tensors[2:])
+    return update._replace(tensors=tensors, divisible=_divisibility(tensors))
+
+
 class _CudaParameter(nn.Parameter):
     @property
     def is_cuda(self) -> bool:
@@ -127,6 +139,12 @@ def capability(monkeypatch):
     _tensors_per_launch.cache_clear()
     yield lambda major_minor: monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: major_minor)
     _tensors_per_launch.cache_clear()
+
+
+@pytest.fixture
+def pinned(monkeypatch):
+    """The tables' pinned copies: a CPU box has no pinned memory, and every buffer they carry stays plain here."""
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
 
 
 def _compiled_asm(
@@ -258,6 +276,60 @@ def test_launch_refuses_a_table_its_lookup_cannot_cover(table_size):
         _launch_fused(updates, index, hparams, num_programs, None, None, table_size)
 
 
+def test_a_repeated_layout_keeps_its_table_and_takes_the_new_step(pinned):
+    """The seed row and the scalars move every step; the offsets and the programs do not."""
+    p = torch.zeros(4096, dtype=torch.bfloat16)
+    q = torch.zeros(1024, dtype=torch.bfloat16)
+    grads = (torch.zeros_like(p), torch.zeros_like(q))
+    plans = {}
+    first = [_update(p, 11, grad=grads[0]), _update(q, 21, grad=grads[1])]
+    plan = _launch_plan(first, plans)
+    offsets = plan.index.tolist()
+    hparams = (0.8, 0.99, 0.5, 0.25, 1e-6, 0.9, 0.2, 0.01)
+    second = [_restepped(first[0], 12, hparams=hparams), _restepped(first[1], 22, hparams=hparams)]
+
+    assert _launch_plan(second, plans) is plan
+    rows = plan.index.tolist()
+    assert rows[_ROW_SEED] == [12, 22]
+    assert rows[:_ROW_SEED] + rows[_ROW_SEED + 1 :] == offsets[:_ROW_SEED] + offsets[_ROW_SEED + 1 :]
+    assert torch.equal(plan.hparams, torch.tensor([hparams, hparams], dtype=torch.float32).T)
+
+
+def test_a_moved_grad_keeps_its_own_table_beside_the_previous_one(pinned):
+    """A resharded grad starts somewhere else, and a grad that moves back finds its table again."""
+    p = torch.zeros(4096, dtype=torch.bfloat16)
+    first, elsewhere = _update(p, 11), torch.zeros_like(p)
+    plans = {}
+    plan = _launch_plan([first], plans)
+    moved = _launch_plan([_regraded(first, elsewhere)], plans)
+
+    assert moved is not plan and moved.index.data_ptr() != plan.index.data_ptr()
+    assert _launch_plan([first], plans) is plan
+
+
+def test_the_plans_keep_a_bounded_number_of_layouts(pinned):
+    """Grads that move every step must not grow the cache without bound."""
+    params = [torch.zeros(16, dtype=torch.bfloat16) for _ in range(_MAX_LAUNCH_PLANS + 1)]
+    grads = [torch.zeros_like(p) for p in params]
+    plans = {}
+    base = _update(params[0], 1, grad=grads[0])
+    first = _launch_plan([base], plans)
+    for i, (p, grad) in enumerate(zip(params[1:], grads[1:], strict=True), start=2):
+        _launch_plan([_update(p, i, grad=grad)], plans)
+
+    assert len(plans) == _MAX_LAUNCH_PLANS
+    assert _launch_plan([base], plans) is not first, "an evicted table came back"
+
+
+def test_a_layout_the_kernel_would_misread_is_refused_before_it_is_cached(pinned):
+    """A table is validated when it is built, so a cache miss still refuses a shard the kernel would misread."""
+    plans = {}
+    _launch_plan([_update(torch.zeros(32, dtype=torch.bfloat16), 1)], plans)
+    strided = torch.zeros(8, 4, dtype=torch.bfloat16).t()
+    with pytest.raises(ValueError, match="contiguous, element-aligned local shards"):
+        _launch_plan([_update(torch.zeros(4, 8, dtype=torch.bfloat16), 2, grad=strided)], plans)
+
+
 def test_group_key_separates_what_one_launch_cannot_mix():
     p = torch.zeros(4, dtype=torch.bfloat16)
     assert _update(p, 1).group_key == _update(torch.zeros(9, dtype=torch.bfloat16), 2).group_key
@@ -342,9 +414,9 @@ def test_fused_update_carries_its_param_step_scalars_and_seed():
 
 
 @pytest.mark.parametrize("major_minor", _CAPABILITIES, ids=lambda c: f"sm{c[0]}{c[1]}")
-def test_only_sm100_and_sm103_launch_many_tensors_at_once(capability, major_minor):
+def test_only_the_gated_capabilities_launch_many_tensors_at_once(capability, major_minor):
     capability(major_minor)
-    expected = _MAX_TENSORS_PER_LAUNCH if major_minor in {(10, 0), (10, 3)} else 1
+    expected = _MAX_TENSORS_PER_LAUNCH if major_minor in _MULTI_TENSOR_LAUNCH_CAPABILITIES else 1
     assert _tensors_per_launch(torch.device("cuda", 0)) == expected
 
 
@@ -352,10 +424,11 @@ def test_only_sm100_and_sm103_launch_many_tensors_at_once(capability, major_mino
     ("parameter", "major_minor", "named_step"),
     [
         (_CudaParameter, (10, 3), f"(SR, fused Triton step, up to {_MAX_TENSORS_PER_LAUNCH} per launch)"),
-        (_CudaParameter, (9, 0), "(SR, fused Triton step, up to 1 per launch)"),
+        (_CudaParameter, (9, 0), f"(SR, fused Triton step, up to {_MAX_TENSORS_PER_LAUNCH} per launch)"),
+        (_CudaParameter, (11, 0), "(SR, fused Triton step, up to 1 per launch)"),
         (nn.Parameter, (10, 3), "(SR, eager step)"),
     ],
-    ids=["sm103", "sm90", "off_cuda"],
+    ids=["sm103", "sm90", "sm110", "off_cuda"],
 )
 def test_the_build_line_names_the_step_the_bf16_params_take(capability, caplog, parameter, major_minor, named_step):
     """The launch width moves step time between GPUs."""
@@ -371,7 +444,7 @@ def test_the_build_line_names_the_step_the_bf16_params_take(capability, caplog, 
     assert named_step in line, line
 
 
-@pytest.mark.parametrize("major_minor", [(10, 0), (9, 0)], ids=["sm100", "sm90"])
+@pytest.mark.parametrize("major_minor", _CAPABILITIES, ids=lambda c: f"sm{c[0]}{c[1]}")
 def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capability, major_minor):
     """Grads reallocated between steps (an FSDP2 reshard) are addressed where they now live."""
     capability(major_minor)
@@ -386,6 +459,7 @@ def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capabili
     sizes = [32] * 250 + [33] * 5 + [0] + [32] * 262 + [33] * 5
     params = [_CudaParameter(torch.zeros(n, dtype=torch.bfloat16)) for n in sizes]
     optimizer = AdamWBF16([(f"w{i}", p) for i, p in enumerate(params)], lr=1e-2)
+    multi_tensor = major_minor in _MULTI_TENSOR_LAUNCH_CAPABILITIES
 
     for step in (1, 2):
         # Allocated while the previous grads still live, so every grad moves.
@@ -407,13 +481,13 @@ def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capabili
 
         aligned = [id(p) for p, n in zip(params, sizes, strict=True) if n == 32]
         odd = [id(p) for p, n in zip(params, sizes, strict=True) if n == 33]
-        if major_minor == (10, 0):
+        if multi_tensor:
             cap = _MAX_TENSORS_PER_LAUNCH
             expected = [aligned[:cap], aligned[cap : 2 * cap], odd]
         else:
             expected = [[id(p)] for p, n in zip(params, sizes, strict=True) if n]
         assert [[id(update.param) for update in updates] for updates, _, _, _ in launches] == expected, step
-        width = _MAX_TENSORS_PER_LAUNCH if major_minor == (10, 0) else 1
+        width = _MAX_TENSORS_PER_LAUNCH if multi_tensor else 1
         assert {table_size for *_, table_size in launches} == {width}, "every launch searches the device's full table"
         assert all(
             launched is None if scale is None else torch.equal(launched, scale) for _, _, launched, _ in launches

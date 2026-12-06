@@ -32,7 +32,8 @@ from halo.models.gradient_checkpointing_plan import (
     plan_budget_bytes,
     plan_layers,
     recompute_floor_index,
-    reject_unplannable_run,
+    refusal_message,
+    refusal_reasons,
     resolve_policy,
 )
 from halo.models.introspection.loops import is_looped
@@ -54,6 +55,8 @@ logger = logging.getLogger(__name__)
 MEASURE_STEP = 2
 # Fixed-point scale of a rank's reserved-to-allocated ratio in the int64 world reduction.
 RESERVED_RATIO_SCALE = 10**6
+# Every reading the plan takes is a CUDA allocator statistic, so a CPU run has none.
+NO_GPU_REASON = "the plan measures CUDA allocator readings and needs a GPU"
 
 
 @dataclass(frozen=True)
@@ -233,9 +236,11 @@ def build_plan_context(
     trainer_cls: type,
     *,
     packed_rows: bool,
+    fixed_length_rows: bool,
     multimodal_rows: bool,
 ) -> PlanContext:
-    """The refusal facts of this run, ``packed_rows`` and ``multimodal_rows`` as its collator builds them."""
+    """The refusal facts of this run, ``packed_rows``, ``fixed_length_rows`` and ``multimodal_rows`` as its collator
+    builds them."""
     gc_kwargs = training_config.gradient_checkpointing_kwargs or {}
     return PlanContext(
         num_layers=len(plan_layers(model)),
@@ -247,6 +252,7 @@ def build_plan_context(
         trains_on_generated_rollouts=trainer_cls.SYNCS_TO_EXTERNAL_GENERATOR,
         auto_find_batch_size=bool(training_config.auto_find_batch_size),
         packed_rows=packed_rows,
+        fixed_length_rows=fixed_length_rows,
         multimodal_rows=multimodal_rows,
         ep_group_size=parallelism_config.ep_group_size,
         looped_layers=is_looped(model.config),
@@ -354,11 +360,13 @@ def build_gradient_checkpointing_plan_callback(
     *,
     packed_rows: bool,
     multimodal_rows: bool,
-) -> GradientCheckpointingPlanCallback:
+    fixed_length_rows: bool = False,
+    required: bool = True,
+) -> GradientCheckpointingPlanCallback | None:
     """COLLECTIVE: the callback, floored by the record in ``output_dir`` and budgeted on the world's smallest device.
-    Raises ``ValueError`` with every reason the run cannot take a plan, and on every rank when fingerprints differ."""
-    if not torch.cuda.is_available():
-        raise ValueError("gradient_checkpointing_plan: auto measures CUDA allocator readings and needs a GPU.")
+    Raises ``ValueError`` with every reason the run cannot take a plan, and on every rank when fingerprints differ;
+    ``required`` False names those reasons in one warning and returns None instead, for a plan the environment asks
+    for on a run whose config leaves it off."""
     context = build_plan_context(
         training_config,
         model,
@@ -366,8 +374,20 @@ def build_gradient_checkpointing_plan_callback(
         trainer_cls,
         packed_rows=packed_rows,
         multimodal_rows=multimodal_rows,
+        fixed_length_rows=fixed_length_rows,
     )
-    reject_unplannable_run(context)
+    reasons = refusal_reasons(context)
+    if not torch.cuda.is_available():
+        reasons.insert(0, NO_GPU_REASON)
+    if reasons:
+        if required:
+            raise ValueError(refusal_message(reasons))
+        if is_global_main_process():
+            logger.warning(
+                f"HALO_GC_PLAN asks for the checkpointing plan and this run cannot take one: {'; '.join(reasons)}. "
+                "It trains fully checkpointed."
+            )
+        return None
     # The world MIN: one GPU model can report different totals (ECC mode, driver reservations).
     total_device_bytes = rank_min([torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory])[0]
     fingerprint = build_plan_fingerprint(

@@ -181,3 +181,9 @@ def is_accelerate_fsdp_launch() -> bool:
 def is_accelerate_launch() -> bool:
     """``accelerate launch`` sets ``ACCELERATE_MIXED_PRECISION`` for every config; torchrun never does."""
     return env_str("ACCELERATE_MIXED_PRECISION") is not None or is_accelerate_fsdp_launch()
+
+
+def is_checkpoint_plan_requested() -> bool:
+    """``HALO_GC_PLAN=1`` asks for the checkpointing plan on a run whose config leaves it off; a run that cannot take
+    one warns and trains unplanned instead of refusing."""
+    return env_flag("HALO_GC_PLAN")
