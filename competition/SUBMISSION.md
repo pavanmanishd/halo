@@ -9,9 +9,9 @@ update this file in the same commit as the manifest, and state no number here th
 - Model: thinkingmachines/Inkling-2-Mini
 - Category (optimization tracks): sft-step-time
 - Reference row (optimization tracks): inkling2-mini-sft-lora-1gpu
-- Best-use tracks: none
+- Best-use tracks: modal
 - Team lead: @pavanmanishd
-- Branch of the public fork that holds the final code: swarm/n5/stack-inkling
+- Branch of the public fork that holds the final code: opt-inkling-stack
 
 ## What changed and why
 
@@ -37,7 +37,7 @@ each point.
 ## How to reproduce
 
 ```bash
-python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 1024x1
+python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 4096x1
 ```
 
 One H200, one GPU. Run the command in a checkout of `f08583f65e4bb927f0f3d61d6d16daaa01ef7824` and in this branch,
