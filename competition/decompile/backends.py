@@ -4,14 +4,42 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import prompt
 
 SERVER_URL_VARIABLE = "VLLM_SERVER_URL"
 LOCAL_BASE_URL = "http://localhost:8000/v1"
+LEDGER_VARIABLE = "API_COST_LEDGER"
+BUDGET_VARIABLE = "API_BUDGET_USD"
+
+
+class CostLedger:
+    """Appends each paid call's reported cost to a file, and refuses a call once the file's total reaches the budget."""
+
+    def __init__(self, path: str, budget: float) -> None:
+        self.path = Path(path)
+        self.budget = budget
+        self.lock = threading.Lock()
+
+    def spent(self) -> float:
+        if not self.path.exists():
+            return 0.0
+        return sum(float(line) for line in self.path.read_text().split() if line)
+
+    def check(self) -> None:
+        with self.lock:
+            spent = self.spent()
+        if self.budget and spent >= self.budget:
+            raise RuntimeError(f"API budget reached: ${spent:.4f} of ${self.budget:.2f} spent ({self.path})")
+
+    def add(self, cost: float) -> None:
+        with self.lock, self.path.open("a") as ledger:
+            ledger.write(f"{cost:.8f}\n")
 
 
 def default_base_url() -> str:
@@ -167,6 +195,8 @@ class OpenAICompatibleBackend(Backend):
         self.api_key = os.environ.get(api_key_env, "")
         self.concurrency = concurrency
         self.name = f"{model} @ {base_url}"
+        ledger = os.environ.get(LEDGER_VARIABLE)
+        self.ledger = CostLedger(ledger, float(os.environ.get(BUDGET_VARIABLE) or 0)) if ledger else None
 
     def _one(self, conversation: list[dict], max_new_tokens: int, temperature: float) -> str:
         payload = {
@@ -176,6 +206,9 @@ class OpenAICompatibleBackend(Backend):
             "top_p": 0.95,
             "max_tokens": max_new_tokens,
         }
+        if self.ledger:
+            self.ledger.check()
+            payload["usage"] = {"include": True}
         request = urllib.request.Request(
             f"{self.base_url}/chat/completions",
             data=json.dumps(payload).encode(),
@@ -186,6 +219,8 @@ class OpenAICompatibleBackend(Backend):
                 body = json.load(response)
         except urllib.error.HTTPError as error:
             raise RuntimeError(f"{self.base_url} answered {error.code}: {error.read()[:400]!r}") from None
+        if self.ledger:
+            self.ledger.add(float((body.get("usage") or {}).get("cost") or 0.0))
         return body["choices"][0]["message"].get("content") or ""
 
     def complete(self, conversations: list[list[dict]], max_new_tokens: int, temperature: float) -> list[str]:
