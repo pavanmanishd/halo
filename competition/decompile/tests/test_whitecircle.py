@@ -234,12 +234,15 @@ def test_the_whitecircle_command_writes_the_merged_rows(monkeypatch, tmp_path, c
     monkeypatch.setattr(
         whitecircle,
         "apply",
-        lambda rows, weight: (rows, {"scored_completions": 1, "unscored_completions": 0, "penalised_completions": 1}),
+        lambda rows, weight, scores_out=None: (
+            rows,
+            {"scored_completions": 1, "unscored_completions": 0, "penalised_completions": 1},
+        ),
     )
     rows = tmp_path / "scored.jsonl"
     rows.write_text(json.dumps(make_row("Q1", ["a"], [0.5])) + "\n")
     out = tmp_path / "final.jsonl"
-    build_grpo.cmd_whitecircle(SimpleNamespace(rows=rows, out=out, weight=0.5))
+    build_grpo.cmd_whitecircle(SimpleNamespace(rows=rows, out=out, weight=0.5, scores_out=None))
 
     written = [json.loads(line) for line in out.read_text().splitlines()]
     assert written[0]["rewards"] == [0.5]
