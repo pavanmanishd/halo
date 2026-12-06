@@ -56,4 +56,4 @@ eval seeds identical.
 
 ## Acknowledgment
 
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD: the participant fills this in -->
+- Rules read and accepted by: @pavanmanishd, 2026-12-02
