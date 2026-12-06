@@ -1,45 +1,55 @@
 # Submission
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
-
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: ft-hf
+- Model: Qwen/Qwen3-4B-Instruct-2507
+- Best-use tracks: modal
+- Team lead: @pavanmanishd
+- Branch of the public fork that holds the final code: ft-game
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+A LoRA on Qwen3-4B that writes regression tests for game patches. It reads a tile-game map and two builds of the
+rules that differ in one mechanic, and answers with the shortest key sequence that wins under exactly one build, or
+`none` when no sequence within the move limit separates them. Labels come from an exact breadth-first search over
+both builds at once, and every answer is scored by replaying it in the simulator, so no model grades another. The
+eval holds out mechanic combinations and a map topology the model never trained on. The code is in
+`competition/game/`.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+Score (mean of witness accuracy and `none` accuracy) over 3 seeds of 100 witness + 100 `none` freshly generated
+items, greedy decoding: 0.000 for the base model, 0.778 with the adapter.
+
+- score, seed 7000: 0.000 -> 0.775
+- score, seed 7001: 0.000 -> 0.750
+- score, seed 7002: 0.000 -> 0.810
+- witness accuracy, 3 seeds: 0.000 -> 0.600
+- `none` accuracy, 3 seeds: 0.000 -> 0.957
+- witness accuracy on the spiral topology, never trained: 0.000 -> 0.663
+- references: always `none` scores 0.500; random search with 128 trials scores 0.600
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python competition/game/eval.py --model Qwen/Qwen3-4B-Instruct-2507 --adapter pavanmanishd/Qwen3-4B-game-regression-tester-lora --seeds 3
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+One GPU; measured on an H100, about 10 minutes. Training:
+`python scripts/training/sft.py competition/game/configs/qwen3-4b-game-sft-lora-1gpu.yaml` (500 steps, 1,003 s on
+one H100) on the data from `generate.py` and `dataset.py`, also published as the dataset.
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+Nothing beyond Halo and the base model.
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+Witness accuracy is lowest where the changed mechanic needs several interacting objects (blocks and bridges, 0.31).
+`none` labels are certified up to each item's move limit, not globally. The simulator is small and fully specified;
+a real game needs its rules written down before this applies.
 
 ## Acknowledgment
 
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
-
-- Rules read and accepted by: @pavanmanishd, 2026-12-02
+- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD: the participant fills this in -->

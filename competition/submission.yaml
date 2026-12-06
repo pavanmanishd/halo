@@ -23,18 +23,23 @@ schema: 1
 #   optimization    opt-<model>   make Halo train that model faster or with less memory
 #   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
 # The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
-track: ""
+track: "ft-hf"
 
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: []
+partner_tracks: [modal]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Qwen3-4B writes regression tests for game patches: shortest input that tells two builds apart, 0.000 -> 0.778"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: >-
+  A LoRA on Qwen3-4B that reads a tile-game map and two builds of its rules differing in one mechanic, and answers
+  with the shortest key sequence that wins under exactly one build, or none when no sequence within the move limit
+  separates them. Replaying the answer under both builds makes it a regression test for the patch. Labels come
+  from exact breadth-first search over both builds at once, answers are scored by replay in the simulator, and the
+  eval holds out mechanic combinations and a map topology never seen in training. Code is in competition/game/.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +59,11 @@ base_commit: "e4048dd7cbbfbc71dacf58281fa0f9063675af9f"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
+  command: "python competition/game/eval.py --model Qwen/Qwen3-4B-Instruct-2507 --adapter pavanmanishd/Qwen3-4B-game-regression-tester-lora --seeds 3"       # ONE command that reproduces your result
+  config: "competition/game/configs/qwen3-4b-game-sft-lora-1gpu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  hardware: "H100"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  minutes: 10     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +73,26 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
+  metric: "score: mean of witness accuracy and none accuracy, 3 seeds of 100 witness + 100 none fresh items"        # what you measured, for example "tokens per second per GPU" or "task success"
+  unit: "fraction"
+  baseline: 0.000    # headline number WITHOUT your change (base commit, or the base model)
+  value: 0.778       # the same WITH it
+  repeats: 3     # how many times you measured each side. At least 3.
+  seed: 42
+  conditions: "greedy decoding, 96 new tokens, eval seeds 7000-7002 (held-out mechanic sets, spiral topology); training seed 42"    # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  points:
+    - {label: "score, seed 7000", baseline: 0.000, value: 0.775}
+    - {label: "score, seed 7001", baseline: 0.000, value: 0.750}
+    - {label: "score, seed 7002", baseline: 0.000, value: 0.810}
+    - {label: "witness accuracy, 3 seeds", baseline: 0.000, value: 0.600}
+    - {label: "none accuracy, 3 seeds", baseline: 0.000, value: 0.957}
+    - {label: "witness accuracy, spiral topology (never trained)", baseline: 0.000, value: 0.663}
+    - {label: "reference: always none", baseline: 0.500, value: 0.500}
+    - {label: "reference: random search, 128 trials", baseline: 0.600, value: 0.600}        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -102,15 +115,15 @@ optimization:
 # 5. Post-training tracks                                                                         (ft-* only)
 # ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: ""        # HuggingFace repo with your checkpoint or adapter. Private while you work;
+  checkpoint: "https://huggingface.co/pavanmanishd/Qwen3-4B-game-regression-tester-lora"        # HuggingFace repo with your checkpoint or adapter. Private while you work;
                         # make it public for your final submission.
-  recipe: ""            # path of the Halo config you trained with
-  command: ""           # the training command you ran. Its seed goes in result.seed.
-  dataset: ""           # where your FULL training dataset is, on HuggingFace
-  dataset_code: ""      # path of the code that generated it
+  recipe: "competition/game/configs/qwen3-4b-game-sft-lora-1gpu.yaml"            # path of the Halo config you trained with
+  command: "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/training/sft.py competition/game/configs/qwen3-4b-game-sft-lora-1gpu.yaml"           # the training command you ran. Its seed goes in result.seed.
+  dataset: "https://huggingface.co/datasets/pavanmanishd/game-regression-tests"           # where your FULL training dataset is, on HuggingFace
+  dataset_code: "competition/game/ (generate.py, dataset.py)"      # path of the code that generated it
   generated_with: []    # models that generated the data, each as "<service>: <model>"
-  eval_command: ""      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
-  eval_data: ""         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
+  eval_command: "python competition/game/eval.py --model Qwen/Qwen3-4B-Instruct-2507 --adapter pavanmanishd/Qwen3-4B-game-regression-tester-lora --seeds 3"      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
+  eval_data: "generated by the eval command from seeds 7000-7002; the same items are eval_0..2.jsonl in https://huggingface.co/datasets/pavanmanishd/game-regression-tests"         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
   post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
 
@@ -120,7 +133,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
+  used: "Modal: the CPU generation and verification checks, the base-model evaluations, and the SFT run with its 3-seed base and tuned evaluations on one H100."          # which partner platforms you used, and for what
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -158,8 +171,8 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
 artifacts: []       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+limitations: "Witness accuracy is lowest where the changed mechanic needs several interacting objects (blocks and bridges, 0.31). none labels are certified up to each item's move limit, not globally. The simulator is small and fully specified; a real game needs its rules written down before this applies."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra: {model: "Qwen/Qwen3-4B-Instruct-2507"}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
