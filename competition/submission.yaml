@@ -31,11 +31,11 @@ track: "opt-meta"
 partner_tracks: [modal]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Raw-text tokenization in forked span workers with a chunk dictionary and gigatoken bulk encode: 10.05x on Muse Spark"
+title: "A checkpointing plan, fused Glimmer norms and multi-tensor AdamW on Hopper: Muse Glimmer 30B LoRA SFT 1.30x faster per step"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: >-
-  The raw-text bake tokenized documents one dataset-map row at a time. halo/data now splits the pinned text into spans encoded by forked workers, each batch through a chunk dictionary that reuses repeated pieces and through gigatoken's numpy bulk encoder behind the existing `hf` tokenizer backend, with a fail-closed probe that checks the bulk ids against the tokenizer on every batch. The bake loads its tokenizer once per process and together with its input, reads a local parquet straight into Arrow, and packs text units inside the span workers. Ids, batch digests and the packed output are unchanged. The branch also carries two training-step changes that do not touch this row: Muse Glimmer's norms run through torch's fused kernel, and the checkpoint's RNG-state save is skipped where no forward draws a random number.
+  Muse Glimmer 30B LoRA SFT on one H200 ran every layer under full gradient checkpointing, even where the GPU had room for the activations. With HALO_GC_PLAN=1 the existing checkpointing-plan callback now also admits an unpacked corpus whose rows hold one token count, so on this row it measures the first steps and relaxes checkpointing to every n-th layer, or off, inside a predicted memory budget, and keeps full checkpointing where nothing fits (8k and longer). Muse Glimmer's RMS norms run through torch's fused kernel; AdamWBF16 takes its multi-tensor launch on Hopper and keeps its launch tables between steps; the setup heap is frozen before the first step so the collector stops walking it; and the checkpoint's RNG-state save is skipped where no forward draws a random number. Losses pass every kit check at every point. The branch also carries the shared CPU preparation work (span-worker tokenization with a chunk dictionary and gigatoken's bulk encoder), measured at 10.05x on muse-spark-open-tokenization-cpu16, and an e4m3 frozen base for LoRA linears behind HALO_FP8_FROZEN_BASE, which this block does not use.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -55,11 +55,11 @@ base_commit: "f08583f65e4bb927f0f3d61d6d16daaa01ef7824"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "python scripts/benchmarks/reference/compare.py measure muse-spark-open-tokenization-cpu16"       # ONE command that reproduces your result
-  config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"        # path of the configuration it uses, if any
+  command: "HALO_GC_PLAN=1 python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-sft-lora-1gpu --point 1024x1"       # ONE command that reproduces your result
+  config: "scripts/benchmarks/reference/configs/muse-glimmer-30b-sft-lora-1gpu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: 3     # how long the command takes on that hardware
+  hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  minutes: 2     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -69,23 +69,73 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: text-tokens per second over the whole pinned text sample, on 16 pinned CPUs
-  unit: text-tokens/s
+  metric: tokens per second per GPU, geometric mean over the reference row's points
+  unit: tokens/s/GPU
   repeats: 3
-  baseline: 2050302.6
-  value: 20594660.6
-  conditions: 'reference row muse-spark-open-tokenization-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map
-    workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
-    repeats per side, base f08583f65e4bb927f0f3d61d6d16daaa01ef7824, gain 10.0447 (+904.47%): the geometric mean of the speedups
-    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
-    repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
-    head''s warm-up launch: whole sample 69.4/25.1, 23.2. Seconds the head''s median saves in the clock and from launch to
-    exit: whole sample 44.3/44.3. The head''s warm-up launch in the clock over its measured median: whole sample 0.87. CPU
-    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.65/0.19 by process tree, -/- by cgroup.'
+  seed: 42
+  baseline: 2312.6
+  value: 3004.5
+  conditions: 'reference row muse-glimmer-30b-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
+    warm-up launch per side, 3 interleaved repeats per side, base f08583f65e4bb927f0f3d61d6d16daaa01ef7824, gain 1.2992 (+29.92%):
+    the geometric mean of the speedups of the 9 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
+    seq 32k, batch 1 does not fit on the base and head; seq 32k, largest batch that fits (1) does not fit on the base and
+    head. Checks passed on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated
+    GiB, base/head: seq 1k, batch 1 61.1/81.9; seq 1k, largest batch that fits (16) 111.8/111.8; seq 2k, batch 1 64.4/106.2;
+    seq 2k, largest batch that fits (8) 111.8/111.8; seq 4k, batch 1 71.2/112.9; seq 4k, largest batch that fits (5) 125.3/125.3;
+    seq 8k, batch 1 84.7/84.7; seq 8k, largest batch that fits (2) 111.8/111.8; seq 16k, batch 1 111.8/111.8; seq 16k, largest
+    batch that fits (1) 111.8/111.8; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch
+    to the end of step 1, base/head: seq 1k, batch 1 37.8/37.4; seq 1k, largest batch that fits (16) 43.0/42.2; seq 2k, batch
+    1 37.1/37.4; seq 2k, largest batch that fits (8) 43.0/42.6; seq 4k, batch 1 38.5/38.4; seq 4k, largest batch that fits
+    (5) 44.7/44.7; seq 8k, batch 1 40.4/39.8; seq 8k, largest batch that fits (2) 43.3/42.6; seq 16k, batch 1 43.2/42.9; seq
+    16k, largest batch that fits (1) 43.2/42.9; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds
+    from launch to the start of the measured window, base/head: seq 1k, batch 1 40.3/39.0; seq 1k, largest batch that fits
+    (16) 68.7/65.0; seq 2k, batch 1 40.8/40.0; seq 2k, largest batch that fits (8) 69.1/65.8; seq 4k, batch 1 45.3/43.9; seq
+    4k, largest batch that fits (5) 77.3/73.8; seq 8k, batch 1 53.8/51.7; seq 8k, largest batch that fits (2) 69.8/66.3; seq
+    16k, batch 1 70.1/66.9; seq 16k, largest batch that fits (1) 70.1/66.9; seq 32k, batch 1 -/-; seq 32k, largest batch that
+    fits (1) -/-. Step-1 gradient norm, the base''s median and range and the head''s median, printed and not judged: seq 1k,
+    batch 1 2.3 (2.3 to 2.3)/2.3; seq 1k, largest batch that fits (16) 1.3 (1.3 to 1.3)/1.1; seq 2k, batch 1 1.9 (1.9 to 1.9)/1.9;
+    seq 2k, largest batch that fits (8) 3.7 (3.7 to 3.7)/1.0; seq 4k, batch 1 1.2 (1.2 to 1.2)/1.2; seq 4k, largest batch
+    that fits (5) 1.2 (1.2 to 1.2)/1.1; seq 8k, batch 1 1.8 (1.8 to 1.8)/1.2; seq 8k, largest batch that fits (2) 1.2 (1.2
+    to 1.2)/1.0; seq 16k, batch 1 4.3 (4.2 to 4.3)/1.2; seq 16k, largest batch that fits (1) 4.3 (4.2 to 4.3)/1.2; seq 32k,
+    batch 1 - (- to -)/-; seq 32k, largest batch that fits (1) - (- to -)/-. The update record, printed and not judged: the
+    fewest parameters an optimizer step ran over while they held a gradient, base/head, and whether every repeat''s optimizer
+    steps matched the first base repeat''s: seq 1k, batch 1 728/728, as the first base repeat; seq 1k, largest batch that
+    fits (16) 728/728, as the first base repeat; seq 2k, batch 1 728/728, as the first base repeat; seq 2k, largest batch
+    that fits (8) 728/728, as the first base repeat; seq 4k, batch 1 728/728, as the first base repeat; seq 4k, largest batch
+    that fits (5) 728/728, as the first base repeat; seq 8k, batch 1 728/728, as the first base repeat; seq 8k, largest batch
+    that fits (2) 728/728, as the first base repeat; seq 16k, batch 1 728/728, as the first base repeat; seq 16k, largest
+    batch that fits (1) 728/728, as the first base repeat.'
   points:
-  - label: whole sample
-    baseline: 2050302.6
-    value: 20594660.6
+  - label: seq 1k, batch 1
+    baseline: 1610.7
+    value: 3420.3
+  - label: seq 1k, largest batch that fits (16)
+    baseline: 2539.9
+    value: 2873.7
+  - label: seq 2k, batch 1
+    baseline: 2168.0
+    value: 3822.5
+  - label: seq 2k, largest batch that fits (8)
+    baseline: 2502.7
+    value: 2823.5
+  - label: seq 4k, batch 1
+    baseline: 2373.9
+    value: 3232.9
+  - label: seq 4k, largest batch that fits (5)
+    baseline: 2500.3
+    value: 2819.9
+  - label: seq 8k, batch 1
+    baseline: 2409.3
+    value: 2739.1
+  - label: seq 8k, largest batch that fits (2)
+    baseline: 2460.0
+    value: 2768.4
+  - label: seq 16k, batch 1
+    baseline: 2422.6
+    value: 2720.7
+  - label: seq 16k, largest batch that fits (1)
+    baseline: 2422.6
+    value: 2720.7
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -95,12 +145,12 @@ optimization:
   # A reference row gives it (README, "Measuring an optimization").
   # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: "tokenization"
+  category: "sft-step-time"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: "HuggingFaceFW/fineweb-edu"
-  subset: "the reference row's pinned 100k-row sample"
-  dataset_reason: ""
+  dataset: "HuggingFaceH4/ultrachat_200k"
+  subset: "the reference row's pinned UltraChat sample"
+  dataset_reason: "The reference row muse-glimmer-30b-sft-lora-1gpu trains on its own pinned UltraChat data; the kit does not take another dataset."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -126,7 +176,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: "Modal: the intermediate 16-CPU A/B launches of the preparation rows while the change was built. The official block in section 3 was measured on a Hugging Face Jobs cpu-xl node with 16 CPUs."          # which partner platforms you used, and for what
+  used: "Modal: the 2-point kit A/B runs on one H200 while the plan, the AdamW launch and the e4m3 base were built (about $25), and the 16-CPU preparation runs. The official block in section 3 was measured on a Hugging Face Jobs h200 node."          # which partner platforms you used, and for what
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -163,9 +213,9 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: "The same preparation code is submitted for the CPU rows of several tracks; each submission is measured on its own row."           # free form: anything else the judges should know
-limitations: "Measured on 16 pinned CPUs with a cold launch per repeat; the speedup is the bake's, so a GPU step does not change. gigatoken is an optional extra: without it the chunk-dictionary path still runs, slower. Absolute rates depend on the CPU; the official block came from a Hugging Face cpu-xl node."     # free form: where it does not help, what it costs, what you did not test
+notes: "HALO_GC_PLAN=1 must be set for every launch of this row, as in run.command: without it the head trains fully checkpointed like the base. The same CPU preparation code is in the CPU entries of other tracks. 32k does not fit on the base or the head on one H200."           # free form: anything else the judges should know
+limitations: "The plan only relaxes checkpointing where memory allows: from 8k tokens up, and at every largest-batch point, it keeps full checkpointing and the gain is the norm, optimizer and heap changes alone (1.12-1.14x). The plan predicts its peak from the first steps, and at 4k batch 1 it ran at 112.9 of a 141 GiB GPU. Step-1 gradient norms differ from the base at some points (printed by the kit, not judged); losses pass every check. Measured on H200 only."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {model: "unsloth/Muse-Spark-Open-816B-A42B", reference_row: "muse-spark-open-tokenization-cpu16"}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra: {model: "meta-models/Muse-Glimmer-30B", reference_row: "muse-glimmer-30b-sft-lora-1gpu"}
