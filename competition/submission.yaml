@@ -31,11 +31,11 @@ track: "opt-meta"
 partner_tracks: [modal]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "A checkpointing plan, fused Glimmer norms and multi-tensor AdamW on Hopper: Muse Glimmer 30B LoRA SFT 1.30x faster per step"
+title: "A checkpointing plan, an e4m3 frozen LoRA base and fused Glimmer norms: Muse Glimmer 30B LoRA SFT 1.59x faster per step"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: >-
-  Muse Glimmer 30B LoRA SFT on one H200 ran every layer under full gradient checkpointing, even where the GPU had room for the activations. With HALO_GC_PLAN=1 the existing checkpointing-plan callback now also admits an unpacked corpus whose rows hold one token count, so on this row it measures the first steps and relaxes checkpointing to every n-th layer, or off, inside a predicted memory budget, and keeps full checkpointing where nothing fits (8k and longer). Muse Glimmer's RMS norms run through torch's fused kernel; AdamWBF16 takes its multi-tensor launch on Hopper and keeps its launch tables between steps; the setup heap is frozen before the first step so the collector stops walking it; and the checkpoint's RNG-state save is skipped where no forward draws a random number. Losses pass every kit check at every point. The branch also carries the shared CPU preparation work (span-worker tokenization with a chunk dictionary and gigatoken's bulk encoder), measured at 10.05x on muse-spark-open-tokenization-cpu16, and an e4m3 frozen base for LoRA linears behind HALO_FP8_FROZEN_BASE, which this block does not use.
+  Muse Glimmer 30B LoRA SFT on one H200 ran every layer under full gradient checkpointing and every frozen base linear in bf16. With HALO_FP8_FROZEN_BASE=1 the frozen base weight of each LoRA linear is stored in e4m3 with row-wise scales and multiplied through torch's scaled matmul in the forward and the input gradient, its input quantized per row by one Triton kernel; the LoRA adapters, their gradients and the optimizer stay in bf16, and linears too narrow to pay (6656x256) and micro-batches under 2,048 tokens stay in bf16. With HALO_GC_PLAN=1 the existing checkpointing-plan callback also admits an unpacked corpus whose rows hold one token count, so on this row it measures the first steps and relaxes checkpointing inside a predicted memory budget at 1k and 2k tokens. Muse Glimmer's RMS norms run through torch's fused kernel; AdamWBF16 takes its multi-tensor launch on Hopper and keeps its launch tables; the setup heap is frozen before the first step; and the checkpoint's RNG-state save is skipped where no forward draws a random number. Losses pass every kit check at every point. The branch also carries the shared CPU preparation work (span-worker tokenization with a chunk dictionary and gigatoken's bulk encoder), measured at 10.05x on muse-spark-open-tokenization-cpu16.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -55,7 +55,7 @@ base_commit: "f08583f65e4bb927f0f3d61d6d16daaa01ef7824"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "HALO_GC_PLAN=1 python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-sft-lora-1gpu --point 1024x1"       # ONE command that reproduces your result
+  command: "HALO_GC_PLAN=1 HALO_FP8_FROZEN_BASE=1 python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-sft-lora-1gpu --point 4096x1"       # ONE command that reproduces your result
   config: "scripts/benchmarks/reference/configs/muse-glimmer-30b-sft-lora-1gpu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
@@ -73,30 +73,30 @@ result:
   unit: tokens/s/GPU
   repeats: 3
   seed: 42
-  baseline: 2312.6
-  value: 3004.5
+  baseline: 2312.8
+  value: 3682.3
   conditions: 'reference row muse-glimmer-30b-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
-    warm-up launch per side, 3 interleaved repeats per side, base f08583f65e4bb927f0f3d61d6d16daaa01ef7824, gain 1.2992 (+29.92%):
+    warm-up launch per side, 3 interleaved repeats per side, base f08583f65e4bb927f0f3d61d6d16daaa01ef7824, gain 1.5922 (+59.22%):
     the geometric mean of the speedups of the 9 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
     seq 32k, batch 1 does not fit on the base and head; seq 32k, largest batch that fits (1) does not fit on the base and
     head. Checks passed on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated
     GiB, base/head: seq 1k, batch 1 61.1/81.9; seq 1k, largest batch that fits (16) 111.8/111.8; seq 2k, batch 1 64.4/106.2;
-    seq 2k, largest batch that fits (8) 111.8/111.8; seq 4k, batch 1 71.2/112.9; seq 4k, largest batch that fits (5) 125.3/125.3;
-    seq 8k, batch 1 84.7/84.7; seq 8k, largest batch that fits (2) 111.8/111.8; seq 16k, batch 1 111.8/111.8; seq 16k, largest
+    seq 2k, largest batch that fits (8) 111.8/111.8; seq 4k, batch 1 71.2/71.2; seq 4k, largest batch that fits (5) 125.3/125.4;
+    seq 8k, batch 1 84.7/84.8; seq 8k, largest batch that fits (2) 111.8/111.8; seq 16k, batch 1 111.8/111.8; seq 16k, largest
     batch that fits (1) 111.8/111.8; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch
-    to the end of step 1, base/head: seq 1k, batch 1 37.8/37.4; seq 1k, largest batch that fits (16) 43.0/42.2; seq 2k, batch
-    1 37.1/37.4; seq 2k, largest batch that fits (8) 43.0/42.6; seq 4k, batch 1 38.5/38.4; seq 4k, largest batch that fits
-    (5) 44.7/44.7; seq 8k, batch 1 40.4/39.8; seq 8k, largest batch that fits (2) 43.3/42.6; seq 16k, batch 1 43.2/42.9; seq
-    16k, largest batch that fits (1) 43.2/42.9; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds
-    from launch to the start of the measured window, base/head: seq 1k, batch 1 40.3/39.0; seq 1k, largest batch that fits
-    (16) 68.7/65.0; seq 2k, batch 1 40.8/40.0; seq 2k, largest batch that fits (8) 69.1/65.8; seq 4k, batch 1 45.3/43.9; seq
-    4k, largest batch that fits (5) 77.3/73.8; seq 8k, batch 1 53.8/51.7; seq 8k, largest batch that fits (2) 69.8/66.3; seq
-    16k, batch 1 70.1/66.9; seq 16k, largest batch that fits (1) 70.1/66.9; seq 32k, batch 1 -/-; seq 32k, largest batch that
+    to the end of step 1, base/head: seq 1k, batch 1 36.9/37.5; seq 1k, largest batch that fits (16) 44.3/43.5; seq 2k, batch
+    1 38.9/39.7; seq 2k, largest batch that fits (8) 43.5/42.6; seq 4k, batch 1 38.9/39.3; seq 4k, largest batch that fits
+    (5) 46.3/44.3; seq 8k, batch 1 40.6/40.9; seq 8k, largest batch that fits (2) 44.0/43.1; seq 16k, batch 1 43.4/42.5; seq
+    16k, largest batch that fits (1) 43.4/42.5; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds
+    from launch to the start of the measured window, base/head: seq 1k, batch 1 39.3/39.2; seq 1k, largest batch that fits
+    (16) 70.1/61.0; seq 2k, batch 1 42.6/42.1; seq 2k, largest batch that fits (8) 69.4/60.4; seq 4k, batch 1 45.7/44.1; seq
+    4k, largest batch that fits (5) 78.9/66.8; seq 8k, batch 1 53.9/50.3; seq 8k, largest batch that fits (2) 70.6/61.5; seq
+    16k, batch 1 70.4/61.4; seq 16k, largest batch that fits (1) 70.4/61.4; seq 32k, batch 1 -/-; seq 32k, largest batch that
     fits (1) -/-. Step-1 gradient norm, the base''s median and range and the head''s median, printed and not judged: seq 1k,
     batch 1 2.3 (2.3 to 2.3)/2.3; seq 1k, largest batch that fits (16) 1.3 (1.3 to 1.3)/1.1; seq 2k, batch 1 1.9 (1.9 to 1.9)/1.9;
-    seq 2k, largest batch that fits (8) 3.7 (3.7 to 3.7)/1.0; seq 4k, batch 1 1.2 (1.2 to 1.2)/1.2; seq 4k, largest batch
-    that fits (5) 1.2 (1.2 to 1.2)/1.1; seq 8k, batch 1 1.8 (1.8 to 1.8)/1.2; seq 8k, largest batch that fits (2) 1.2 (1.2
-    to 1.2)/1.0; seq 16k, batch 1 4.3 (4.2 to 4.3)/1.2; seq 16k, largest batch that fits (1) 4.3 (4.2 to 4.3)/1.2; seq 32k,
+    seq 2k, largest batch that fits (8) 3.7 (3.6 to 3.7)/1.0; seq 4k, batch 1 1.2 (1.2 to 1.2)/1.2; seq 4k, largest batch
+    that fits (5) 1.2 (1.2 to 1.2)/1.0; seq 8k, batch 1 1.8 (1.7 to 1.8)/0.9; seq 8k, largest batch that fits (2) 1.2 (1.2
+    to 1.2)/0.9; seq 16k, batch 1 4.3 (4.2 to 4.3)/1.0; seq 16k, largest batch that fits (1) 4.3 (4.2 to 4.3)/1.0; seq 32k,
     batch 1 - (- to -)/-; seq 32k, largest batch that fits (1) - (- to -)/-. The update record, printed and not judged: the
     fewest parameters an optimizer step ran over while they held a gradient, base/head, and whether every repeat''s optimizer
     steps matched the first base repeat''s: seq 1k, batch 1 728/728, as the first base repeat; seq 1k, largest batch that
@@ -107,35 +107,35 @@ result:
     batch that fits (1) 728/728, as the first base repeat.'
   points:
   - label: seq 1k, batch 1
-    baseline: 1610.7
-    value: 3420.3
+    baseline: 1645.7
+    value: 3459.9
   - label: seq 1k, largest batch that fits (16)
-    baseline: 2539.9
-    value: 2873.7
+    baseline: 2538.3
+    value: 3738.9
   - label: seq 2k, batch 1
-    baseline: 2168.0
-    value: 3822.5
+    baseline: 2130.8
+    value: 4700.6
   - label: seq 2k, largest batch that fits (8)
-    baseline: 2502.7
-    value: 2823.5
+    baseline: 2514.7
+    value: 3691.7
   - label: seq 4k, batch 1
-    baseline: 2373.9
-    value: 3232.9
+    baseline: 2355.2
+    value: 3487.5
   - label: seq 4k, largest batch that fits (5)
-    baseline: 2500.3
-    value: 2819.9
+    baseline: 2495.0
+    value: 3642.9
   - label: seq 8k, batch 1
-    baseline: 2409.3
-    value: 2739.1
+    baseline: 2417.8
+    value: 3522.6
   - label: seq 8k, largest batch that fits (2)
-    baseline: 2460.0
-    value: 2768.4
+    baseline: 2458.5
+    value: 3568.5
   - label: seq 16k, batch 1
-    baseline: 2422.6
-    value: 2720.7
+    baseline: 2421.2
+    value: 3472.4
   - label: seq 16k, largest batch that fits (1)
-    baseline: 2422.6
-    value: 2720.7
+    baseline: 2421.2
+    value: 3472.4
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -213,8 +213,8 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: "HALO_GC_PLAN=1 must be set for every launch of this row, as in run.command: without it the head trains fully checkpointed like the base. The same CPU preparation code is in the CPU entries of other tracks. 32k does not fit on the base or the head on one H200."           # free form: anything else the judges should know
-limitations: "The plan only relaxes checkpointing where memory allows: from 8k tokens up, and at every largest-batch point, it keeps full checkpointing and the gain is the norm, optimizer and heap changes alone (1.12-1.14x). The plan predicts its peak from the first steps, and at 4k batch 1 it ran at 112.9 of a 141 GiB GPU. Step-1 gradient norms differ from the base at some points (printed by the kit, not judged); losses pass every check. Measured on H200 only."     # free form: where it does not help, what it costs, what you did not test
+notes: "HALO_GC_PLAN=1 and HALO_FP8_FROZEN_BASE=1 must reach every launch of this row, as in run.command: without them the head trains fully checkpointed and in bf16 like the base. Not bit-identical to the base: the frozen base matmuls run in e4m3 from 2,048 tokens per micro-batch, so losses differ slightly (step-1 loss within 0.2% of the base at every point) and step-1 gradient norms differ more; every kit loss check passes. The same CPU preparation code is in the CPU entries of other tracks. 32k fits on neither side on one H200."           # free form: anything else the judges should know
+limitations: "The e4m3 path was tested on Hopper (H200) only and runs only on frozen LoRA bases; under 2,048 tokens per micro-batch it stays off because per-row quantization costs more than the GEMM saves. The checkpointing plan relaxes only where memory allows (1k and 2k here); from 4k up the gain is the e4m3 base, norms, optimizer and heap changes (1.43-1.48x). The plan predicts its peak from the first steps. Measured on H200 only."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
