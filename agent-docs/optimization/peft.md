@@ -314,6 +314,26 @@ the native expert adapters trainable again (`apply_expert_lora_trainability`) an
 an active adapter that trains holds, less the weights its variant keeps frozen, through PEFT's own `set_requires_grad`
 (`apply_cp_adapter_trainability`).
 
+## A packed adapter group
+
+`HALO_PACKED_LORA=1` runs the adapter half of the projections one module feeds the same rows as one GEMM
+(`halo/models/peft_packed.py`). PEFT applies each adapter's `lora_A` on its own, so an attention block launches three
+GEMMs and draws three dropout masks over one normed hidden state, and an MLP's gate and up halves two of each. The group's
+`lora_A` weights are concatenated into one `[Σr, in]` matrix at forward time, the input is masked once for the group, and
+each member takes its own `[rows, r]` columns and applies its own `lora_B` and scaling through one scaled `addmm`.
+
+One mask shared by the group and a mask of its own per adapter have the same marginal distribution on the same tensor,
+which is the only sense in which the dropout stays PEFT's: two adapters seeded alike no longer see the same pattern as
+they would apart. The parameters are untouched — `lora_A`/`lora_B` stay the per-module tensors PEFT saves, loads and
+hands the optimizer, so a run's state, its saved adapter and its step are the same on either path — and the packing is
+keyed on the input tensor the members are called with, so a member called on another input recomputes the group's GEMM
+rather than reading a stale one.
+
+A group stays on PEFT's own forward, logged once with its reason, when an adapter is merged or disabled, when a variant
+or a mixed batch of adapter names is in play, when `lora_B` carries a bias, when a weight is not a plain tensor (a
+TP-sharded DTensor), or when the members' dtypes or dropout rates differ. The frozen base may be either the plain
+`nn.Linear` or the [e4m3 copy](#an-e4m3-frozen-base) of it, which is what keeps the two flags composable.
+
 ## Measured cost
 
 Both tables measured on the Blackwell image, Halo 1.1.0 or earlier.

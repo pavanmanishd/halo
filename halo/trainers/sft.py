@@ -28,6 +28,7 @@ from halo.models.moe.balancing import expert_load_token_weights
 from halo.models.moe.config_fields import require_router_aux_loss_coef
 from halo.models.mtp.acceptance import MTP_ACCEPTANCE_GREEDY, MTP_ACCEPTANCE_TV, MTP_SCORED_POSITIONS, MTP_TOP1
 from halo.models.mtp.head import find_mtp_head
+from halo.models.peft_packed import install_packed_lora
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
@@ -158,6 +159,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         self._configure_distributed_modes()
         # TRL built the adapter here, so the frozen base it left in place is what the swap reads.
         swap_frozen_base_linears(self.model, training_config=self.args)
+        install_packed_lora(self.model)
         self._supervised_head_loss = self._install_supervised_head_loss()
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
