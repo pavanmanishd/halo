@@ -250,7 +250,7 @@ def _gated_delta_model() -> torch.nn.Module:
 )
 def test_load_names_the_torch_backward_once_per_run_on_rank_0(monkeypatch, caplog, refused, gated_delta, main, warns):
     monkeypatch.setattr(finalization, "is_global_main_process", lambda: main)
-    monkeypatch.setattr(finalization, "uses_torch_gated_backward", lambda: refused)
+    monkeypatch.setattr(gated_delta_backward, "uses_torch_gated_backward", lambda: refused)
     monkeypatch.setattr(finalization, "_warned_torch_gated_backward", set())
     monkeypatch.setattr(fla_backends, "_DISPATCH_DISABLED", False)
     model = _gated_delta_model() if gated_delta else torch.nn.Linear(2, 2)
@@ -266,7 +266,7 @@ def test_load_names_the_torch_backward_once_per_run_on_rank_0(monkeypatch, caplo
 
 def test_load_says_the_backward_will_raise_when_flas_dispatch_is_disabled(monkeypatch, caplog):
     monkeypatch.setattr(finalization, "is_global_main_process", lambda: True)
-    monkeypatch.setattr(finalization, "uses_torch_gated_backward", lambda: True)
+    monkeypatch.setattr(gated_delta_backward, "uses_torch_gated_backward", lambda: True)
     monkeypatch.setattr(finalization, "_warned_torch_gated_backward", set())
     monkeypatch.setattr(fla_backends, "_DISPATCH_DISABLED", True)
     with caplog.at_level(logging.WARNING, logger=finalization.__name__):

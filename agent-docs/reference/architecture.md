@@ -118,6 +118,22 @@ L10 entrypoints
 `reading`, `model_card`); the rest of `halo/checkpoint/` outside `parallel/`, `tools/` included, is
 `checkpoint.model_aware`.
 
+## Start-up imports
+
+A training script's module import runs on every launch, so it binds only what a run needs before it parses
+its args: the configs, the load-time plan and the trainer. Whatever a run reaches later is imported by the
+function that reads it, with `# noqa: PLC0415` and the run path it serves: a reporting backend's SDK
+(`clearml`, `wandb` in `halo/callbacks/generate_examples.py`), a linear-attention kernel library (`fla`, in
+`halo/kernels/fla_launch.py`, `halo/model_loading/finalization.py` and
+`halo/model_loading/liger/fused_modules.py`), a quantized reread's converter (`bitsandbytes` in
+`halo/model_loading/lazy_safetensors/conversion_selection.py`), an optional tokenizer extra (`gigatoken`,
+`awkward` in `halo/model_loading/tokenizer_backend.py`) or an S3 client (`s3fs` in
+`halo/data/sources/s3_dataset_store.py`).
+`tests/cpu/conventions/test_entrypoint_startup_imports.py` imports `scripts/training/sft.py` and
+`scripts/training/grpo/offline.py` in a subprocess and fails on any of them that third-party imports do not bind first:
+the context-parallel family map binds `fla` through Qwen3.5's modeling file, and TRL's vLLM generation module binds
+`bitsandbytes` under offline GRPO.
+
 ## Trainers
 
 Every distributed trainer uses multiple inheritance: a base trainer (`trl.SFTTrainer`,

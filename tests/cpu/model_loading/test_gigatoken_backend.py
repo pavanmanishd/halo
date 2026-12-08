@@ -218,7 +218,7 @@ class _FakeGigatoken:
 
 def test_a_faithful_backend_is_accepted_without_the_package(monkeypatch):
     """Anti-vacuity: a verifier rejecting everything could not pass both tests."""
-    monkeypatch.setattr(tb, "gigatoken", _FakeGigatoken())
+    monkeypatch.setattr(tb, "find_gigatoken", lambda: _FakeGigatoken())
     tokenizer = load_cached_tokenizer(MODEL_NAME)
     resolved = tb.resolve_tokenizer_backend(tokenizer, "gigatoken")
     assert type(resolved) is tb.GigatokenTokenizerProxy
@@ -227,7 +227,9 @@ def test_a_faithful_backend_is_accepted_without_the_package(monkeypatch):
 def test_a_backend_that_diverges_only_under_truncation_is_rejected(monkeypatch):
     """One token off at the ``max_length`` boundary silently shifts every label in a packed dataset."""
     monkeypatch.setattr(
-        tb, "gigatoken", _FakeGigatoken(corrupt=lambda ids, kw: ids[:-1] if kw.get("truncation") and ids else ids)
+        tb,
+        "find_gigatoken",
+        lambda: _FakeGigatoken(corrupt=lambda ids, kw: ids[:-1] if kw.get("truncation") and ids else ids),
     )
     tokenizer = load_cached_tokenizer(MODEL_NAME)
     with pytest.raises(ValueError, match="diverges"):
@@ -238,8 +240,8 @@ def test_a_backend_that_diverges_on_special_tokens_is_rejected(monkeypatch):
     """Mishandled BOS/EOS shifts every sequence by one token."""
     monkeypatch.setattr(
         tb,
-        "gigatoken",
-        _FakeGigatoken(corrupt=lambda ids, kw: ([0] + ids) if kw.get("add_special_tokens") else ids),
+        "find_gigatoken",
+        lambda: _FakeGigatoken(corrupt=lambda ids, kw: ([0] + ids) if kw.get("add_special_tokens") else ids),
     )
     tokenizer = load_cached_tokenizer(MODEL_NAME)
     with pytest.raises(ValueError, match="diverges"):
@@ -288,7 +290,7 @@ def test_the_encoder_reads_the_tokenizer_file_when_the_directory_holds_one(monke
     written = tmp_path / "tokenizer.json"
     written.write_text("{}")
     recorder = _RecordingGigatoken()
-    monkeypatch.setattr(tb, "gigatoken", recorder)
+    monkeypatch.setattr(tb, "find_gigatoken", lambda: recorder)
     tokenizer = _TokenizerDirectoryStub(tmp_path)
 
     assert gigatoken_text.tokenizer_file(tokenizer.name_or_path) == str(written)
@@ -301,7 +303,7 @@ def test_a_source_that_names_no_tokenizer_file_leaves_the_encoder_on_the_tokeniz
     """A Hub id, or a directory holding only a sentencepiece model, is serialized from the tokenizer instead."""
     assert gigatoken_text.tokenizer_file(name_or_path) is None
     recorder = _RecordingGigatoken()
-    monkeypatch.setattr(tb, "gigatoken", recorder)
+    monkeypatch.setattr(tb, "find_gigatoken", lambda: recorder)
     tokenizer = _TokenizerDirectoryStub(name_or_path)
 
     assert gigatoken_text.TextTokenizerBuilder(tokenizer).resolve() is tokenizer
@@ -329,7 +331,7 @@ def test_one_builder_is_started_per_tokenizer_and_kept(monkeypatch, tmp_path):
 
 def test_a_tokenizer_the_bulk_encoder_cannot_load_keeps_the_hf_path(monkeypatch, caplog):
     """An accelerator that cannot load the tokenizer is skipped, not fatal."""
-    monkeypatch.setattr(tb, "gigatoken", _FakeGigatoken(load_error=ValueError("unsupported tokenizer")))
+    monkeypatch.setattr(tb, "find_gigatoken", lambda: _FakeGigatoken(load_error=ValueError("unsupported tokenizer")))
     tokenizer = load_cached_tokenizer(MODEL_NAME)
     with caplog.at_level(logging.WARNING, logger=gigatoken_text.__name__):
         assert gigatoken_text.TextTokenizerBuilder(tokenizer).resolve() is tokenizer
@@ -339,7 +341,7 @@ def test_a_tokenizer_the_bulk_encoder_cannot_load_keeps_the_hf_path(monkeypatch,
 def test_a_bulk_encoder_that_diverges_on_the_startup_probes_keeps_the_hf_path(monkeypatch, caplog):
     """The startup probe runs the encoder a bake will use, so a Rust encoder that shifts one id never becomes the
     tokenizer's batch encoder."""
-    monkeypatch.setattr(tb, "gigatoken", _FakeGigatoken(bulk_corrupt=lambda ids: ids[:-1]))
+    monkeypatch.setattr(tb, "find_gigatoken", lambda: _FakeGigatoken(bulk_corrupt=lambda ids: ids[:-1]))
     tokenizer = load_cached_tokenizer(MODEL_NAME)
     with caplog.at_level(logging.WARNING, logger=gigatoken_text.__name__):
         assert gigatoken_text.TextTokenizerBuilder(tokenizer).resolve() is tokenizer
