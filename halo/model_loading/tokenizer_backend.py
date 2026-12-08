@@ -14,12 +14,6 @@ import numpy as np
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizer
 
-try:
-    import awkward as ak
-    import gigatoken
-except ImportError:
-    ak = gigatoken = None
-
 logger = logging.getLogger(__name__)
 
 TokenizerBackend = Literal["hf", "gigatoken"]
@@ -39,6 +33,15 @@ _TRUNCATION_PROBE_LENGTH = 4
 _BULK_EQUIVALENCE_PROBES = 8
 # An accelerator that cannot load the tokenizer or diverges from it is skipped, not fatal: the bake can do without it.
 GIGATOKEN_FALLBACK_ERRORS = (ValueError, TypeError, RuntimeError, OSError)
+
+
+def find_gigatoken() -> Any:
+    """The gigatoken package, or ``None`` where the optional extra is not installed."""
+    try:
+        import gigatoken  # noqa: PLC0415 — optional extra behind tokenizer_backend="gigatoken"
+    except ImportError:
+        return None
+    return gigatoken
 
 
 def _wrapped_tokenizer(tokenizer: PreTrainedTokenizer) -> PreTrainedTokenizer:
@@ -92,7 +95,7 @@ class GigatokenTokenizerProxy:
     Both Rust handles are dropped on pickling and rebuilt lazily in map workers."""
 
     def __init__(self, tokenizer: PreTrainedTokenizer, bulk: Any = None) -> None:
-        if gigatoken is None:
+        if find_gigatoken() is None:
             raise ImportError(
                 "tokenizer_backend='gigatoken' requires the gigatoken package. "
                 "Install the extra: uv pip install 'halo[gigatoken]'."
@@ -117,6 +120,8 @@ class GigatokenTokenizerProxy:
             return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int32)
         try:
             bulk = self.resolve_bulk_encoder()
+            import awkward as ak  # noqa: PLC0415 — only a gigatoken batch arrives as an awkward array
+
             # Sequential: a forked span worker inherits this handle, and the parent's rayon pool has no threads there.
             rows = bulk.encode_batch(list(texts), parallel=False)
             lengths = np.asarray(ak.to_numpy(ak.num(rows)), dtype=np.int64)
@@ -156,6 +161,7 @@ class GigatokenTokenizerProxy:
     def resolve_bulk_encoder(self) -> Any:
         """The Rust encoder, built on first use."""
         if self._bulk is None:
+            gigatoken = find_gigatoken()
             object.__setattr__(self, "_bulk", gigatoken.Tokenizer(self._wrapped))
         return self._bulk
 

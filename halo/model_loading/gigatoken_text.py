@@ -45,7 +45,7 @@ class TextTokenizerBuilder:
         self._bulk: Any = None
         self._error: BaseException | None = None
         self._thread: threading.Thread | None = None
-        if tokenizer_backend.gigatoken is None or getattr(tokenizer, "backend_tokenizer", None) is None:
+        if tokenizer_backend.find_gigatoken() is None or getattr(tokenizer, "backend_tokenizer", None) is None:
             return
         if type(tokenizer) is GigatokenTokenizerProxy:
             # A user-selected proxy carries the handle its own verification built: probe it here, once per process,
@@ -60,7 +60,7 @@ class TextTokenizerBuilder:
 
     def _load(self) -> None:
         try:
-            self._bulk = tokenizer_backend.gigatoken.Tokenizer(self._source or self._tokenizer)
+            self._bulk = tokenizer_backend.find_gigatoken().Tokenizer(self._source or self._tokenizer)
         except Exception as exc:  # the loader raises a bare Exception for a custom Python component
             self._error = exc
 
