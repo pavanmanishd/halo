@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable
+from types import MethodType
 
 import torch
 import torch.nn as nn
@@ -15,14 +16,23 @@ from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unp
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
+from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
+from halo.models.moe.config_fields import resolve_active_router_aux_loss_coef
 from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
+
+SUPERVISED_HEAD_LOSS_ENV = "HALO_SUPERVISED_HEAD_LOSS"
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
+
+
+def supervised_head_loss_enabled() -> bool:
+    """``HALO_SUPERVISED_HEAD_LOSS``, read where the trainer installs the loss."""
+    return env_flag(SUPERVISED_HEAD_LOSS_ENV)
 
 
 @functools.lru_cache(maxsize=1)
@@ -92,15 +102,22 @@ def patch_loss_utils_cross_entropy() -> None:
     loss_utils.nn = _LOSS_UTILS_NN
 
 
-def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_labels: bool) -> tuple[bool, HeadTransform]:
+def _resolve_fused_scoring(
+    model: nn.Module, skip_logits: bool | None, has_labels: bool, *, head_transform_applied: bool = False
+) -> tuple[bool, HeadTransform]:
     """Whether a forward scores through the fused loss (unset, a training forward with labels does), and the family's
-    head transform; checked before the backbone runs."""
+    head transform; checked before the backbone runs. ``head_transform_applied`` says the fused loss carries the
+    transform itself, as scoring the supervised positions through :func:`fused_head_ce_sum` does."""
     if skip_logits and not has_labels:
         raise ValueError("skip_logits is True, but labels and shift_labels are None")
     if skip_logits is None:
         skip_logits = model.training and has_labels
     transform = resolve_head_transform_spec(type(model)).transform(model.config)
-    if skip_logits and (transform.softcap is not None or transform.vocab_size is not None):
+    if (
+        skip_logits
+        and not head_transform_applied
+        and (transform.softcap is not None or transform.vocab_size is not None)
+    ):
         raise ValueError(
             f"Liger fused_linear_cross_entropy cannot reproduce the head of {type(model).__name__} "
             f"({transform}): the fused loss contracts the hidden states with lm_head.weight directly, "
@@ -157,12 +174,48 @@ def _fused_causal_lm_loss(
     return loss, token_accuracy
 
 
-def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool = False) -> Callable:
+def _supervised_head_loss(
+    model: nn.Module,
+    transform: HeadTransform,
+    hidden_states: torch.Tensor,
+    labels: torch.Tensor | None,
+    shift_labels: torch.Tensor | None,
+    normalizer: torch.Tensor | int | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The fused cross-entropy of the positions whose shifted label is not ignored, averaged over them (or divided by
+    ``normalizer`` where the trainer states one), and the fraction of them the head predicts. Only those rows reach the
+    head, so an SFT batch that trains on the completions scores a fifth of the plane a full-logits loss builds."""
+    if shift_labels is None:
+        if hidden_states.size(1) != labels.size(1):
+            raise ValueError(
+                f"The supervised head loss scores hidden positions against shifted labels of equal length, got "
+                f"{hidden_states.size(1)} hidden and {labels.size(1)} label positions. A forward that keeps fewer "
+                f"logits than its labels cannot take this path; use logits_to_keep=0."
+            )
+        targets, scored = labels[:, 1:], hidden_states[:, :-1]
+    else:
+        targets, scored = shift_labels, hidden_states
+    rows = scored.reshape(-1, scored.size(-1))
+    targets = targets.reshape(-1)
+    keep = targets != LABEL_IGNORE_INDEX
+    rows, targets = rows[keep], targets[keep]
+    if targets.numel() == 0:
+        return rows.sum(), rows.new_zeros((), dtype=torch.float32)
+    total, predicted = fused_head_ce_sum(model.get_output_embeddings(), transform, rows, targets)
+    denominator = targets.numel() if normalizer is None else normalizer
+    return total / denominator, (predicted == targets).to(torch.float32).mean()
+
+
+def build_lce_forward(
+    router_aux_loss_in_head: bool = False, fp32_logits: bool = False, supervised_head: bool = False
+) -> Callable:
     """A fused-loss ``forward`` applying the family's head transform. A logit scale folds onto the hidden states
     (``(s·h) @ Wᵀ == s·(h @ Wᵀ)``), bit-exact in bf16 for power-of-two scales; a softcap or vocabulary cut is refused.
     ``router_aux_loss_in_head`` refuses ``output_router_logits``, since nothing would add that term to the
-    objective. ``fp32_logits`` casts the logits of a forward that returns them, as the family's own head does. The
-    backbone takes and returns the cache under the name its forward declares, since remote code keeps the legacy one."""
+    objective. ``fp32_logits`` casts the logits of a forward that returns them, as the family's own head does.
+    ``supervised_head`` scores the positions whose shifted label is kept through :func:`fused_head_ce_sum`, softcap
+    and all, and builds no logits. The backbone takes and returns the cache under the name its forward declares,
+    since remote code keeps the legacy one."""
 
     @takes_legacy_cache_names
     def lce_forward(
@@ -183,9 +236,23 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         # report that a family whose head lacks it honors the flag, moving its router balancing off `bias_update`.
         explicit_router_logits = kwargs.pop("output_router_logits", None)
         skip_logits, transform = _resolve_fused_scoring(
-            self, skip_logits, labels is not None or shift_labels is not None
+            self,
+            skip_logits,
+            labels is not None or shift_labels is not None,
+            head_transform_applied=supervised_head,
         )
         router_logits_flag = _resolve_router_logits_flag(self, explicit_router_logits, router_aux_loss_in_head)
+        if supervised_head and kwargs.get("use_token_scaling"):
+            raise ValueError(
+                "The supervised head loss does not implement DFT token scaling; set loss_type to nll to score the "
+                "supervised positions through the fused head."
+            )
+        if supervised_head and router_logits_flag and resolve_active_router_aux_loss_coef(self) > 0:
+            raise ValueError(
+                f"The supervised head loss replaces the labels forward that adds {type(self).__name__}'s router "
+                f"auxiliary loss, so the objective would drop that term. Use moe_balancing: bias_update, set "
+                f"router_aux_loss_coef: 0, or unset {SUPERVISED_HEAD_LOSS_ENV}."
+            )
         if router_logits_flag is not None:
             kwargs["output_router_logits"] = router_logits_flag
 
@@ -204,9 +271,14 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         kept_hidden_states = outputs.last_hidden_state[:, slice_indices, :]
         logits = loss = token_accuracy = None
         if skip_logits:
-            loss, token_accuracy = _fused_causal_lm_loss(
-                self, transform, kept_hidden_states, labels, shift_labels, kwargs
-            )
+            if supervised_head:
+                loss, token_accuracy = _supervised_head_loss(
+                    self, transform, kept_hidden_states, labels, shift_labels, kwargs.get("num_items_in_batch")
+                )
+            else:
+                loss, token_accuracy = _fused_causal_lm_loss(
+                    self, transform, kept_hidden_states, labels, shift_labels, kwargs
+                )
         else:
             logits = transform.project(self.lm_head, kept_hidden_states)
             if fp32_logits:
@@ -268,9 +340,8 @@ def fused_head_ce_sum(
     return result.loss, result.predicted_tokens
 
 
-def fused_head_loss(model: nn.Module) -> Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
-    """:func:`fused_head_ce_sum` bound to ``model``'s head. Raises :class:`FusedHeadLossUnavailable` on a PEFT tuner or
-    a low-precision module on the output embedding, an unverifiable head path, or a logit scale over a biased head."""
+def _verified_fused_head(model: nn.Module) -> tuple[nn.Module, nn.Linear, HeadTransform]:
+    """``(base model, output embedding, head transform)`` when the fused loss reproduces the head path."""
     base = base_transformers_model(model)
     head = base.get_output_embeddings()
     if not isinstance(head, nn.Linear) or type(head).forward is not nn.Linear.forward:
@@ -289,7 +360,30 @@ def fused_head_loss(model: nn.Module) -> Callable[[torch.Tensor, torch.Tensor], 
         raise FusedHeadLossUnavailable(
             f"{type(base).__name__}'s logit scale multiplies a biased head, so it cannot fold onto the hidden states"
         )
+    return base, head, transform
+
+
+def fused_head_loss(model: nn.Module) -> Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
+    """:func:`fused_head_ce_sum` bound to ``model``'s head. Raises :class:`FusedHeadLossUnavailable` on a PEFT tuner or
+    a low-precision module on the output embedding, an unverifiable head path, or a logit scale over a biased head."""
+    _, head, transform = _verified_fused_head(model)
     return functools.partial(fused_head_ce_sum, head, transform)
+
+
+def install_supervised_head_loss(model: nn.Module) -> None:
+    """Replace ``model``'s causal-LM forward with the supervised fused head: the same backbone call, then
+    :func:`fused_head_ce_sum` over the rows whose shifted label is kept, so neither forward nor backward holds a
+    ``[tokens, vocab]`` logits plane. Idempotent. Raises :class:`FusedHeadLossUnavailable` on a head path the kernel
+    cannot reproduce."""
+    base, _, _ = _verified_fused_head(model)
+    if getattr(base, "_halo_supervised_head_loss", False):
+        return
+    if not hasattr(base, "model"):
+        raise FusedHeadLossUnavailable(
+            f"{type(base).__name__} has no `.model` backbone, which the fused forward calls"
+        )
+    base.forward = MethodType(build_lce_forward(supervised_head=True), base)
+    base._halo_supervised_head_loss = True
 
 
 def head_token_ce_sum(model: nn.Module, *, fused: bool) -> Callable[..., torch.Tensor]:
