@@ -175,7 +175,7 @@ def _load_undistributed_model(
     blocker = streamed_load_blocker(
         source,
         pc,
-        quantized=from_pretrained_kwargs.get("quantization_config") is not None,
+        from_pretrained_kwargs=from_pretrained_kwargs,
         preserve_checkpoint_precision=preserve_checkpoint_precision,
         wraps_experts=wraps_experts,
     )

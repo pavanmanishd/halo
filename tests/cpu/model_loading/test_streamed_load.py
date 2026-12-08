@@ -88,14 +88,22 @@ def test_a_streamed_load_reproduces_from_pretrained(checkpoint, config):
 
 def test_the_gate_is_what_turns_it_on(checkpoint, config, gate):
     blocked = streamed_load_blocker(
-        _source(checkpoint), _pc(), quantized=False, preserve_checkpoint_precision=False, wraps_experts=False
+        _source(checkpoint),
+        _pc(),
+        from_pretrained_kwargs=_kwargs(config),
+        preserve_checkpoint_precision=False,
+        wraps_experts=False,
     )
     assert blocked is not None and FAST_START_ENV in blocked, "off by default, naming the switch"
 
     gate("1")
     assert (
         streamed_load_blocker(
-            _source(checkpoint), _pc(), quantized=False, preserve_checkpoint_precision=False, wraps_experts=False
+            _source(checkpoint),
+            _pc(),
+            from_pretrained_kwargs=_kwargs(config),
+            preserve_checkpoint_precision=False,
+            wraps_experts=False,
         )
         is None
     )
@@ -104,22 +112,28 @@ def test_the_gate_is_what_turns_it_on(checkpoint, config, gate):
 @pytest.mark.parametrize(
     "refusal",
     [
-        {"quantized": True, "preserve_checkpoint_precision": False},
-        {"quantized": False, "preserve_checkpoint_precision": True},
+        {"from_pretrained_kwargs": {"quantization_config": object()}},
+        {"preserve_checkpoint_precision": True},
+        {"from_pretrained_kwargs": {"module_to_save": 1}},
     ],
 )
-def test_a_load_that_changes_tensors_while_reading_keeps_from_pretrained(checkpoint, gate, refusal):
+def test_a_load_that_changes_tensors_while_reading_keeps_from_pretrained(checkpoint, config, gate, refusal):
     gate("1")
 
-    assert streamed_load_blocker(_source(checkpoint), _pc(), wraps_experts=False, **refusal) is not None
+    kwargs = {"from_pretrained_kwargs": _kwargs(config), "preserve_checkpoint_precision": False} | refusal
+    assert streamed_load_blocker(_source(checkpoint), _pc(), wraps_experts=False, **kwargs) is not None
 
 
-def test_a_checkpoint_without_whole_model_shards_keeps_from_pretrained(checkpoint, gate):
+def test_a_checkpoint_without_whole_model_shards_keeps_from_pretrained(checkpoint, config, gate):
     gate("1")
     Path(checkpoint, "model.safetensors").unlink()
 
     assert streamed_load_blocker(
-        _source(checkpoint), _pc(), quantized=False, preserve_checkpoint_precision=False, wraps_experts=False
+        _source(checkpoint),
+        _pc(),
+        from_pretrained_kwargs=_kwargs(config),
+        preserve_checkpoint_precision=False,
+        wraps_experts=False,
     )
 
 

@@ -67,24 +67,14 @@ class _Staging:
     """One thread's pinned buffers and the copies still reading them."""
 
     def __init__(self, device: torch.device, capacity: int):
-        self._device = device
-        self._capacity = capacity
         pinned = device.type == "cuda"
         self._staged = [torch.empty(capacity, dtype=torch.uint8, pin_memory=pinned) for _ in range(_BUFFERS)]
         self._views = [memoryview(tensor.numpy()) for tensor in self._staged]
         self._done = [torch.cuda.Event() if pinned else None for _ in range(_BUFFERS)]
         self._next = 0
 
-    def slot(self, count: int) -> tuple[int, torch.Tensor]:
-        """The index and buffer of the slot to fill with at least ``count`` bytes, its previous copy landed."""
-        if count > self._capacity:
-            self._capacity = count
-            pinned = self._device.type == "cuda"
-            for index in range(_BUFFERS):
-                if self._done[index] is not None:
-                    self._done[index].synchronize()
-                self._staged[index] = torch.empty(count, dtype=torch.uint8, pin_memory=pinned)
-                self._views[index] = memoryview(self._staged[index].numpy())
+    def slot(self) -> tuple[int, torch.Tensor]:
+        """The index and buffer of the next slot, whose previous copy has landed."""
         index = self._next
         self._next = (self._next + 1) % _BUFFERS
         done = self._done[index]
@@ -143,7 +133,7 @@ class PinnedTensorReader:
         fd = self._fd(shard_file)
         for start in range(0, payload.nbytes, self._tile_bytes):
             count = min(self._tile_bytes, payload.nbytes - start)
-            index, staged = staging.slot(count)
+            index, staged = staging.slot()
             read = os.preadv(fd, [staging.view(index, count)], payload.offset + start)
             if read != count:
                 raise RuntimeError(

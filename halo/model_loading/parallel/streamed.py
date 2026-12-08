@@ -31,7 +31,9 @@ logger = logging.getLogger(__name__)
 
 FAST_START_ENV = "HALO_FAST_START"
 
-# ``instantiate_on_meta`` forwards these to the meta build; anything else a caller passes names a checkpoint read.
+# What a load names besides these either converts the checkpoint's tensors or is a build argument of its own.
+_LOAD_KWARGS = frozenset({"config", "dtype", "trust_remote_code", "attn_implementation", "revision"})
+# ``instantiate_on_meta`` forwards these to the meta build; the rest of a load's arguments name a read.
 _SHELL_KWARGS = ("revision", "attn_implementation")
 
 
@@ -39,7 +41,7 @@ def streamed_load_blocker(
     source: ModelSource,
     pc: ParallelismConfig,
     *,
-    quantized: bool,
+    from_pretrained_kwargs: dict,
     preserve_checkpoint_precision: bool,
     wraps_experts: bool,
 ) -> str | None:
@@ -49,8 +51,9 @@ def streamed_load_blocker(
         return f"{FAST_START_ENV} is not set"
     if source.random_init_seed is not None:
         return "a random init draws its weights instead of reading them"
-    if quantized:
-        return "a quantized load converts the checkpoint's tensors as it reads them"
+    unexpected = sorted(set(from_pretrained_kwargs) - _LOAD_KWARGS)
+    if unexpected:
+        return f"the load passes {unexpected} to from_pretrained, which this path would drop"
     if preserve_checkpoint_precision:
         return "a resume reads a checkpoint at its own precision and keeps fp32 masters of it"
     if pc.fp32_non_ep_params:
@@ -62,15 +65,12 @@ def streamed_load_blocker(
     return lazy_load_blocker(source.local_dir)
 
 
-def _report(rank: int):
-    def report(plans: list[WeightPlan], fused_keys: set[str]) -> None:
-        counts = Counter(plan.action for plan in plans)
-        logger.info(
-            f"[Rank {rank}] Streamed load: {counts[WeightAction.REPLICATE]} whole tensors, "
-            f"{counts[WeightAction.IGNORE]} left out"
-        )
-
-    return report
+def _report(plans: list[WeightPlan], fused_keys: set[str]) -> None:
+    counts = Counter(plan.action for plan in plans)
+    logger.info(
+        f"[Rank {get_global_rank()}] Streamed load: {counts[WeightAction.REPLICATE]} whole tensors, "
+        f"{counts[WeightAction.IGNORE]} left out"
+    )
 
 
 def load_streamed_model(
@@ -116,7 +116,7 @@ def load_streamed_model(
         preserve_checkpoint_precision=False,
         what=f"{load_phase} from {source.name}",
         label=f"{load_phase} (rank {rank})",
-        report=_report(rank),
+        report=_report,
     )
     # A tied head the checkpoint does not hold is still on the meta device until the tie rebinds it.
     finalize_loaded_model(base.model, weights_dir=source.local_dir)
