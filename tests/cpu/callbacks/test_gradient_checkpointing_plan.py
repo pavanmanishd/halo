@@ -254,7 +254,7 @@ def test_one_checkpointed_step_predicts_every_relaxed_policy_and_numerics_do_not
         assert loss == loss_full and all(torch.equal(grads[n], grads_full[n]) for n in grads_full), k
 
 
-@pytest.mark.parametrize("kind", ["dense", "moe"])
+@pytest.mark.parametrize("kind", ["dense", "moe", "moe_aux"])
 def test_the_exact_placement_prices_every_count_it_leaves_out_and_replays_the_same_forward(kind):
     """The count the plan chooses is priced from the one layer's saved set, and any count replays the forward: what
     moves is where the bytes sit, not what the loss reads."""
