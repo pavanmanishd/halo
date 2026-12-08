@@ -2,7 +2,7 @@
 """Reading a checkpoint's payloads by a thread pool from pinned staging: the tensors must be the serial load's, byte for
 byte, and the window must stay bounded so a whole model cannot be in flight at once."""
 
-import os
+import threading
 
 import pytest
 import torch
@@ -113,7 +113,9 @@ def test_a_truncated_shard_fails_loudly(tmp_path):
 
 def _loaded(threads: int, directory) -> dict[str, torch.Tensor]:
     model = _Tiny()
-    loader = SafetensorsWeightLoader(str(directory), {p.disk_key: SHARD for p in _PLANS}, device="cpu", threads=threads)
+    loader = SafetensorsWeightLoader(
+        str(directory), {p.disk_key: SHARD for p in _PLANS}, device="cpu", threads=threads
+    )
     loader.load_into_model(model, _PLANS)
     return {name: tensor.detach().clone() for name, tensor in model.state_dict().items()}
 
@@ -124,9 +126,7 @@ def test_a_threaded_load_assigns_what_the_serial_load_did(tmp_path, monkeypatch)
     serial = _loaded(0, directory)
     reads = []
     original = PinnedTensorReader.read
-    monkeypatch.setattr(
-        PinnedTensorReader, "read", lambda self, *a, **k: reads.append(a) or original(self, *a, **k)
-    )
+    monkeypatch.setattr(PinnedTensorReader, "read", lambda self, *a, **k: reads.append(a) or original(self, *a, **k))
     threaded = _loaded(4, directory)
 
     assert len(reads) == len(_PLANS), "the threaded load reads the payloads itself, not through safetensors"
@@ -138,8 +138,6 @@ def test_a_threaded_load_assigns_what_the_serial_load_did(tmp_path, monkeypatch)
 def test_the_window_bounds_what_the_workers_hold(tmp_path):
     """A run-ahead worker has already allocated its tensor; unbounded, a load materializes the whole model first."""
     in_flight, peak = 0, 0
-    import threading
-
     lock = threading.Lock()
 
     def read(index: int) -> int:

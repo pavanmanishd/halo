@@ -191,9 +191,7 @@ class SafetensorsWeightLoader:
         if self._streamer is not None and plan.action is WeightAction.REPLICATE and not plan.ops:
             target = _target_tensor(model, plan.model_key)
             if isinstance(target, torch.Tensor):
-                streamed = self._streamer.read(
-                    plan.shard_file, plan.disk_key, dtype=target.dtype, shape=target.shape
-                )
+                streamed = self._streamer.read(plan.shard_file, plan.disk_key, dtype=target.dtype, shape=target.shape)
                 if streamed is not None:
                     return streamed
         return materialize_weight_plan(plan, self._read)
