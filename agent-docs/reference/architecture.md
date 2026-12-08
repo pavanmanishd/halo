@@ -130,7 +130,9 @@ function that reads it, with `# noqa: PLC0415` and the run path it serves: a rep
 `awkward` in `halo/model_loading/tokenizer_backend.py`) or an S3 client (`s3fs` in
 `halo/data/sources/s3_dataset_store.py`).
 `tests/cpu/conventions/test_entrypoint_startup_imports.py` imports `scripts/training/sft.py` and
-`scripts/training/grpo/offline.py` in a subprocess and fails on any of them.
+`scripts/training/grpo/offline.py` in a subprocess and fails on any of them that third-party imports do not bind first:
+the context-parallel family map binds `fla` through Qwen3.5's modeling file, and TRL's vLLM generation module binds
+`bitsandbytes` under offline GRPO.
 
 ## Trainers
 
