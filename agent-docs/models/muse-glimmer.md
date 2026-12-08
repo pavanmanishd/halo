@@ -19,6 +19,14 @@ The release loads whole as `MuseGlimmerForConditionalGeneration` and trains on t
 
 The release runs each of its norms as eight eager launches over a full fp32 copy of the activations: four centered norms wrap a decoder layer, and the checkpoint recompute runs them again. `apply_muse_glimmer_patches` (`halo/models/families/muse_glimmer.py`) puts the four centered norms, the final norm and the weightless q/k and embedding norms through torch's fused RMSNorm kernel instead, in three launches and two passes over the activations. The centered norm's `1 + w` folds into the fp32 weight it hands the kernel, and the weightless ones stay at the run dtype. The patched forwards are bit-identical to the eager ones on CPU (`tests/cpu/models/test_muse_glimmer_norm_patch.py`).
 
+Those three launches are the fused norm plus an fp32 cast of the activations in front of it and a cast back behind it,
+since the kernel reads one dtype on both operands and the sandwich's weight is fp32. `HALO_NORM_WEIGHT_RUN_DTYPE=1`
+keeps that weight at the run dtype instead, per weight version so an optimizer step is still seen, and the centered norm
+becomes the single launch: on one H200 at 4,096×5 it is 253 ms of copy plus 161 ms of kernel in a 5.17 s step, against
+161 ms for the kernel alone on bf16 activations. The rounding moves a normalized element by at most one ulp of the run
+dtype — 26% of them, the other 74% bit-identical to the fp32 path, measured on CPU — so a run that must reproduce the
+eager bits leaves it off.
+
 Reward modelling and classification build `MuseGlimmerForSequenceClassification` (`halo/models/upstream/seq_cls_heads.py`), a score head pooled at the last real token of the composite's backbone.
 
 ## Parallelism

@@ -1,6 +1,7 @@
 """Muse Glimmer's norm patch: bitwise the eager forwards transformers ships, in one fused launch over fp32 tensors, so
 torch dispatches its fused kernel instead of falling back to a copy per elementwise step."""
 
+import copy
 import importlib.util
 import warnings
 from unittest import mock
@@ -15,7 +16,12 @@ from transformers.models.muse_glimmer.modeling_muse_glimmer import (
     MuseGlimmerTextDecoderLayer,
 )
 
-from halo.models.families.muse_glimmer import _centered_norm_forward, _norm_forward, apply_muse_glimmer_patches
+from halo.models.families.muse_glimmer import (
+    NORM_WEIGHT_RUN_DTYPE_ENV,
+    _centered_norm_forward,
+    _norm_forward,
+    apply_muse_glimmer_patches,
+)
 from tests.common.tiny_models import TINY_MUSE_GLIMMER_FAMILY, tiny_family_model
 
 # torch warns, and drops to a composite path, when a norm's weight dtype differs from its input's.
@@ -100,6 +106,41 @@ def test_the_scaled_norm_hands_the_kernel_a_fp32_weight():
 def test_a_weightless_norm_keeps_the_run_dtype():
     calls = _fused_call(_norm_forward, _plain_norm(with_scale=False), _activations())
     assert calls == [(torch.bfloat16, None)]
+
+
+def test_the_run_dtype_flag_hands_the_kernel_the_activations_where_they_are(monkeypatch):
+    """The weight in the run dtype is what lets the fused kernel read the activations without an fp32 copy."""
+    monkeypatch.setenv(NORM_WEIGHT_RUN_DTYPE_ENV, "1")
+    assert _fused_call(_centered_norm_forward, _centered_norm(), _activations()) == [(torch.bfloat16, torch.bfloat16)]
+
+
+def test_the_run_dtype_flag_is_one_rounding_of_the_weight_off_upstream(monkeypatch):
+    """Rounding ``1 + w`` to the run dtype moves an element by at most one ulp of the run dtype, and usually by none."""
+    monkeypatch.setenv(NORM_WEIGHT_RUN_DTYPE_ENV, "1")
+    norm, x = _centered_norm(), _activations()
+    fused, upstream = _centered_norm_forward(norm, x), UPSTREAM_CENTERED_FORWARD(norm, x)
+    assert fused.dtype is upstream.dtype
+    torch.testing.assert_close(fused.float(), upstream.float(), rtol=torch.finfo(torch.bfloat16).eps, atol=0.0)
+    assert (fused == upstream).float().mean() > 0.5
+
+
+def test_the_run_dtype_weight_follows_an_in_place_update(monkeypatch):
+    monkeypatch.setenv(NORM_WEIGHT_RUN_DTYPE_ENV, "1")
+    norm, x = _centered_norm(), _activations()
+    _centered_norm_forward(norm, x)
+    with torch.no_grad():
+        norm.weight.add_(0.5)
+    stepped = _centered_norm_forward(norm, x)
+    fresh = _centered_norm_forward(copy.deepcopy(norm), x)
+    assert stepped.dtype is torch.bfloat16
+    assert torch.equal(stepped, fresh)
+
+
+def test_the_run_dtype_flag_leaves_fp32_activations_alone(monkeypatch):
+    monkeypatch.setenv(NORM_WEIGHT_RUN_DTYPE_ENV, "1")
+    norm = _centered_norm().to(torch.float32)
+    x = _activations().to(torch.float32)
+    assert _fused_call(_centered_norm_forward, norm, x) == [(torch.float32, torch.float32)]
 
 
 def test_apply_installs_both_forwards_once(monkeypatch):
