@@ -73,3 +73,7 @@ def test_a_map_above_the_budget_forks_its_workers():
 def test_the_rows_do_not_depend_on_the_worker_count(num_proc):
     mapped = coordinated_map(_dataset_of(_FOUR_WORKERS), _doubled, desc="doubled", num_proc=num_proc)
     assert mapped["y"] == [2 * x for x in range(_FOUR_WORKERS)]
+
+
+def test_an_unset_worker_count_stays_unset():
+    assert resolve_map_workers(None, _dataset_of(4096)) is None

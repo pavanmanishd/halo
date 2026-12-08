@@ -112,20 +112,20 @@ def resolve_map_num_proc(configured: int | None) -> int:
     return configured or DATASET_NUM_PROC
 
 
-def resolve_map_workers(num_proc: int, dataset: Dataset | DatasetDict) -> int:
+def _maps_in_workers(num_proc: int | None) -> bool:
+    """At 1 or below ``datasets`` gets ``None`` and maps in process."""
+    return num_proc is not None and num_proc > 1
+
+
+def resolve_map_workers(num_proc: int | None, dataset: Dataset | DatasetDict) -> int | None:
     """``num_proc`` capped to one worker per :data:`ROWS_PER_MAP_WORKER` rows of ``dataset``'s widest split, 1 below
     that. ``datasets`` forks a pool per split, so on a small map every worker past the rows' own work is paid for with
     a fork alone, and the rows come back identical either way."""
-    if num_proc <= 1:
+    if not _maps_in_workers(num_proc):
         return num_proc
     splits = tuple(dataset.values()) if isinstance(dataset, DatasetDict) else (dataset,)
     widest = max((len(split) for split in splits), default=0)
     return max(1, min(num_proc, -(-widest // ROWS_PER_MAP_WORKER)))
-
-
-def _maps_in_workers(num_proc: int | None) -> bool:
-    """At 1 or below ``datasets`` gets ``None`` and maps in process."""
-    return num_proc is not None and num_proc > 1
 
 
 def datasets_cache_dir() -> str:
