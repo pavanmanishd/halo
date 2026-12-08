@@ -36,7 +36,8 @@ the heads of Q, K and V and gathers the sequence (GQA's K/V and MLA's narrower V
 counts and head dims), `heads_to_sequence` swaps the output back, and the backward runs the opposite
 swap on the gradients.
 
-The per-family attention wrappers in `families.py` subclass `UlyssesAttention` (`ulysses_attention.py`).
+The per-family attention wrappers in `families/` subclass `UlyssesAttention` (`ulysses_attention.py`); one module
+per HF family, resolved by class name from `families/roster.py` ([start-up imports](../reference/architecture.md#start-up-imports)).
 Its one forward path runs RoPE (and any position-dependent scale) on the local chunk before the
 all-to-all, so no position gather is needed, then runs Flash Attention with native GQA in
 `[B, S, H, D]`, with zero transposes. The MLA families
@@ -319,7 +320,7 @@ alone shards experts and not activations, so it runs out of memory at the long s
 
 ## Adding a new model
 
-1. Subclass `UlyssesAttention` in `families.py`. The default `_project_qkv` reads plain
+1. Subclass `UlyssesAttention` in the family's module under `families/`. The default `_project_qkv` reads plain
    `q_proj`/`k_proj`/`v_proj` into `[B, S, H, D]`, the default `_apply_rotary` is rotate-half
    (`apply_rope`) and the output projection is `OUTPUT_PROJECTION = "o_proj"`; override only what the
    family does differently (GptOss split-halves rotary, Cohere2 interleaved fp32, Bailing's fused
@@ -329,8 +330,10 @@ alone shards experts and not activations, so it runs out of memory at the long s
     For an MLA family subclass `MLAUlyssesAttention` instead: it owns the geometry, the rope-half
     `_apply_rotary` and the V-padding `_attend`.
 
-2. Declare the HF attention class name in the wrapper's `HF_MODULE_NAMES`. `ULYSSES_ATTENTION_MAP`
-   is read off the subclass tree, so defining the class is the whole registration.
+2. Declare the HF attention class name in the wrapper's `HF_MODULE_NAMES`, and add the name to
+   `families/roster.py` with the module that holds the class: `ULYSSES_ATTENTION_MAP` resolves a claim by
+   importing that module, so a wrapper the roster omits never wraps anything
+   (`test_the_roster_names_the_claim_of_every_family_module`).
 3. Test:
 
 ```bash

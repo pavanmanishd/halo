@@ -127,12 +127,24 @@ function that reads it, with `# noqa: PLC0415` and the run path it serves: a rep
 `halo/kernels/fla_launch.py`, `halo/model_loading/finalization.py` and
 `halo/model_loading/liger/fused_modules.py`), a quantized reread's converter (`bitsandbytes` in
 `halo/model_loading/lazy_safetensors/conversion_selection.py`), an optional tokenizer extra (`gigatoken`,
-`awkward` in `halo/model_loading/tokenizer_backend.py`) or an S3 client (`s3fs` in
+`awkward` in `halo/model_loading/tokenizer_backend.py`), the optional FlashAdamW (`flashoptim` in
+`halo/optimizers/flash_adamw.py`) or an S3 client (`s3fs` in
 `halo/data/sources/s3_dataset_store.py`).
+
+A roster over modules takes the table form instead of the function form, since a membership test must not import
+what it tests: `halo/distributed/context_parallel/families/roster.py` maps each HF attention and hybrid
+sequence-layer class to the family module holding its wrapper, and `DottedClaimMap`
+(`halo/subclass_registry.py`) imports that one module when a model resolves the claim. A run therefore binds the
+family it patches and no HF model file, so Qwen3.5's modeling file and the `fla` it pulls stay out of a text SFT
+launch, and `Cohere2Moe`'s and `Mistral4`'s modeling files stay out of every other family's. Two consequences of the
+same rule: a collator module imports no trainer (`halo/data/collators/trl_default.py` is resolved by name from
+`halo/data/collators/factory.py` for the one route that needs TRL's own collator), and the CP wrapper's identity is
+read off a marker mixin (`halo/distributed/context_parallel/scope.py`) rather than by importing the wrapper.
+
 `tests/cpu/conventions/test_entrypoint_startup_imports.py` imports `scripts/training/sft.py` and
-`scripts/training/grpo/offline.py` in a subprocess and fails on any of them that third-party imports do not bind first:
-the context-parallel family map binds `fla` through Qwen3.5's modeling file, and TRL's vLLM generation module binds
-`bitsandbytes` under offline GRPO.
+`scripts/training/grpo/offline.py` in a subprocess and fails on any of them that third-party imports do not bind first.
+`wandb` is not on that list because TRL binds it from its own modules whatever Halo does (its trainer under SFT, its
+profiling extra under offline GRPO), and TRL's vLLM generation module binds `bitsandbytes` under offline GRPO.
 
 ## Trainers
 

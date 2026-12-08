@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 import logging
+from collections import ChainMap
 from collections.abc import Callable
 from functools import cached_property
 
@@ -17,6 +18,7 @@ from accelerate.utils import is_peft_model
 from halo.distributed.context_parallel.config import CPConfig, CPConfigError
 from halo.distributed.context_parallel.families import ULYSSES_ATTENTION_MAP, ULYSSES_GATED_DELTA_MAP
 from halo.distributed.context_parallel.model_rules import reject_unsupported_ulysses_model
+from halo.distributed.context_parallel.scope import ContextParallelOwnedMixin
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, split_sequence_for_cp
 from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
@@ -49,7 +51,7 @@ def _plain_named_items(items):
             yield name, value
 
 
-class UlyssesModel(nn.Module):
+class UlyssesModel(ContextParallelOwnedMixin, nn.Module):
     """A transformers model under Ulysses CP. ``forward`` splits the inputs along the sequence axis and computes the
     loss itself, so the boundary token between chunks is scored. Attention ignores the mask: trailing pads only."""
 
@@ -322,7 +324,9 @@ def apply_ulysses_attention(model: nn.Module, cp_group: dist.ProcessGroup, cp_si
         return wrapper
 
     patched = len(
-        swap_registered_modules(model, ULYSSES_ATTENTION_MAP | ULYSSES_GATED_DELTA_MAP, build, descend_into_match=True)
+        swap_registered_modules(
+            model, ChainMap(ULYSSES_ATTENTION_MAP, ULYSSES_GATED_DELTA_MAP), build, descend_into_match=True
+        )
     )
 
     if patched == 0:

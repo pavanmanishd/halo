@@ -9,10 +9,13 @@ import inspect
 import pytest
 import torch.nn as nn
 
-from halo.distributed.context_parallel import model_rules
+from halo.distributed.context_parallel import families, model_rules
 from halo.distributed.context_parallel.config import CPConfigError
-from halo.distributed.context_parallel.families import ULYSSES_ATTENTION_MAP
+from halo.distributed.context_parallel.families import ULYSSES_ATTENTION_MAP, ULYSSES_GATED_DELTA_MAP
+from halo.distributed.context_parallel.sequence_layer import UlyssesSequenceLayerBase
+from halo.distributed.context_parallel.ulysses_attention import UlyssesAttention
 from halo.distributed.context_parallel.ulysses_model import apply_ulysses_attention
+from halo.subclass_registry import build_class_claim_map, import_package_modules
 
 
 def test_validator_reads_the_derived_registry():
@@ -32,6 +35,16 @@ def test_zero_patched_layers_raises():
     model = nn.Sequential(nn.Linear(4, 4), nn.ReLU())  # No supported attention class anywhere.
     with pytest.raises(CPConfigError, match="No attention layers"):
         apply_ulysses_attention(model, cp_group=None, cp_size=2)
+
+
+def test_the_roster_names_the_claim_of_every_family_module():
+    """The map resolves a family module only when a model carries its class, so a family the roster omits never wraps,
+    silently; each class's own claim is what the table has to match."""
+    import_package_modules(families)
+    assert dict(ULYSSES_ATTENTION_MAP) == build_class_claim_map(UlyssesAttention, "HF attention class name")
+    assert dict(ULYSSES_GATED_DELTA_MAP) == build_class_claim_map(
+        UlyssesSequenceLayerBase, "HF sequence-layer class name"
+    )
 
 
 if __name__ == "__main__":

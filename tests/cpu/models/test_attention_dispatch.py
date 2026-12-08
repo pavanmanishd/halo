@@ -21,7 +21,8 @@ from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeAtten
 
 from halo import hardware
 from halo.distributed.context_parallel import ulysses_attention as cp_base_layer
-from halo.distributed.context_parallel.families import Glm4MoeLiteUlyssesAttention, Qwen3_5MoeUlyssesAttention
+from halo.distributed.context_parallel.families.glm4_moe_lite import Glm4MoeLiteUlyssesAttention
+from halo.distributed.context_parallel.families.qwen3_5 import Qwen3_5MoeUlyssesAttention
 from halo.entrypoints.model_setup import default_padded_attn_implementation
 from halo.model_loading.parallel import loader as model_loading
 from halo.models.attention import selection as attention_mod

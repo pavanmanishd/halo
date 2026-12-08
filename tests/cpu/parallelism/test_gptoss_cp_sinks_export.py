@@ -8,7 +8,7 @@ import torch.nn as nn
 from transformers import CONFIG_MAPPING
 from transformers.models.gpt_oss.modeling_gpt_oss import GptOssAttention
 
-from halo.distributed.context_parallel.families import GptOssUlyssesAttention
+from halo.distributed.context_parallel.families.gpt_oss import GptOssUlyssesAttention
 from halo.models.attention.gpt_oss_sinks import _reset_gpt_oss_sinks, neutralized_gpt_oss_sinks
 from halo.models.introspection.unwrapping import strip_cp_attention_level
 

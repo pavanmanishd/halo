@@ -13,7 +13,7 @@ from transformers import Qwen3Config
 
 PartialState()
 
-from halo.data.collators.padded import DataCollatorForLanguageModelingWithVarlen
+from halo.data.collators.trl_default import DataCollatorForLanguageModelingWithVarlen
 from scripts.training.sft import _prepare_text_data
 from tests.common.models import QWEN3_0_6B, TINY_QWEN3_CONFIG
 from tests.common.packed_flash_varlen import VARLEN_KEYS
