@@ -15,11 +15,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.context_parallel.config import CPConfigError
-from halo.distributed.context_parallel.families import (
-    ULYSSES_ATTENTION_MAP,
-    BailingMoeV2UlyssesAttention,
-    Glm4MoeLiteUlyssesAttention,
-)
+from halo.distributed.context_parallel.families import ULYSSES_ATTENTION_MAP
+from halo.distributed.context_parallel.families.bailing import BailingMoeV2UlyssesAttention
+from halo.distributed.context_parallel.families.glm4_moe_lite import Glm4MoeLiteUlyssesAttention
 from halo.distributed.context_parallel.model_rules import reject_unsupported_ulysses_model
 from halo.distributed.context_parallel.sequence_chunks import split_sequence_for_cp
 from halo.distributed.context_parallel.ulysses_attention import UlyssesAttention

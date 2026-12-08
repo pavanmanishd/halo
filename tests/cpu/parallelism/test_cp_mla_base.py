@@ -11,7 +11,8 @@ import torch
 import torch.nn as nn
 
 from halo.distributed.context_parallel import ulysses_attention
-from halo.distributed.context_parallel.families import Glm4MoeLiteUlyssesAttention, Mistral4UlyssesAttention
+from halo.distributed.context_parallel.families.glm4_moe_lite import Glm4MoeLiteUlyssesAttention
+from halo.distributed.context_parallel.families.mistral4 import Mistral4UlyssesAttention
 from halo.distributed.context_parallel.ulysses_attention import MLAUlyssesAttention
 
 HIDDEN = 32

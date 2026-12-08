@@ -16,7 +16,7 @@ from halo.distributed.context_parallel import ulysses_attention
 from halo.distributed.context_parallel.all_to_all import heads_to_sequence
 from halo.distributed.context_parallel.config import CPConfig, CPConfigError
 from halo.distributed.context_parallel.families import ULYSSES_GATED_DELTA_MAP
-from halo.distributed.context_parallel.gated_delta import Qwen3_5UlyssesGatedDelta
+from halo.distributed.context_parallel.families.qwen3_5 import Qwen3_5UlyssesGatedDelta
 from halo.distributed.context_parallel.model_rules import reject_unsupported_ulysses_model
 from halo.distributed.context_parallel.ulysses_model import UlyssesModel
 from halo.models.introspection.unwrapping import find_peft_model, strip_cp_attention_level
@@ -126,7 +126,7 @@ def _layer_worker(rank):
                 broken_conv if fault in ("boundary", "conv_channels") else original_conv,
             ),
             patch(
-                "halo.distributed.context_parallel.gated_delta.heads_to_sequence",
+                "halo.distributed.context_parallel.families.qwen3_5.heads_to_sequence",
                 broken_inverse if fault == "inverse" else original_inverse,
             ),
         ):

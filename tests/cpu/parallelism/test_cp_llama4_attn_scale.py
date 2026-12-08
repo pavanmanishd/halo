@@ -8,8 +8,8 @@ import pytest
 import torch
 import torch.nn as nn
 
-from halo.distributed.context_parallel import families as cp_mistral4
-from halo.distributed.context_parallel.families import Mistral4UlyssesAttention
+from halo.distributed.context_parallel.families import mistral4 as cp_mistral4
+from halo.distributed.context_parallel.families.mistral4 import Mistral4UlyssesAttention
 
 HIDDEN = 32
 NUM_Q_HEADS = 4

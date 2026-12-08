@@ -86,6 +86,8 @@ applier = liger_applier(model_type)
 upstream_calls = []
 if model_type in dispatch._TOOLKIT_LIGER_APPLIERS:
     real_upstream = applier.upstream
+    # The applier's knob defaults are upstream's signature, read before the spy replaces the call target.
+    assert "cross_entropy" in applier.defaults
 
     def spy(**kwargs):
         upstream_calls.append(kwargs)

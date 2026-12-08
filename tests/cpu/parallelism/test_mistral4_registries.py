@@ -3,7 +3,8 @@
 
 import pytest
 
-from halo.distributed.context_parallel.families import ULYSSES_ATTENTION_MAP, Mistral4UlyssesAttention
+from halo.distributed.context_parallel.families import ULYSSES_ATTENTION_MAP
+from halo.distributed.context_parallel.families.mistral4 import Mistral4UlyssesAttention
 from halo.distributed.expert_parallel.families.mistral4 import EPMistral4MoELayer
 from halo.distributed.expert_parallel.families.roster import MOE_LAYER_MAP
 from halo.distributed.tensor_parallel.parallelize_attention import TP_SHARDABLE_ATTENTION_CLASSES

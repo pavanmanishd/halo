@@ -1,16 +1,53 @@
-"""Registries read off a base class's subclass tree: a class registers by subclassing and claiming keys."""
+"""Registries over claimed keys: a base class's subclass tree, or a table naming the module that holds each class."""
 
 from __future__ import annotations
 
 import importlib
 import pkgutil
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
 from types import ModuleType
 from typing import TypeVar
 
 import torch.nn as nn
 
 _T = TypeVar("_T")
+
+
+def resolve_dotted(spec: str):
+    """The object a ``"package.module:Name"`` spec names, importing its module now: a registry entry whose module is
+    heavy loads only when a run reaches it."""
+    module, _, name = spec.partition(":")
+    return getattr(importlib.import_module(module), name)
+
+
+class DottedClaimMap(Mapping[str, type]):
+    """Claimed key → claiming class, read from a ``key -> (module, class)`` table by importing that module on the first
+    lookup. Keys iterate and test without importing, so a roster costs nothing until a claim resolves."""
+
+    def __init__(self, claims: Mapping[str, tuple[str, str]], *, package: str):
+        self._claims = dict(claims)
+        self._package = package
+        self._resolved: dict[str, type] = {}
+
+    def __getitem__(self, key: str) -> type:
+        resolved = self._resolved.get(key)
+        if resolved is None:
+            module, class_name = self._claims[key]
+            resolved = resolve_dotted(f"{self._package}.{module}:{class_name}")
+            self._resolved[key] = resolved
+        return resolved
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._claims
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._claims)
+
+    def __len__(self) -> int:
+        return len(self._claims)
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}({sorted(self._claims)})"
 
 
 def iter_subclasses(base_cls: type[_T]) -> list[type[_T]]:

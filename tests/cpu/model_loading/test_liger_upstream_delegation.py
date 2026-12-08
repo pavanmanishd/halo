@@ -147,7 +147,7 @@ def test_delegation_to_a_family_upstream_does_not_cover_is_refused():
         delegates_to_upstream=True,
     )
     with pytest.raises(ValueError, match="a_family_liger_does_not_cover"):
-        LigerApplier(spec)
+        inspect.signature(LigerApplier(spec))
 
 
 def test_delegation_across_two_upstream_appliers_is_refused():
@@ -159,7 +159,27 @@ def test_delegation_across_two_upstream_appliers_is_refused():
         delegates_to_upstream=True,
     )
     with pytest.raises(ValueError, match="one upstream applier"):
-        LigerApplier(spec)
+        inspect.signature(LigerApplier(spec))
+
+
+def test_building_the_toolkit_appliers_leaves_ligers_own_module_unimported():
+    """Upstream's registry imports a forward per family, so a launch that never applies Liger must not read it.
+    Subprocess: every test in this one has liger imported already."""
+    script = """
+import sys
+
+from halo.model_loading.liger import dispatch
+
+failures = [] if dispatch._TOOLKIT_LIGER_APPLIERS else ["the toolkit registry is empty"]
+failures += [
+    name
+    for name in ("liger_kernel.transformers.auto_model", "liger_kernel.transformers.monkey_patch")
+    if name in sys.modules
+]
+print("FAILURES:" + "|".join(failures))
+"""
+    failures = probe_findings(script, "FAILURES:")
+    assert not failures, "building the appliers bound: " + ", ".join(failures)
 
 
 def test_a_delegating_spec_may_still_choose_the_familys_loss_default():
@@ -194,10 +214,13 @@ from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
 from transformers.loss import loss_utils
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
+from halo.model_loading.liger import dispatch
 from halo.model_loading.liger.cross_entropy import _TORCH_CROSS_ENTROPY, liger_cross_entropy
-from halo.model_loading.liger.dispatch import apply_liger_kernel
 
 seen = []
+applier = dispatch._TOOLKIT_LIGER_APPLIERS["qwen3_5"]
+# The applier's knob defaults are the registered applier's signature, read before the spy installs.
+assert "cross_entropy" in applier.defaults
 upstream = MODEL_TYPE_TO_APPLY_LIGER_FN["qwen3_5"]
 
 def spy(**kwargs):
@@ -205,10 +228,9 @@ def spy(**kwargs):
     return upstream(**kwargs)
 
 MODEL_TYPE_TO_APPLY_LIGER_FN["qwen3_5"] = spy
-from halo.model_loading.liger import dispatch
-dispatch._TOOLKIT_LIGER_APPLIERS["qwen3_5"].upstream = spy
+applier.upstream = spy
 
-applied = apply_liger_kernel(CONFIG_MAPPING["qwen3_5"]())
+applied = dispatch.apply_liger_kernel(CONFIG_MAPPING["qwen3_5"]())
 failures = []
 if applied["cross_entropy"] is not True:
     failures.append(f"cross_entropy defaulted off: {applied}")

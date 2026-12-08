@@ -466,13 +466,13 @@ def test_the_large_vocab_families_still_default_to_flce(subtests):
     plane."""
     for model_type in ["deepseek_v4", "glm4_moe_lite", "zaya"]:
         with subtests.test(model_type):
-            defaults = dispatch._PER_MODEL_DEFAULTS[model_type]
+            defaults = dispatch._per_model_defaults()[model_type]
             assert defaults == {"cross_entropy": False, "fused_linear_cross_entropy": True}
 
 
 def test_every_toolkit_applier_is_registered_in_the_toolkit_registry():
     """A family self-registering into liger_kernel's own dict would resolve on the upstream branch, where
-    ``_PER_MODEL_DEFAULTS`` never looks."""
+    ``_per_model_defaults`` never looks."""
     declared = {model_type for spec in LIGER_FAMILY_SPECS for model_type in spec.model_types}
     delegating = {
         model_type for spec in LIGER_FAMILY_SPECS if spec.delegates_to_upstream for model_type in spec.model_types
