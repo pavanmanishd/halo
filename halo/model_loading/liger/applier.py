@@ -9,9 +9,8 @@ import inspect
 import logging
 import sys
 from collections.abc import Callable
+from functools import cache, cached_property
 from types import ModuleType
-
-from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
 
 from halo.model_loading.liger.cross_entropy import patch_loss_utils_cross_entropy
 from halo.model_loading.liger.family_specs import LigerFamilySpec
@@ -26,10 +25,19 @@ logger = logging.getLogger(__name__)
 _armed: list[tuple[tuple[str, ...], Callable[[ModuleType], object]]] = []
 
 
+@cache
+def upstream_liger_appliers() -> dict[str, Callable]:
+    """Liger's own ``model_type`` → applier registry, imported on first use: it pulls a forward for every family Liger
+    supports, which a run that never applies Liger, or applies only the toolkit's own cross-entropy patch, never reads."""
+    from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN  # noqa: PLC0415
+
+    return MODEL_TYPE_TO_APPLY_LIGER_FN
+
+
 def _upstream_applier(spec: LigerFamilySpec) -> Callable:
     """The upstream Liger applier a delegating spec extends. Two distinct appliers mean the spec groups separate
     upstream families, one of which would be patched with the other's applier."""
-    appliers = {model_type: MODEL_TYPE_TO_APPLY_LIGER_FN.get(model_type) for model_type in spec.model_types}
+    appliers = {model_type: upstream_liger_appliers().get(model_type) for model_type in spec.model_types}
     missing = sorted(model_type for model_type, applier in appliers.items() if applier is None)
     if missing:
         raise ValueError(
@@ -47,24 +55,21 @@ def _upstream_applier(spec: LigerFamilySpec) -> Callable:
 
 class LigerApplier:
     """The callable the dispatch resolves for one family, its signature built from the spec; ``upstream`` is a
-    delegating spec's applier, run first."""
+    delegating spec's applier, run first. Upstream's entry, the defaults and the signature to key on resolve on first
+    read, so building the toolkit's registry costs no import of Liger's own."""
 
     def __init__(self, spec: LigerFamilySpec):
         self.spec = spec
-        self.upstream = _upstream_applier(spec) if spec.delegates_to_upstream else None
         # Never handed to upstream as given: its CE branch rebinds `torch.nn.functional.cross_entropy`
         # for the whole process (the scoped patch serves CE instead), and the roles the spec took over.
         self.withheld = ("cross_entropy", *spec.upstream_off)
-        # Resolved once, so the signature the dispatch reads and a call's defaults share one source.
-        self.defaults = dict(self._declared_parameters())
-        self.__signature__ = inspect.Signature(
-            [
-                inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default=default)
-                for name, default in self.defaults.items()
-            ]
-        )
         self.__qualname__ = f"apply_liger_kernel_to_{spec.model_types[0]}"
         self.__module__ = __name__
+
+    @cached_property
+    def upstream(self) -> Callable | None:
+        """Upstream's applier for a delegating spec, resolved on first read."""
+        return _upstream_applier(self.spec) if self.spec.delegates_to_upstream else None
 
     def hands_upstream(self, flag: str) -> bool:
         """Whether a call passes ``flag`` on to upstream's applier, leaving that role to upstream."""
@@ -90,6 +95,20 @@ class LigerApplier:
             if spec.glu_mlp:
                 yield GLU_FLAGS[0], True
         yield "model", None
+
+    @cached_property
+    def defaults(self) -> dict[str, object]:
+        """Resolved once, so the signature the dispatch reads and a call's defaults share one source."""
+        return dict(self._declared_parameters())
+
+    @cached_property
+    def __signature__(self) -> inspect.Signature:
+        return inspect.Signature(
+            [
+                inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default=default)
+                for name, default in self.defaults.items()
+            ]
+        )
 
     def __call__(self, **kwargs) -> list[str]:
         spec = self.spec

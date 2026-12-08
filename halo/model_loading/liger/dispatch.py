@@ -7,13 +7,13 @@ from __future__ import annotations
 import inspect
 import logging
 from collections.abc import Callable
+from functools import cache
 
 import torch
-from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
 from transformers import AutoConfig
 
 from halo.kernels.jit_cache import pin_liger_impls
-from halo.model_loading.liger.applier import LigerApplier, build_liger_appliers
+from halo.model_loading.liger.applier import LigerApplier, build_liger_appliers, upstream_liger_appliers
 from halo.model_loading.liger.cross_entropy import patch_loss_utils_cross_entropy
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.upstream_outputs import ensure_folded_output_classes
@@ -47,19 +47,6 @@ _TOOLKIT_GLU_SURVIVES_EP = frozenset(
     model_type for spec in LIGER_FAMILY_SPECS if spec.glu_mlp for model_type in spec.model_types
 )
 
-# Per-family loss defaults, read off each toolkit applier's own signature so the two stay in sync.
-_PER_MODEL_DEFAULTS = {
-    model_type: {
-        name: param.default
-        for name, param in inspect.signature(applier).parameters.items()
-        if name in ("cross_entropy", "fused_linear_cross_entropy") and param.default is not inspect.Parameter.empty
-    }
-    for model_type, applier in _TOOLKIT_LIGER_APPLIERS.items()
-}
-
-# Applier lookup order: a toolkit applier wins over Liger's own entry, for either spelling of the family.
-_APPLIER_REGISTRIES = (_TOOLKIT_LIGER_APPLIERS, MODEL_TYPE_TO_APPLY_LIGER_FN)
-
 # Per-family and user overrides layer on top of a fresh copy.
 _LIGER_DEFAULTS = {
     "rope": True,
@@ -70,6 +57,19 @@ _LIGER_DEFAULTS = {
     "geglu": True,
 }
 LIGER_FLAGS = tuple(_LIGER_DEFAULTS)
+
+
+@cache
+def _per_model_defaults() -> dict[str, dict[str, object]]:
+    """Per-family loss defaults, read off each toolkit applier's own signature so the two stay in sync."""
+    return {
+        model_type: {
+            name: param.default
+            for name, param in inspect.signature(applier).parameters.items()
+            if name in ("cross_entropy", "fused_linear_cross_entropy") and param.default is not inspect.Parameter.empty
+        }
+        for model_type, applier in _TOOLKIT_LIGER_APPLIERS.items()
+    }
 
 
 def fused_loss_applied(model_config) -> bool:
@@ -89,7 +89,8 @@ def _liger_model_types(model_config) -> tuple[str | None, str | None]:
 def _resolve_applier(model_type: str | None, fallback_type: str | None) -> tuple[str | None, Callable | None]:
     """``(model_type, applier)``: the toolkit's for either spelling, else upstream's, as an upstream wrapper applier
     (Gemma 4's) would replace the roles the tower's spec takes over."""
-    for registry in _APPLIER_REGISTRIES:
+    # A toolkit applier wins over Liger's own entry, for either spelling of the family.
+    for registry in (_TOOLKIT_LIGER_APPLIERS, upstream_liger_appliers()):
         for candidate in (model_type, fallback_type):
             if candidate in registry:
                 return candidate, registry[candidate]
@@ -238,7 +239,7 @@ def trl_reapplication_config(model_config, applied: dict) -> dict:
     toolkit = _toolkit_applier(*_resolve_applier(*_liger_model_types(model_config)))
     if toolkit is None:
         return applied
-    reapplier = MODEL_TYPE_TO_APPLY_LIGER_FN.get(getattr(model_config, "model_type", None))
+    reapplier = upstream_liger_appliers().get(getattr(model_config, "model_type", None))
     reapplied_flags = set(inspect.signature(reapplier).parameters) - {"model"} if reapplier is not None else set()
     owned = {flag for flag in reapplied_flags if not toolkit.hands_upstream(flag)} | set(toolkit.spec.upstream_off)
     return {**applied, **dict.fromkeys(sorted(owned), False)}
@@ -257,7 +258,7 @@ def warn_if_flce_unreachable(model_config: AutoConfig, trainer_name: str) -> Non
 
 
 def _layered_liger_config(model_type: str, user_overrides: dict) -> dict:
-    return {**_LIGER_DEFAULTS, **_PER_MODEL_DEFAULTS.get(model_type, {}), **user_overrides}
+    return {**_LIGER_DEFAULTS, **_per_model_defaults().get(model_type, {}), **user_overrides}
 
 
 def _resolves_fused_loss(model_type: str | None, fallback_type: str | None, user_overrides: dict) -> bool:

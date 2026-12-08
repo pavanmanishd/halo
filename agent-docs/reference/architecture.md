@@ -145,6 +145,13 @@ read off a marker mixin (`halo/distributed/context_parallel/scope.py`) rather th
 `wandb` is not on that list because TRL binds it from its own modules whatever Halo does (its trainer under SFT, its
 profiling extra under offline GRPO), and TRL's vLLM generation module binds `bitsandbytes` under offline GRPO.
 
+Liger's own registry is deferred at a coarser grain: `upstream_liger_appliers()`
+(`halo/model_loading/liger/applier.py`) imports Liger's `model_type` → applier registry on first read, and each toolkit
+applier resolves its upstream entry, its knob defaults and its signature from that registry. Liger's registry imports a
+fused forward for every family it supports, so the chain would otherwise run on every launch; a run that never applies
+Liger, or applies only the toolkit's scoped cross-entropy patch, never reads it, and
+`liger_kernel.transformers.monkey_patch` stays unbound at start-up.
+
 ## Trainers
 
 Every distributed trainer uses multiple inheritance: a base trainer (`trl.SFTTrainer`,
