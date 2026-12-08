@@ -16,11 +16,8 @@ from trl.trainer.sft_trainer import DataCollatorForLanguageModeling as TRLDataCo
 
 from halo.data.collators.factory import select_data_collator
 from halo.data.collators.packing import DataCollatorWithPacking
-from halo.data.collators.padded import (
-    DataCollatorForCausalLMWithPadding,
-    DataCollatorForCompletionOnlyLM,
-    DataCollatorForLanguageModelingWithVarlen,
-)
+from halo.data.collators.padded import DataCollatorForCausalLMWithPadding, DataCollatorForCompletionOnlyLM
+from halo.data.collators.trl_default import DataCollatorForLanguageModelingWithVarlen
 from halo.models.attention.selection import VARLEN_ATTN_IMPLEMENTATIONS
 from halo.trainers.sft import DistributedSFTTrainer
 from tests.common.models import TINY_QWEN3_CONFIG, TINY_QWEN35_CONFIG

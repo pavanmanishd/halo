@@ -14,10 +14,10 @@ from tests.common.repo import REPO_ROOT
 
 _SCRIPTS = ("scripts/training/sft.py", "scripts/training/grpo/offline.py")
 # Read only on the path that needs each: an example-generation table (clearml), a gigatoken method's awkward batch, an
-# S3-backed tree, a bitsandbytes reread, and a Liger application (Liger's registry imports a forward for every family it
-# supports). fla stays out of the list, and Qwen3.5's modeling file with it, because the context-parallel family map
-# imports that file, which binds fla; offline GRPO binds bitsandbytes through TRL's vLLM generation module.
-_LATE = ("clearml", "awkward", "gigatoken", "s3fs", "liger_kernel.transformers.monkey_patch")
+# S3-backed tree, a bitsandbytes reread, the FlashAdamW builder, and a Liger application (Liger's registry imports a
+# forward for every family it supports). TRL binds wandb from its trainer whatever a collator does, so it stays out of
+# the list; offline GRPO binds bitsandbytes through TRL's vLLM generation module.
+_LATE = ("clearml", "awkward", "gigatoken", "s3fs", "flashoptim", "liger_kernel.transformers.monkey_patch")
 _LATE_BY_SCRIPT = {"scripts/training/sft.py": ("bitsandbytes",), "scripts/training/grpo/offline.py": ()}
 _PROBE = """
 import contextlib, io, json, os, runpy, sys

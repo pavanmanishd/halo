@@ -16,8 +16,9 @@ from transformers import DataCollatorForSeq2Seq, Qwen3_5ForCausalLM
 from transformers.models.qwen3_5 import modeling_qwen3_5
 from trl import SFTConfig
 
-from halo.distributed.context_parallel import gated_delta, ulysses_attention
-from halo.distributed.context_parallel.gated_delta import Qwen3_5UlyssesGatedDelta
+from halo.distributed.context_parallel import ulysses_attention
+from halo.distributed.context_parallel.families import qwen3_5 as gated_delta
+from halo.distributed.context_parallel.families.qwen3_5 import Qwen3_5UlyssesGatedDelta
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets
 from halo.distributed.fsdp import reshard_fsdp2_modules
 from halo.distributed.parallelism_config import ParallelismConfig

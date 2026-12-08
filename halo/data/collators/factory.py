@@ -7,18 +7,18 @@ from halo.data.collators.packing import (
     DataCollatorWithFlatteningAndCompletionMask,
     DataCollatorWithPacking,
 )
-from halo.data.collators.padded import (
-    DataCollatorForCausalLMWithPadding,
-    DataCollatorForCompletionOnlyLM,
-    DataCollatorForLanguageModelingWithVarlen,
-)
+from halo.data.collators.padded import DataCollatorForCausalLMWithPadding, DataCollatorForCompletionOnlyLM
 from halo.data.completion_spans import PACKED_SPAN_POLICY, PADDED_SPAN_POLICY, reject_untrainable_text_completions
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
 from halo.models.segment_markers import segment_markers_for
 from halo.runtime.ranks import is_global_main_process
+from halo.subclass_registry import resolve_dotted
 
 logger = logging.getLogger(__name__)
+
+# Left to TRL, whose trainer builds the same collator, so this route keeps TRL's padding and label masking exactly.
+_TRL_ONE_DOCUMENT_COLLATOR = "halo.data.collators.trl_default:DataCollatorForLanguageModelingWithVarlen"
 
 
 def select_data_collator(
@@ -115,7 +115,7 @@ def select_data_collator(
         )
     elif one_document:
         prefix, name = "ℹ️", "DataCollatorForLanguageModelingWithVarlen (TRL's, with the one-document varlen set)"
-        collator = DataCollatorForLanguageModelingWithVarlen(
+        collator = resolve_dotted(_TRL_ONE_DOCUMENT_COLLATOR)(
             pad_token_id=tokenizer.pad_token_id, pad_to_multiple_of=pad_to_multiple_of
         )
     else:

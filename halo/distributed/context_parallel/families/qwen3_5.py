@@ -1,4 +1,5 @@
-"""Ulysses head redistribution for dense Qwen3.5/3.6 GatedDeltaNet layers."""
+"""Qwen3.5/3.6 under Ulysses CP: full-attention layers, and the dense GatedDeltaNet layer the hybrid route exchanges
+full rows for."""
 
 from __future__ import annotations
 
@@ -10,7 +11,28 @@ from transformers.models.qwen3_5 import modeling_qwen3_5
 
 from halo.distributed.context_parallel.all_to_all import UlyssesAllToAll, heads_to_sequence
 from halo.distributed.context_parallel.config import CPConfigError
+from halo.distributed.context_parallel.families.qwen3 import Qwen3MoeUlyssesAttention
 from halo.distributed.context_parallel.sequence_layer import UlyssesSequenceLayerBase
+
+
+class Qwen3_5MoeUlyssesAttention(Qwen3MoeUlyssesAttention):
+    """Qwen3.5 / Qwen3.6 full-attention layers: a double-width ``q_proj`` splits into Q and a sigmoid gate, applied
+    after the all-to-all. Dense GatedDeltaNet has a separate CP2 wrapper; MoE GatedDeltaNet is refused."""
+
+    HF_MODULE_NAMES = ("Qwen3_5MoeAttention", "Qwen3_5Attention")
+
+    def _project_qkv(
+        self, hidden_states: torch.Tensor, batch_size: int, local_seq_len: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        attn = self.original_attention
+        q_out = attn.q_proj(hidden_states).view(batch_size, local_seq_len, -1, self.head_dim * 2)
+        query_states, gate = torch.chunk(q_out, 2, dim=-1)
+        gate = gate.reshape(batch_size, local_seq_len, -1)
+        key_states, value_states = self._project_kv(hidden_states, batch_size, local_seq_len)
+        return attn.q_norm(query_states), key_states, value_states, gate
+
+    def _post_attention(self, attn_output: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        return attn_output * torch.sigmoid(gate)
 
 
 class Qwen3_5UlyssesGatedDelta(UlyssesSequenceLayerBase):

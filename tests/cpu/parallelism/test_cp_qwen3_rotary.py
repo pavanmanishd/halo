@@ -8,11 +8,9 @@ import pytest
 import torch
 import torch.nn as nn
 
-from halo.distributed.context_parallel.families import (
-    BailingMoeV2UlyssesAttention,
-    Qwen3_5MoeUlyssesAttention,
-    Qwen3MoeUlyssesAttention,
-)
+from halo.distributed.context_parallel.families.bailing import BailingMoeV2UlyssesAttention
+from halo.distributed.context_parallel.families.qwen3 import Qwen3MoeUlyssesAttention
+from halo.distributed.context_parallel.families.qwen3_5 import Qwen3_5MoeUlyssesAttention
 from halo.distributed.context_parallel.ulysses_attention import UlyssesAttention, rotate_half
 
 # Each that re-declares the hook is a fork.
