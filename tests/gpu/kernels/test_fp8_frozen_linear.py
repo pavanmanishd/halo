@@ -180,10 +180,10 @@ def check_memory() -> None:
         buffer.numel() * buffer.element_size() for buffer in (swapped.weight_fwd, swapped.scale_fwd, swapped.scale_dx)
     )
     assert "weight_dx" not in dict(swapped.named_buffers()), "the input gradient's orientation is held again"
-    assert held * 2 <= bf16_bytes, f"the copy takes {held} bytes where bf16 took {bf16_bytes}"
-    # The scale vectors are fp32 and the weight e4m3, so the copy alone is exactly half.
     weight_only = swapped.weight_fwd.numel() * swapped.weight_fwd.element_size()
     assert weight_only * 2 == bf16_bytes, f"the e4m3 weight takes {weight_only} bytes of {bf16_bytes} of bf16"
+    scale_bytes = 4 * sum(linear.weight.shape)
+    assert held - weight_only <= scale_bytes, f"the copy holds {held - weight_only} bytes beyond its e4m3 weight"
     log(
         f"  [{SHAPES[1][0]}, {SHAPES[1][1]}]: {weight_only} bytes of e4m3 weight for {bf16_bytes} of bf16, "
         f"{held} with the scales, on {swapped.weight_fwd.device}"
