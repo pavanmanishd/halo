@@ -276,16 +276,18 @@ class CommonScriptArguments(TorchProfilerArguments, CheckpointArguments, ModelLo
             "help": "Freeze the parameters whose full names match these fnmatch patterns, applied after unfreezing."
         },
     )
-    gradient_checkpointing_plan: Literal["off", "auto"] = field(
+    gradient_checkpointing_plan: Literal["off", "auto", "layers"] = field(
         default="off",
         metadata={
             "help": "auto: measure one fully checkpointed step, then checkpoint only every k-th text decoder layer "
-            "(or none) while the predicted peak fits the device memory budget, one plan for every rank; a "
-            "relaunch into the same output_dir after an unfinished run checkpoints at least one step more. SFT rows "
-            "only, packed or every one of the same length; refused under PP, torch_compile, auto_find_batch_size, RL "
+            "(or none) while the predicted peak fits the device memory budget, one plan for every rank. layers: the "
+            "same measurement, leaving exactly as many layers out of a checkpoint as that budget fits, from the top "
+            "of the stack down, where the every-n-th grid can only halve or double what it leaves out. A relaunch "
+            "into the same output_dir after an unfinished run leaves at least one layer fewer out. SFT rows only, "
+            "packed or every one of the same length; refused under PP, torch_compile, auto_find_batch_size, RL "
             "rollouts, multimodal rows, activation offload, an explicit every_n_layers, model-level checkpointing or "
-            "gradient_checkpointing off. HALO_GC_PLAN=1 asks for the same plan on a run whose config leaves it off. "
-            "See agent-docs/training-methods/callbacks.md#gradientcheckpointingplancallback."
+            "gradient_checkpointing off. HALO_GC_PLAN=1 asks for the plan on a run whose config leaves it off and "
+            "plans layers. See agent-docs/training-methods/callbacks.md#gradientcheckpointingplancallback."
         },
     )
     enable_efficiency_metrics: bool = field(

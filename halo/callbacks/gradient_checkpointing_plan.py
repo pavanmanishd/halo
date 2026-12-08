@@ -21,20 +21,24 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.hardware import detect_gpu_model
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.gradient_checkpointing_plan import (
+    LEGACY_RUN_PLAN_VERSION,
     PLAN_OFF_REMEDY,
     RUN_PLAN_VERSION,
     GradientCheckpointingPlan,
     PlanContext,
     StepMemory,
     apply_checkpointing_policy,
-    candidate_policies,
+    apply_unchecked_layer_policy,
+    checkpointed_layer_count,
     fingerprint_mismatches,
     plan_budget_bytes,
     plan_layers,
-    recompute_floor_index,
+    recompute_floor_layers,
     refusal_message,
     refusal_reasons,
     resolve_policy,
+    resolve_unchecked_layers,
+    unchecked_layer_count,
 )
 from halo.models.introspection.loops import is_looped
 from halo.runtime.consensus import (
@@ -191,12 +195,20 @@ def save_gradient_checkpointing_plan(directory: str, plan: GradientCheckpointing
                 staged.write_text(json.dumps(asdict(plan), indent=1, sort_keys=True))
 
 
-def _read_gradient_checkpointing_plan(path: str) -> GradientCheckpointingPlan | None:
-    """The record at ``path``, or None when there is none or another record version wrote it (no floor)."""
+def _read_gradient_checkpointing_plan(path: str, num_layers: int) -> GradientCheckpointingPlan | None:
+    """The record at ``path``, or None when there is none or a version this one does not read (no floor)."""
     if not os.path.isfile(path):
         return None
     with open(path) as handle:
         raw = json.load(handle)
+    if raw.get("version") == LEGACY_RUN_PLAN_VERSION:
+        # Its own field named a policy of the every-n-th grid, whose layer count is what a floor reads.
+        return GradientCheckpointingPlan(
+            unchecked_layers=num_layers - checkpointed_layer_count(num_layers, raw["every_n_layers"]),
+            every_n_layers=raw["every_n_layers"],
+            fingerprint=raw["fingerprint"],
+            finished=raw.get("finished", False),
+        )
     if raw.get("version") != RUN_PLAN_VERSION:
         if is_global_main_process():
             logger.warning(
@@ -207,12 +219,13 @@ def _read_gradient_checkpointing_plan(path: str) -> GradientCheckpointingPlan | 
 
 
 def restore_recompute_floor(output_dir: str, fingerprint: dict, num_layers: int) -> int:
-    """COLLECTIVE: the floor index a previous run's record sets on this run's plan. Each rank reads its own node's copy
-    and the world takes the highest floor; an unreadable copy raises on every rank."""
+    """COLLECTIVE: the fewest layers a previous run's record keeps in this run's checkpoint, one more than it left out.
+    Each rank reads its own node's copy and the world takes the highest floor; an unreadable copy raises on every
+    rank."""
     path = os.path.join(output_dir, RUN_PLAN_FILE)
     guard = DeferredRankFailure(f"Reading {path} (delete it on every node to plan without its floor)", ValueError)
-    record = guard.run(lambda: _read_gradient_checkpointing_plan(path))
-    floor = guard.run(lambda: recompute_floor_index(record, fingerprint, num_layers))
+    record = guard.run(lambda: _read_gradient_checkpointing_plan(path, num_layers))
+    floor = guard.run(lambda: recompute_floor_layers(record, fingerprint, num_layers))
     guard.reject()
     world_floor = rank_max([floor])[0]
     if is_global_main_process():
@@ -220,9 +233,8 @@ def restore_recompute_floor(output_dir: str, fingerprint: dict, num_layers: int)
         if world_floor:
             logger.warning(
                 f"A run that left {path} ended before it finished training on its checkpointing plan (an OOM, a "
-                f"crash or a preemption), so this run checkpoints at least one step more: every_n_layers="
-                f"{candidate_policies(num_layers)[world_floor]} or tighter (0 = off, 1 = every layer). Delete the "
-                f"file on every node to plan without that floor."
+                f"crash or a preemption), so this run keeps at least {world_floor} of its {num_layers} text decoder "
+                "layers in a checkpoint. Delete the file on every node to plan without that floor."
             )
         elif mismatches:
             logger.warning(f"{path} was made for other inputs ({'; '.join(mismatches)}): it sets no floor here.")
@@ -289,20 +301,23 @@ def build_plan_fingerprint(
 
 class GradientCheckpointingPlanCallback(TrainerCallback):
     """Measure this process's step :data:`MEASURE_STEP` fully checkpointed and checkpoint only what the budget needs
-    from the next step on, never below ``floor_index``. The record is written unfinished and train end marks it
-    finished, so the next run knows whether this one survived its plan."""
+    from the next step on, keeping at least ``floor_layers`` layers in a checkpoint. ``exact_layers`` leaves out
+    exactly the count the budget fits, from the top of the stack; otherwise the every-n-th grid decides. The record is
+    written unfinished and train end marks it finished, so the next run knows whether this one survived its plan."""
 
     def __init__(
         self,
         context: PlanContext,
         *,
         total_device_bytes: int,
-        floor_index: int = 0,
+        floor_layers: int = 0,
+        exact_layers: bool = False,
         reader: MemoryReader = CUDA_MEMORY,
     ):
         self.context = context
         self.total_device_bytes = total_device_bytes
-        self.floor_index = floor_index
+        self.floor_layers = floor_layers
+        self.exact_layers = exact_layers
         self.reader = reader
         self.plan: GradientCheckpointingPlan | None = None
         self._steps_begun = 0
@@ -328,23 +343,32 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         )
         world = step_memory_across_ranks(reading)
         budget = plan_budget_bytes(world, self.total_device_bytes, self.context.ep_group_size)
-        every_n, predicted = resolve_policy(world, self.context.num_layers, budget, self.floor_index)
-        self.plan = GradientCheckpointingPlan(every_n_layers=every_n, fingerprint=self.context.fingerprint)
+        num_layers = self.context.num_layers
+        every_n = None
+        if self.exact_layers:
+            unchecked, predicted = resolve_unchecked_layers(world, num_layers, budget, self.floor_layers)
+            apply_unchecked_layer_policy(model, unchecked)
+            decision = f"{unchecked} of {num_layers} layers out of a checkpoint, none below the top ones"
+        else:
+            every_n, predicted = resolve_policy(world, num_layers, budget, self.floor_layers)
+            unchecked = unchecked_layer_count(num_layers, every_n)
+            apply_checkpointing_policy(model, every_n)
+            decision = f"every_n_layers={every_n} ({unchecked} of {num_layers} layers out of a checkpoint, 0 = off)"
+        self.plan = GradientCheckpointingPlan(
+            unchecked_layers=unchecked,
+            every_n_layers=every_n,
+            fingerprint=self.context.fingerprint,
+        )
         agree_plan(self.plan)
-        apply_checkpointing_policy(model, every_n)
         save_gradient_checkpointing_plan(args.output_dir, self.plan)
         if is_global_main_process():
             gib = 2**30
-            floor = (
-                f", floored at every_n_layers={candidate_policies(self.context.num_layers)[self.floor_index]}"
-                if self.floor_index
-                else ""
-            )
+            floor = f", at least {self.floor_layers} of {num_layers} in a checkpoint" if self.floor_layers else ""
             logger.info(
-                f"Checkpointing plan at step {state.global_step}: every_n_layers={every_n} (0 = off{floor}), "
-                f"predicted peak {predicted / gib:.2f} GiB allocated against a {budget / gib:.2f} GiB budget (fully "
-                f"checkpointed: peak {world.peak / gib:.2f} GiB, reserved {world.reserved_peak / gib:.2f} GiB, one "
-                f"layer's activations {world.layer_recompute_bytes / gib:.3f} GiB)."
+                f"Checkpointing plan at step {state.global_step}: {decision}{floor}, predicted peak "
+                f"{predicted / gib:.2f} GiB allocated against a {budget / gib:.2f} GiB budget (fully checkpointed: "
+                f"peak {world.peak / gib:.2f} GiB, reserved {world.reserved_peak / gib:.2f} GiB, one layer's "
+                f"activations {world.layer_recompute_bytes / gib:.3f} GiB)."
             )
 
     def on_train_end(self, args, state, control, **kwargs):
@@ -362,6 +386,7 @@ def build_gradient_checkpointing_plan_callback(
     multimodal_rows: bool,
     fixed_length_rows: bool = False,
     required: bool = True,
+    exact_layers: bool = False,
 ) -> GradientCheckpointingPlanCallback | None:
     """COLLECTIVE: the callback, floored by the record in ``output_dir`` and budgeted on the world's smallest device.
     Raises ``ValueError`` with every reason the run cannot take a plan, and on every rank when fingerprints differ;
@@ -403,5 +428,10 @@ def build_gradient_checkpointing_plan_callback(
         "The gradient-checkpointing plan's inputs",
         "gradient_checkpointing_plan: auto plans one policy for every rank; set it to off on a mixed cluster.",
     )
-    floor_index = restore_recompute_floor(training_config.output_dir, fingerprint, context.num_layers)
-    return GradientCheckpointingPlanCallback(context, total_device_bytes=total_device_bytes, floor_index=floor_index)
+    floor_layers = restore_recompute_floor(training_config.output_dir, fingerprint, context.num_layers)
+    return GradientCheckpointingPlanCallback(
+        context,
+        total_device_bytes=total_device_bytes,
+        floor_layers=floor_layers,
+        exact_layers=exact_layers,
+    )

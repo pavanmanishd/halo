@@ -244,7 +244,7 @@ def configure_balancing_and_build_callbacks(
         generate_callback=generate_callback,
         max_seq_len=max_seq_len,
     )
-    plan_by_config = args.gradient_checkpointing_plan == "auto"
+    plan_by_config = args.gradient_checkpointing_plan != "off"
     if plan_by_config or is_checkpoint_plan_requested():
         plan = build_gradient_checkpointing_plan_callback(
             training_config,
@@ -255,6 +255,7 @@ def configure_balancing_and_build_callbacks(
             multimodal_rows=multimodal_rows,
             fixed_length_rows=fixed_length_rows,
             required=plan_by_config,
+            exact_layers=args.gradient_checkpointing_plan != "auto",
         )
         if plan is not None:
             callbacks.append(plan)
