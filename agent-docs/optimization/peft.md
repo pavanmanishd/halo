@@ -333,6 +333,8 @@ A group stays on PEFT's own forward, logged once with its reason, when an adapte
 or a mixed batch of adapter names is in play, when `lora_B` carries a bias, when a weight is not a plain tensor (a
 TP-sharded DTensor), or when the members' dtypes or dropout rates differ. The frozen base may be either the plain
 `nn.Linear` or the [e4m3 copy](#an-e4m3-frozen-base) of it, which is what keeps the two flags composable.
+`install_packed_lora` runs once, after the adapter is built, in `DistributedSFTTrainer.__init__`; the other trainers
+leave their adapters on PEFT's forward.
 
 ## Measured cost
 
