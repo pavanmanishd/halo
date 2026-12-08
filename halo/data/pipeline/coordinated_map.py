@@ -48,8 +48,14 @@ logger = logging.getLogger(__name__)
 # Where :func:`scratch_dataset_maps` redirects coordinated operations, for its block.
 _scratch_cache_dir: str | None = None
 
-# The rows TRL's ``pack_dataset`` packs as one unit: its batched map leaves ``batch_size`` at the datasets default.
-_PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
+# The rows one worker maps per task, which is also the rows TRL's ``pack_dataset`` packs as one unit: both leave
+# ``batch_size`` at the datasets default.
+_DEFAULT_MAP_BATCH_SIZE = inspect.signature(Dataset.map).parameters["batch_size"].default
+
+# Rows one coordinated-map worker needs to be worth its fork: forking copies the parent's page tables, hundreds of
+# milliseconds a worker once torch has initialized CUDA, while the rows themselves map in milliseconds each. A map
+# below the budget runs in the caller's process, where the pool's fork is all the operation would have cost.
+ROWS_PER_MAP_WORKER = 512
 
 
 def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> pa.Table:
@@ -106,6 +112,17 @@ def resolve_map_num_proc(configured: int | None) -> int:
     return configured or DATASET_NUM_PROC
 
 
+def resolve_map_workers(num_proc: int, dataset: Dataset | DatasetDict) -> int:
+    """``num_proc`` capped to one worker per :data:`ROWS_PER_MAP_WORKER` rows of ``dataset``'s widest split, 1 below
+    that. ``datasets`` forks a pool per split, so on a small map every worker past the rows' own work is paid for with
+    a fork alone, and the rows come back identical either way."""
+    if num_proc <= 1:
+        return num_proc
+    splits = tuple(dataset.values()) if isinstance(dataset, DatasetDict) else (dataset,)
+    widest = max((len(split) for split in splits), default=0)
+    return max(1, min(num_proc, -(-widest // ROWS_PER_MAP_WORKER)))
+
+
 def _maps_in_workers(num_proc: int | None) -> bool:
     """At 1 or below ``datasets`` gets ``None`` and maps in process."""
     return num_proc is not None and num_proc > 1
@@ -144,9 +161,10 @@ def _load_map_callable(payload: bytes, cache_key: str) -> Callable:
 
 
 class _PickledOnceCallable:
-    """A multi-worker map callable that pickles itself once: ``datasets`` pickles the callable into each task serially,
-    about a second each for a captured tokenizer. ``cache_key`` rides along so the fingerprint ``datasets`` takes of
-    the bytes, which hold no helper's source, changes with the cache name."""
+    """A map callable that pickles itself once: ``datasets`` pickles the callable into each worker task serially, about
+    a second each for a captured tokenizer. ``cache_key`` rides along so the fingerprint ``datasets`` takes of the
+    bytes, which hold no helper's source, changes with the cache name — in process too, where the pickled callable
+    would otherwise be the bare function and two variants of one map would share a fingerprint."""
 
     def __init__(self, fn: Callable, fn_kwargs: dict | None, cache_key: str):
         self._fn = functools.partial(fn, **fn_kwargs) if fn_kwargs else fn
@@ -261,6 +279,7 @@ def _cached_map_or_filter(
             f"op's own num_proc parameter."
         )
     reject_self_capturing_fn(fn, num_proc, operation_name)
+    num_proc = resolve_map_workers(num_proc, dataset)
     # A map given ``features`` types every column by them.
     pinned = op_kwargs.get("features") if operation == "map" else None
     json_typed = operation == "map" and pinned is None and has_json_columns(dataset)
@@ -276,7 +295,7 @@ def _cached_map_or_filter(
     )
     # Wrapped after the naming, which reads the bare callable's source and closure. A coroutine function stays bare:
     # datasets' map and filter pick their async path off the callable they are handed.
-    if _maps_in_workers(num_proc) and not inspect.iscoroutinefunction(fn):
+    if not inspect.iscoroutinefunction(fn):
         fn = _PickledOnceCallable(fn, op_kwargs.pop("fn_kwargs", None), cache_file_name)
 
     if json_typed:
@@ -486,10 +505,11 @@ def coordinated_map_and_filter(
 
 
 def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strategy: str) -> pa.Table:
-    """Packed rows of each ``_PACK_BATCH_ROWS``-row batch from a ``batch_start``, packed alone as in TRL's map."""
+    """Packed rows of each ``_DEFAULT_MAP_BATCH_SIZE``-row batch from a ``batch_start``, packed alone as in TRL's
+    map."""
     packer = _TRL_PACKERS[strategy]
     starts = batch_starts.column("batch_start").to_pylist()
-    return pa.concat_tables([packer(rows[start : start + _PACK_BATCH_ROWS], seq_length) for start in starts])
+    return pa.concat_tables([packer(rows[start : start + _DEFAULT_MAP_BATCH_SIZE], seq_length) for start in starts])
 
 
 def coordinated_pack(
@@ -510,7 +530,7 @@ def coordinated_pack(
     cache_strategy = "wrapped_documents" if strategy == "wrapped" else strategy
     cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
     # Workers split the map's input contiguously at any boundary, so its rows are the batches, never the documents.
-    batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _PACK_BATCH_ROWS))})
+    batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _DEFAULT_MAP_BATCH_SIZE))})
     num_proc = max(1, min(num_proc, len(batch_starts)))  # no idle worker, and no datasets warning about one
     pack = functools.partial(
         _pack_batches, rows=documents.with_format("arrow"), seq_length=seq_length, strategy=strategy
