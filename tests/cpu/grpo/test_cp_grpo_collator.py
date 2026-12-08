@@ -16,6 +16,10 @@ class _Tokenizer:
     eos_token_id = 99
 
     def __call__(self, text, *, truncation=False, max_length=None, **kwargs):
+        if isinstance(text, list):
+            return {
+                "input_ids": [self(one, truncation=truncation, max_length=max_length)["input_ids"] for one in text]
+            }
         tokens = [{"p": 1, "a": 2, "b": 3, "c": 4, "d": 5, "e": 6, "end": 99}[word] for word in text.split()]
         return {"input_ids": tokens[:max_length] if truncation else tokens}
 

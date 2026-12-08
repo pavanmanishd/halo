@@ -5,7 +5,7 @@ import logging
 from typing import Any
 
 from halo.data.pipeline.coordinated_map import coordinated_map, resolve_map_num_proc
-from halo.data.pipeline.prompt_completion import tokenize_prompt_completions
+from halo.data.pipeline.prompt_completion import tokenize_prompt_completions_batch
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.runtime.ranks import is_global_main_process
@@ -30,6 +30,7 @@ def tokenize_offline_grpo_rows(
     columns = {
         name: [] for name in ("prompt_input_ids", "completion_input_ids", "group_id", "group_size", "advantage")
     }
+    kept = []
     for prompt, completions_list, rewards_list, idx in zip(
         batch["prompt"], batch["completions"], batch["rewards"], indices, strict=True
     ):
@@ -44,18 +45,21 @@ def tokenize_offline_grpo_rows(
         # across every mode, PP's metadata denominators included.
         if drop_degenerate_groups and (len(rewards_list) < 2 or max(rewards_list) == min(rewards_list)):
             continue
-        advantages_list = compute_group_advantages(rewards_list, advantage_method, best_completion_emphasis)
+        kept.append((prompt, completions_list, rewards_list, idx))
 
-        prompt_ids, completion_ids_list = tokenize_prompt_completions(
-            prompt,
-            completions_list,
-            tokenizer,
-            max_prompt_length=max_prompt_length,
-            max_completion_length=max_completion_length,
-            truncation_mode="keep_end",
-            joint_boundary=False,
-            eos_token_ids=eos_token_ids,
-        )
+    tokenized = tokenize_prompt_completions_batch(
+        [prompt for prompt, _, _, _ in kept],
+        [completions_list for _, completions_list, _, _ in kept],
+        tokenizer,
+        max_prompt_length=max_prompt_length,
+        max_completion_length=max_completion_length,
+        truncation_mode="keep_end",
+        eos_token_ids=eos_token_ids,
+    )
+    for (_prompt, completions_list, rewards_list, idx), (prompt_ids, completion_ids_list) in zip(
+        kept, tokenized, strict=True
+    ):
+        advantages_list = compute_group_advantages(rewards_list, advantage_method, best_completion_emphasis)
         # Raised here, inside the coordinated map, so every rank aborts: the collator is the one
         # rank that drew the row, and a raise there strands its peers in the next collective.
         if completions_list and not prompt_ids:

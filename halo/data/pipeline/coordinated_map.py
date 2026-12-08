@@ -16,6 +16,7 @@ import datasets
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
+import torch
 from datasets import Dataset, DatasetDict, load_from_disk
 from datasets import fingerprint as hf_fingerprint
 from multiprocess.reduction import ForkingPickler
@@ -56,6 +57,10 @@ _DEFAULT_MAP_BATCH_SIZE = inspect.signature(Dataset.map).parameters["batch_size"
 # milliseconds a worker once torch has initialized CUDA, while the rows themselves map in milliseconds each. A map
 # below the budget runs in the caller's process, where the pool's fork is all the operation would have cost.
 ROWS_PER_MAP_WORKER = 512
+
+# The budget once this process has initialized CUDA: the fork then copies the context's page tables and pinned buffers
+# too, seconds per pool rather than milliseconds, so only a map large enough to run for minutes pays for workers.
+ROWS_PER_CUDA_MAP_WORKER = 8192
 
 
 def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> pa.Table:
@@ -125,7 +130,12 @@ def resolve_map_workers(num_proc: int | None, dataset: Dataset | DatasetDict) ->
         return num_proc
     splits = tuple(dataset.values()) if isinstance(dataset, DatasetDict) else (dataset,)
     widest = max((len(split) for split in splits), default=0)
-    return max(1, min(num_proc, -(-widest // ROWS_PER_MAP_WORKER)))
+    return max(1, min(num_proc, -(-widest // _rows_per_map_worker())))
+
+
+def _rows_per_map_worker() -> int:
+    """A fork's cost is the parent's shape: a process holding an initialized CUDA context copies it into every worker."""
+    return ROWS_PER_CUDA_MAP_WORKER if torch.cuda.is_initialized() else ROWS_PER_MAP_WORKER
 
 
 def datasets_cache_dir() -> str:

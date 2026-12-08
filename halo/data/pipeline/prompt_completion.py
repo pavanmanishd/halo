@@ -7,6 +7,7 @@ from transformers import PreTrainedTokenizerBase
 
 from halo.data.chat_render import lacks_emitted_bos
 from halo.data.turn_markers import lacks_terminator
+from halo.env import env_pinned
 from halo.models.introspection.context_window import is_bounded_length
 
 
@@ -59,6 +60,41 @@ def _close_completions(
     return [ids[:max_completion_length] for ids in closed]
 
 
+def _encode_texts(
+    texts: Sequence[str],
+    tokenizer: PreTrainedTokenizerBase,
+    truncation: bool = False,
+    max_length: int | None = None,
+) -> list[list[int]]:
+    """Every text's ids from one tokenizer call on a batch: a fast tokenizer tokenizes the whole batch in its own
+    threads, where a call per text pays the binding's setup per text."""
+    if not texts:
+        return []
+    if len(texts) == 1:
+        encoded = tokenizer(texts[0], truncation=truncation, max_length=max_length, add_special_tokens=False)
+        return [list(encoded["input_ids"])]
+    # In-process threads, which is why these batches never hold a fork: `datasets` hands a map its workers before the
+    # map runs, and a worker left with these threads would wait on siblings it did not inherit.
+    with env_pinned("TOKENIZERS_PARALLELISM", "true"):
+        encoded = tokenizer(texts, truncation=truncation, max_length=max_length, add_special_tokens=False)
+    return [list(ids) for ids in encoded["input_ids"]]
+
+
+def _bound_prompt(
+    prompt_ids: list[int],
+    tokenizer: PreTrainedTokenizerBase,
+    max_prompt_length: int | None,
+    truncation_mode: str,
+) -> list[int]:
+    """The prompt with BOS where the post-processor would emit one, cut to ``max_prompt_length`` by ``truncation_mode``."""
+    if lacks_emitted_bos(prompt_ids, tokenizer):
+        prompt_ids = [tokenizer.bos_token_id, *prompt_ids]
+    if is_bounded_length(max_prompt_length):
+        keep_start = truncation_mode == "keep_start"
+        prompt_ids = prompt_ids[:max_prompt_length] if keep_start else prompt_ids[-max_prompt_length:]
+    return prompt_ids
+
+
 def tokenize_prompt_completions(
     prompt: str,
     completions: Sequence[str],
@@ -76,22 +112,59 @@ def tokenize_prompt_completions(
     if joint_boundary:
         prompt_ids, _, completion_ids = _split_jointly(prompt, completions, tokenizer)
     else:
-        prompt_ids = tokenizer(prompt, add_special_tokens=False)["input_ids"]
-        # Tokenizer-side, so truncation_side holds, and only under a real cap: HF cuts `max_length=None` at its max.
-        completion_cap = max_completion_length if is_bounded_length(max_completion_length) else None
-        completion_ids = [
-            tokenizer(
-                text, truncation=completion_cap is not None, max_length=completion_cap, add_special_tokens=False
-            )["input_ids"]
-            for text in completions
-        ]
-
-    if lacks_emitted_bos(prompt_ids, tokenizer):
-        prompt_ids = [tokenizer.bos_token_id] + prompt_ids
-    if is_bounded_length(max_prompt_length):
-        keep_start = truncation_mode == "keep_start"
-        prompt_ids = prompt_ids[:max_prompt_length] if keep_start else prompt_ids[-max_prompt_length:]
+        prompt_ids, completion_ids = _tokenize_prompts_and_completions(
+            [prompt], [completions], tokenizer, max_completion_length=max_completion_length
+        )[0]
+    prompt_ids = _bound_prompt(prompt_ids, tokenizer, max_prompt_length, truncation_mode)
     return prompt_ids, _close_completions(completion_ids, tokenizer, eos_token_ids, max_completion_length)
+
+
+def _tokenize_prompts_and_completions(
+    prompts: Sequence[str],
+    completions_per_prompt: Sequence[Sequence[str]],
+    tokenizer: PreTrainedTokenizerBase,
+    *,
+    max_completion_length: int | None,
+) -> list[tuple[list[int], list[list[int]]]]:
+    """Each prompt and its completions tokenized in two calls for the whole batch, unbounded, the arrangements the
+    single-row path makes per row."""
+    prompt_ids_list = _encode_texts(prompts, tokenizer)
+    # Tokenizer-side, so truncation_side holds, and only under a real cap: HF cuts `max_length=None` at its max.
+    completion_cap = max_completion_length if is_bounded_length(max_completion_length) else None
+    flat_ids = _encode_texts(
+        [text for completions in completions_per_prompt for text in completions],
+        tokenizer,
+        truncation=completion_cap is not None,
+        max_length=completion_cap,
+    )
+    rows, start = [], 0
+    for prompt_ids, completions in zip(prompt_ids_list, completions_per_prompt, strict=True):
+        rows.append((prompt_ids, flat_ids[start : start + len(completions)]))
+        start += len(completions)
+    return rows
+
+
+def tokenize_prompt_completions_batch(
+    prompts: Sequence[str],
+    completions_per_prompt: Sequence[Sequence[str]],
+    tokenizer: PreTrainedTokenizerBase,
+    *,
+    max_prompt_length: int | None,
+    max_completion_length: int | None,
+    truncation_mode: str,
+    eos_token_ids: frozenset[int],
+) -> list[tuple[list[int], list[list[int]]]]:
+    """A batch of :func:`tokenize_prompt_completions` with ``joint_boundary`` off, its rows in order and identical to
+    the per-row ids."""
+    return [
+        (
+            _bound_prompt(prompt_ids, tokenizer, max_prompt_length, truncation_mode),
+            _close_completions(completion_ids, tokenizer, eos_token_ids, max_completion_length),
+        )
+        for prompt_ids, completion_ids in _tokenize_prompts_and_completions(
+            prompts, completions_per_prompt, tokenizer, max_completion_length=max_completion_length
+        )
+    ]
 
 
 def tokenize_completions_jointly(

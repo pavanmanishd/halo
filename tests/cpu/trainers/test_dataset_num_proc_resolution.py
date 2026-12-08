@@ -9,13 +9,14 @@ from functools import partial
 import pytest
 from datasets import Dataset
 
+import halo.data.pipeline.coordinated_map as coordinated_map
 import halo.trainers.preference.smpo as smpo_module
 from halo.data.pipeline.coordinated_map import (
     DATASET_NUM_PROC,
     coordinated_filter,
-    coordinated_map,
     reject_self_capturing_fn,
     resolve_map_num_proc,
+    resolve_map_workers,
 )
 from halo.data.pipeline.preferences import tokenize_preference_row
 from halo.trainers.grpo.offline.group_rows import tokenize_offline_grpo_rows
@@ -34,6 +35,23 @@ def test_explicit_value_wins():
     assert resolve_map_num_proc(3) == 3
 
 
+def _rows(count: int) -> Dataset:
+    return Dataset.from_dict({"a": list(range(count))})
+
+
+def test_a_map_this_size_runs_in_process_once_the_process_holds_cuda(monkeypatch):
+    """Forking a CUDA process copies its context, seconds a pool: one worker per few hundred rows no longer pays."""
+    monkeypatch.setattr(coordinated_map.torch.cuda, "is_initialized", lambda: True)
+    assert resolve_map_workers(19, _rows(2048)) == 1
+    assert resolve_map_workers(19, _rows(coordinated_map.ROWS_PER_CUDA_MAP_WORKER)) == 1
+    assert resolve_map_workers(19, _rows(2 * coordinated_map.ROWS_PER_CUDA_MAP_WORKER)) == 2
+
+
+def test_map_workers_keep_the_plain_budget_without_cuda(monkeypatch):
+    monkeypatch.setattr(coordinated_map.torch.cuda, "is_initialized", lambda: False)
+    assert resolve_map_workers(19, _rows(2048)) == -(-2048 // coordinated_map.ROWS_PER_MAP_WORKER)
+
+
 class _Unpicklable:
     """Stands in for a trainer holding a ProcessGroup."""
 
@@ -46,7 +64,7 @@ class _Unpicklable:
 
 def test_bound_method_rejected_for_multi_worker_map():
     with pytest.raises(TypeError, match="bound method _Unpicklable.row_fn"):
-        coordinated_map(Dataset.from_dict({"a": [1]}), _Unpicklable().row_fn, num_proc=_WORKERS)
+        coordinated_map.coordinated_map(Dataset.from_dict({"a": [1]}), _Unpicklable().row_fn, num_proc=_WORKERS)
 
 
 def test_bound_method_rejected_for_multi_worker_filter():
@@ -128,6 +146,15 @@ class PicklableTokenizer:
     bos_token = "<bos>"
 
     def __call__(self, text, add_special_tokens=False, truncation=False, max_length=None, **kwargs):
+        if isinstance(text, list):
+            return {
+                "input_ids": [
+                    self(one, add_special_tokens=add_special_tokens, truncation=truncation, max_length=max_length)[
+                        "input_ids"
+                    ]
+                    for one in text
+                ]
+            }
         ids = [10 + (len(word) % 50) for word in text.split()]
         if truncation and max_length is not None:
             ids = ids[:max_length]

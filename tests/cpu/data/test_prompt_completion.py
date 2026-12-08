@@ -6,7 +6,11 @@ import copy
 
 import pytest
 
-from halo.data.pipeline.prompt_completion import tokenize_completions_jointly, tokenize_prompt_completions
+from halo.data.pipeline.prompt_completion import (
+    tokenize_completions_jointly,
+    tokenize_prompt_completions,
+    tokenize_prompt_completions_batch,
+)
 from tests.common.models import QWEN3_0_6B
 from tests.common.tokenizers import load_cached_tokenizer
 
@@ -35,6 +39,15 @@ class CharTokenizer:
         self.eos_token_id = eos_token_id
 
     def __call__(self, text, add_special_tokens=True, truncation=False, max_length=None):
+        if isinstance(text, list):
+            return {
+                "input_ids": [
+                    self(one, add_special_tokens=add_special_tokens, truncation=truncation, max_length=max_length)[
+                        "input_ids"
+                    ]
+                    for one in text
+                ]
+            }
         ids = []
         while text:
             special = next((spelling for spelling in SPECIALS if text.startswith(spelling)), text[0])
@@ -137,6 +150,54 @@ def _tokenize_stub(tokenizer_kwargs, prompt, completions, kwargs):
 )
 def test_stub_fixture(tokenizer_kwargs, prompt, completions, kwargs, expected_prompt, expected_completions):
     assert _tokenize_stub(tokenizer_kwargs, prompt, completions, kwargs) == (expected_prompt, expected_completions)
+
+
+@pytest.mark.parametrize(
+    ("tokenizer_kwargs", "prompt", "completions", "kwargs"),
+    [case.values[:4] for name, case in CASES.items() if name.startswith("alone-")],
+    ids=[name for name in CASES if name.startswith("alone-")],
+)
+def test_a_batch_of_one_tokenizes_as_the_single_row_path(tokenizer_kwargs, prompt, completions, kwargs):
+    """The batched path the offline maps tokenize through must leave a row's ids as the single-row path had them."""
+    tokenizer = CharTokenizer(**tokenizer_kwargs)
+    budgets = {"joint_boundary": False, "eos_token_ids": frozenset(), **kwargs}
+    batch_budgets = {name: value for name, value in budgets.items() if name != "joint_boundary"}
+    assert tokenize_prompt_completions_batch([prompt], [completions], tokenizer, **batch_budgets) == [
+        tokenize_prompt_completions(prompt, completions, tokenizer, **budgets)
+    ]
+
+
+class _CountingTokenizer(CharTokenizer):
+    """Records the arity of every batch call, so one call per side of a batch is checkable."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.arities: list[int] = []
+
+    def __call__(self, text, **kwargs):
+        if isinstance(text, list):
+            self.arities.append(len(text))
+        return super().__call__(text, **kwargs)
+
+
+def test_a_multi_row_batch_costs_one_tokenizer_call_per_side_and_keeps_row_order():
+    tokenizer = _CountingTokenizer()
+    prompts = ["xya", "vwxyz", "p"]
+    completions = [["bz", "qq"], ["q"], ["qrst", "u", "vv"]]
+    budgets = {
+        "max_prompt_length": 3,
+        "max_completion_length": 3,
+        "truncation_mode": "keep_end",
+        "eos_token_ids": frozenset(),
+    }
+
+    batched = tokenize_prompt_completions_batch(prompts, completions, tokenizer, **budgets)
+
+    assert tokenizer.arities == [len(prompts), sum(len(one) for one in completions)]
+    assert batched == [
+        tokenize_prompt_completions(prompt, one, CharTokenizer(), joint_boundary=False, **budgets)
+        for prompt, one in zip(prompts, completions, strict=True)
+    ]
 
 
 # The joint cases whose boundary merges, so the split moves one prompt token into the completions.

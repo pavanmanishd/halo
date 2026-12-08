@@ -134,7 +134,7 @@ class _OneTokenTokenizer:
     eos_token_id = None
 
     def __call__(self, text, **kwargs):
-        return {"input_ids": [1]}
+        return {"input_ids": [[1] for _ in text] if isinstance(text, list) else [1]}
 
 
 _TOKENIZE_KWARGS = {

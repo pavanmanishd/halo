@@ -27,6 +27,11 @@ class _WordTokenizer:
     eos_token_id = EOS_ID
 
     def __call__(self, text, add_special_tokens=True, truncation=False, max_length=None, padding=False):
+        if isinstance(text, list):
+            return {
+                "input_ids": [[100 + i for i, _ in enumerate(one.split())] for one in text],
+                "attention_mask": [[1] * len(one.split()) for one in text],
+            }
         ids = [100 + i for i, _ in enumerate(text.split())]
         return {"input_ids": ids, "attention_mask": [1] * len(ids)}
 
