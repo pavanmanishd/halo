@@ -37,6 +37,15 @@ class _Tiny(nn.Module):
         self.lm_head = nn.Linear(640, 704, bias=False, dtype=torch.bfloat16)
 
 
+class _Square(nn.Module):
+    """A wide projection and a narrower one, both under an adapter, for the load-time warm-up's shapes."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.q_proj = nn.Linear(640, 640, bias=False, dtype=torch.bfloat16)
+        self.head = nn.Linear(640, 512, bias=False, dtype=torch.bfloat16)
+
+
 class _Untileable(nn.Module):
     """A 600-wide projection: ``_scaled_mm`` tiles its operands by 16."""
 
@@ -101,6 +110,28 @@ def test_the_one_copy_takes_half_the_weight_s_bytes(monkeypatch):
     assert base.weight_fwd.numel() * base.weight_fwd.element_size() == bf16_bytes // 2
     assert "weight_dx" not in dict(base.named_buffers())
     assert not [name for name, _ in base.named_parameters() if name == "weight"]
+
+
+def test_the_backward_s_transpose_is_compiled_before_the_weights_are_quantized(monkeypatch):
+    """A binary compiled at the first training step stalls every peer at the next collective, so each swapped shape is
+    launched once at load, in the orientation the backward asks for, before any layer is quantized."""
+    monkeypatch.setenv(FP8_FROZEN_BASE_ENV, "1")
+    model = _adapted(target_modules=["q_proj", "head"], model=_Square())
+    order: list[tuple] = []
+
+    class _Recorded(FrozenBaseFP8Linear):
+        def __init__(self, linear: nn.Linear):
+            order.append(("swap",))
+            super().__init__(linear)
+
+    monkeypatch.setattr(
+        frozen_linear, "warm_transpose_quant", lambda out, inp, device: order.append(("warm", out, inp))
+    )
+    monkeypatch.setattr(frozen_linear, "FrozenBaseFP8Linear", _Recorded)
+
+    assert swap_frozen_base_linears(model) == 2
+
+    assert order == [("warm", 640, 640), ("warm", 512, 640), ("swap",), ("swap",)], order
 
 
 def test_a_second_call_swaps_nothing(monkeypatch):
