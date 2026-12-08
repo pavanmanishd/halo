@@ -424,13 +424,14 @@ def test_the_exact_count_stops_at_the_last_layer_whose_prediction_fits():
     checkpoint keeps, so the peak grows 10 bytes per layer here."""
     step = _memory()
     predictions = {unchecked: predict_peak(step, LAYERS, unchecked) for unchecked in range(LAYERS + 1)}
-    assert predictions[0] == 100 and predictions[1] == 110 and predictions[7] == 170
+    assert predictions[0] == 100 and predictions[1] == 110 and predictions[LAYERS - 1] == 170
     # Nothing checkpointed drops the backward's recompute, so the last layer costs no extra at all here.
     assert predictions[LAYERS] == max(step.head_phase_peak + 80, step.backward_peak + 70) == 170
-    for unchecked in range(1, LAYERS):
+    for unchecked in range(1, LAYERS - 1):
         predicted = predictions[unchecked]
-        assert resolve_unchecked_layers(step, LAYERS, predicted)[0] >= unchecked
-        assert 0 <= resolve_unchecked_layers(step, LAYERS, predicted - 1)[0] < unchecked
+        assert resolve_unchecked_layers(step, LAYERS, predicted) == (unchecked, predicted)
+        assert resolve_unchecked_layers(step, LAYERS, predicted - 1)[0] == unchecked - 1
+    # That tie is the one budget two counts share, and the larger one is the one that fits it.
     assert resolve_unchecked_layers(step, LAYERS, 170) == (LAYERS, 170)
     assert resolve_unchecked_layers(step, LAYERS, 120) == (2, 120)
     # A floor names the fewest layers that stay in a checkpoint, so it caps the count from the other side.
