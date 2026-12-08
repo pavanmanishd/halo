@@ -126,8 +126,7 @@ function that reads it, with `# noqa: PLC0415` and the run path it serves: a rep
 (`clearml`, `wandb` in `halo/callbacks/generate_examples.py`), a linear-attention kernel library (`fla`, in
 `halo/kernels/fla_launch.py`, `halo/model_loading/finalization.py` and
 `halo/model_loading/liger/fused_modules.py`), a quantized reread's converter (`bitsandbytes` in
-`halo/model_loading/lazy_safetensors/conversion_selection.py`), an optional tokenizer extra (`gigatoken`,
-`awkward` in `halo/model_loading/tokenizer_backend.py`) or an S3 client (`s3fs` in
+`halo/model_loading/lazy_safetensors/conversion_selection.py`) or an S3 client (`s3fs` in
 `halo/data/sources/s3_dataset_store.py`).
 `tests/cpu/conventions/test_entrypoint_startup_imports.py` imports `scripts/training/sft.py` and
 `scripts/training/grpo/offline.py` in a subprocess and fails on any of them that third-party imports do not bind first:
