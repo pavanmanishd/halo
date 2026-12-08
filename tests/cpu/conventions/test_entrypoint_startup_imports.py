@@ -14,9 +14,9 @@ from tests.common.repo import REPO_ROOT
 
 _SCRIPTS = ("scripts/training/sft.py", "scripts/training/grpo/offline.py")
 # Read only on the path that needs each: an example-generation table (clearml), an S3-backed tree, a bitsandbytes
-# reread. fla stays out of the list because the context-parallel family map imports
-# Qwen3.5's modeling file, which binds it; offline GRPO binds bitsandbytes through TRL's vLLM generation module.
-_LATE = ("clearml", "s3fs")
+# reread, or the FlashAdamW builder. TRL binds wandb from its trainer whatever a collator does, so it stays out of the
+# list; offline GRPO binds bitsandbytes through TRL's vLLM generation module.
+_LATE = ("clearml", "s3fs", "flashoptim")
 _LATE_BY_SCRIPT = {"scripts/training/sft.py": ("bitsandbytes",), "scripts/training/grpo/offline.py": ()}
 _PROBE = """
 import contextlib, io, json, os, runpy, sys

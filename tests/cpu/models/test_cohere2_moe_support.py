@@ -17,7 +17,8 @@ from transformers.models.cohere2_moe.modeling_cohere2_moe import (
     eager_attention_forward,
 )
 
-from halo.distributed.context_parallel.families import ULYSSES_ATTENTION_MAP, Cohere2MoeUlyssesAttention
+from halo.distributed.context_parallel.families import ULYSSES_ATTENTION_MAP
+from halo.distributed.context_parallel.families.cohere2_moe import Cohere2MoeUlyssesAttention
 from halo.distributed.expert_parallel.families.cohere2_moe import EPCohere2MoELayer
 from halo.distributed.expert_parallel.families.roster import MOE_LAYER_MAP
 from halo.distributed.tensor_parallel.parallelize_attention import TP_SHARDABLE_ATTENTION_CLASSES

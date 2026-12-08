@@ -44,7 +44,8 @@ from halo.data.vlm_render import (
 )
 from halo.distributed.context_parallel import ulysses_attention
 from halo.distributed.context_parallel.config import CPConfig, CPConfigError
-from halo.distributed.context_parallel.families import ULYSSES_ATTENTION_MAP, MuseGlimmerUlyssesAttention
+from halo.distributed.context_parallel.families import ULYSSES_ATTENTION_MAP
+from halo.distributed.context_parallel.families.muse_glimmer import MuseGlimmerUlyssesAttention
 from halo.distributed.context_parallel.model_rules import reject_unsupported_ulysses_model
 from halo.distributed.context_parallel.ulysses_model import UlyssesModel, apply_ulysses_attention
 from halo.distributed.mesh import build_dp_tp_mesh, tp_submesh

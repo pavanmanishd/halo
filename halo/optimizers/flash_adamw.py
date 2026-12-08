@@ -11,11 +11,6 @@ from torch.distributed.tensor import DTensor
 from halo.optimizers.param_groups import decay_groups
 from halo.runtime.ranks import is_global_main_process
 
-try:
-    from flashoptim import FlashAdamW
-except ImportError:
-    FlashAdamW = None
-
 logger = logging.getLogger(__name__)
 
 
@@ -60,11 +55,15 @@ def build_flash_adamw_optimizer(
     decay_parameters: Collection[str] | None = None,
 ):
     """``master_weight_bits`` is 24 or 32, or ``None`` to drop the master-weight correction."""
-    if FlashAdamW is None:
+    # flashoptim is the optional 'flash-optimizers' extra, and importing its Triton kernels costs every run, including
+    # one that never selects this optimizer.
+    try:
+        from flashoptim import FlashAdamW  # noqa: PLC0415
+    except ImportError:
         raise ImportError(
             "FlashAdamW requires the 'flashoptim' package. "
             "Install with: pip install flashoptim  (or the 'flash-optimizers' uv extra)"
-        )
+        ) from None
 
     param_groups = decay_groups(model.named_parameters(), decay_parameters, weight_decay)
 

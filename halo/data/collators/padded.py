@@ -1,12 +1,10 @@
-"""Padded LM collators: completion-only masking, TRL's SFT collator with the one-document varlen set, and the CP
-route's label-preserving padder."""
+"""Padded LM collators: completion-only masking and the CP route's label-preserving padder."""
 
 from collections.abc import Callable, Mapping
 from typing import Any
 
 import torch
 from transformers import DataCollatorForLanguageModeling, PreTrainedTokenizerBase
-from trl.trainer.sft_trainer import DataCollatorForLanguageModeling as TRLDataCollatorForLanguageModeling
 
 from halo.data.completion_spans import mask_batch_to_completion_spans, resolve_span_bounds
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template, warn_if_pad_equals_eos
@@ -50,15 +48,6 @@ class DataCollatorForCompletionOnlyLM(DataCollatorForLanguageModeling):
         )
         if self.emit_varlen_one_document:
             batch.update(single_row_varlen_kwargs(batch))
-        return batch
-
-
-class DataCollatorForLanguageModelingWithVarlen(TRLDataCollatorForLanguageModeling):
-    """TRL's SFT collator, handing a one-document batch its varlen set."""
-
-    def torch_call(self, examples: list[dict[str, Any]]) -> dict[str, Any]:
-        batch = super().torch_call(examples)
-        batch.update(single_row_varlen_kwargs(batch))
         return batch
 
 
