@@ -6,11 +6,9 @@ import ast
 
 import torch
 import torch.nn as nn
-from fla.modules import l2norm as fla_l2norm
 from triton.runtime.autotuner import Autotuner
 
 from halo.env import env_flag
-from halo.kernels.gated_delta_backward import register_torch_gated_backward
 
 _L2NORM_KERNELS = ("l2norm_fwd_kernel", "l2norm_bwd_kernel")
 _L2NORM_LAUNCH_NB = 1
@@ -65,6 +63,8 @@ def patch_fla_l2norm_nb() -> None:
     ``l2norm_bwd_kernel`` and their launches get a constant one: no kernel line reads NB, yet each new value compiles and
     tunes again mid-run. A pick can change the reduction order, not the value beyond fp32 rounding. Raises where a
     kernel is not an autotuned function keyed on NB, or reads NB."""
+    from fla.modules import l2norm as fla_l2norm  # noqa: PLC0415 — only a gated-delta-rule run reads fla
+
     for name in _L2NORM_KERNELS:
         tuner = triton_autotuner(getattr(fla_l2norm, name, None))
         if tuner is not None and isinstance(tuner.fn, _ConstantNB):
@@ -85,6 +85,8 @@ def patch_fla_l2norm_nb() -> None:
 
 
 def _warm_l2norm_width(dim: int, device: torch.device) -> None:
+    from fla.modules import l2norm as fla_l2norm  # noqa: PLC0415 — only a gated-delta-rule run reads fla
+
     for dtype in _L2NORM_WARM_DTYPES:
         x = torch.randn(_L2NORM_WARM_ROWS, dim, device=device, dtype=dtype)
         y, rstd = fla_l2norm.l2norm_fwd(x)
@@ -110,6 +112,9 @@ def warm_fla_l2norm(model: nn.Module) -> None:
 def apply_fla_launch_options() -> None:
     """Idempotent; run before a loaded model's first FLA launch: the torch gated chunk backward fla selects where it
     refuses its Triton kernel, and the constant-NB q/k norm under ``HALO_FLA_L2NORM_FIXED_NB``."""
+    # fla's ops import pulls in torch's dynamo for a run that never reaches a linear-attention layer.
+    from halo.kernels.gated_delta_backward import register_torch_gated_backward  # noqa: PLC0415
+
     register_torch_gated_backward()
     if uses_fla_l2norm_fixed_nb():
         patch_fla_l2norm_nb()
