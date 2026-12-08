@@ -10,6 +10,7 @@ import torch
 from transformers import LlamaConfig, LlamaForCausalLM
 
 import halo.model_loading.parallel.loader as model_loading
+import halo.model_loading.parallel.streamed as streamed
 from halo.model_loading.parallel.loader import _load_undistributed_model
 from halo.model_loading.parallel.model_source import ModelSource
 from halo.model_loading.parallel.streamed import (
@@ -115,10 +116,15 @@ def test_the_gate_is_what_turns_it_on(checkpoint, config, gate):
         {"from_pretrained_kwargs": {"quantization_config": object()}},
         {"preserve_checkpoint_precision": True},
         {"from_pretrained_kwargs": {"module_to_save": 1}},
+        {"ranks_per_node": 8},
     ],
 )
-def test_a_load_that_changes_tensors_while_reading_keeps_from_pretrained(checkpoint, config, gate, refusal):
+def test_a_load_that_changes_tensors_while_reading_keeps_from_pretrained(
+    checkpoint, config, gate, refusal, monkeypatch
+):
     gate("1")
+    ranks = refusal.pop("ranks_per_node", 1)
+    monkeypatch.setattr(streamed, "get_local_world_size", lambda: ranks)
 
     kwargs = {"from_pretrained_kwargs": _kwargs(config), "preserve_checkpoint_precision": False} | refusal
     assert streamed_load_blocker(_source(checkpoint), _pc(), wraps_experts=False, **kwargs) is not None

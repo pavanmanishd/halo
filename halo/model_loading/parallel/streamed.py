@@ -25,7 +25,7 @@ from halo.model_loading.lazy_safetensors.meta_shell import instantiate_on_meta
 from halo.model_loading.parallel.lazy_load import load_planned_weights
 from halo.model_loading.parallel.lazy_plan import lazy_load_blocker, lazy_load_prologue
 from halo.model_loading.parallel.model_source import ModelSource
-from halo.runtime.ranks import get_global_rank, is_global_main_process
+from halo.runtime.ranks import get_global_rank, get_local_world_size, is_global_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +60,11 @@ def streamed_load_blocker(
         return "this run keeps fp32 masters beside the checkpoint's tensors"
     if wraps_experts:
         return "this run wraps the model's experts, which the load has to see before it materializes them"
+    if get_local_world_size() > 1:
+        return (
+            "every rank of a node would read the whole checkpoint at once, which only the node-throttled "
+            "from_pretrained load bounds"
+        )
     if not has_whole_model_weight_file(source.local_dir, safetensors_only=True):
         return "the checkpoint is not a whole model in safetensors shards"
     return lazy_load_blocker(source.local_dir)
