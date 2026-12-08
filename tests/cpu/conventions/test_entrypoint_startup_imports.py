@@ -13,11 +13,11 @@ import pytest
 from tests.common.repo import REPO_ROOT
 
 _SCRIPTS = ("scripts/training/sft.py", "scripts/training/grpo/offline.py")
-# Read only on the path that needs each: an example-generation table (clearml), a gated-delta-rule or
-# lightning-attention layer (fla), a bitsandbytes reread, a gigatoken method's awkward batch, an S3-backed tree. The
-# bare ``fla`` package is absent from the list because transformers' kernel dispatch imports it, then fails to resolve
-# a chain this fla release does not ship.
-_LATE = ("clearml", "fla.modules", "fla.ops.gdn2", "bitsandbytes", "awkward", "gigatoken", "s3fs")
+# Read only on the path that needs each: an example-generation table (clearml), a gigatoken method's awkward batch, an
+# S3-backed tree, a bitsandbytes reread. fla stays out of the list because the context-parallel family map imports
+# Qwen3.5's modeling file, which binds it; offline GRPO binds bitsandbytes through TRL's vLLM generation module.
+_LATE = ("clearml", "awkward", "gigatoken", "s3fs")
+_LATE_BY_SCRIPT = {"scripts/training/sft.py": ("bitsandbytes",), "scripts/training/grpo/offline.py": ()}
 _PROBE = """
 import contextlib, io, json, os, runpy, sys
 script, names = os.environ["HALO_PROBE_SCRIPT"], json.loads(os.environ["HALO_PROBE_NAMES"])
@@ -33,13 +33,17 @@ sys.stdout.write("RESULT " + json.dumps([name for name in names if name in sys.m
 
 
 def _startup_modules(script: str) -> list[str]:
-    """The ``_LATE`` packages bound in ``sys.modules`` once ``script`` has imported, from a fresh interpreter."""
+    """The ``_LATE`` and per-script packages bound in ``sys.modules`` once ``script`` has imported, from a fresh interpreter."""
     proc = subprocess.run(
         [sys.executable, "-c", _PROBE],
         capture_output=True,
         text=True,
         cwd=REPO_ROOT,
-        env={**os.environ, "HALO_PROBE_SCRIPT": str(REPO_ROOT / script), "HALO_PROBE_NAMES": json.dumps(_LATE)},
+        env={
+            **os.environ,
+            "HALO_PROBE_SCRIPT": str(REPO_ROOT / script),
+            "HALO_PROBE_NAMES": json.dumps(_LATE + _LATE_BY_SCRIPT[script]),
+        },
         check=False,
     )
     # The host venv may lack a dependency the image ships; a missing halo module is a broken import, not a gap.
