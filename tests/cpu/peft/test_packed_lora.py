@@ -158,6 +158,21 @@ def test_the_packed_groups_share_one_dropout_over_their_input(monkeypatch):
     assert len(dropped) == 14, "PEFT's own forward drops each of the fourteen adapted projections apart"
 
 
+def test_a_member_adds_its_delta_into_the_base_layers_output(pair, monkeypatch):
+    """``torch.addmm`` copies its ``input`` into a fresh result; the group writes the delta into the base's output."""
+    packed, _ = pair
+    layer = next(module for module in _adapters(packed) if getattr(module, _GROUP_ATTR, None) is not None)
+    group = getattr(layer, _GROUP_ATTR)
+    member = next(candidate for candidate in group.members if candidate.layer is layer)
+    x = torch.randn((BATCH, SEQ, layer.in_features), generator=torch.Generator().manual_seed(4))
+    expected = layer(x)
+    base = layer.base_layer(x)
+    monkeypatch.setattr(layer.base_layer, "forward", lambda *args, **kwargs: base)
+    out = group.forward(layer, member, x)
+    assert out.data_ptr() == base.data_ptr(), "the delta went into a fresh tensor, not the base's output"
+    torch.testing.assert_close(out, expected)
+
+
 def test_the_adapter_state_stays_the_per_module_tensors(pair):
     packed, reference = pair
     assert set(get_peft_model_state_dict(packed)) == set(get_peft_model_state_dict(reference))

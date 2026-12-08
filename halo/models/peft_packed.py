@@ -127,16 +127,19 @@ class _PackedGroup:
     def forward(
         self, layer: PeftLinear, member: _Member, x: torch.Tensor, *args: object, **kwargs: object
     ) -> torch.Tensor:
-        """``layer``'s base output plus its adapter delta, whose ``lora_A`` half came out of the group's GEMM."""
-        result = layer.base_layer(x, *args, **kwargs)
-        fused = torch.addmm(
-            result.reshape(-1, layer.out_features),
+        """``layer``'s base output plus its adapter delta, whose ``lora_A`` half came out of the group's GEMM.
+
+        The delta lands in the base's output in place: ``torch.addmm`` copies its ``input`` into a fresh result, a second
+        pass over every byte the base's GEMM just wrote, and the same GEMM with ``beta=1`` reads that output where it
+        stands."""
+        fused = layer.base_layer(x, *args, **kwargs)
+        fused.reshape(-1, layer.out_features).addmm_(
             self._inner_for(member, x),
             layer.lora_B[member.adapter].weight.t(),
             beta=1.0,
             alpha=layer.scaling[member.adapter],
         )
-        return fused.view(*x.shape[:-1], layer.out_features)
+        return fused
 
 
 def _members(layers: tuple[PeftLinear, ...]) -> tuple[_Member, ...]:

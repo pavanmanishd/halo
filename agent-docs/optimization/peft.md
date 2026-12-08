@@ -322,6 +322,10 @@ GEMMs and draws three dropout masks over one normed hidden state, and an MLP's g
 `lora_A` weights are concatenated into one `[Σr, in]` matrix at forward time, the input is masked once for the group, and
 each member takes its own `[rows, r]` columns and applies its own `lora_B` and scaling through one scaled `addmm`.
 
+That `addmm` adds into the base layer's output in place. The functional `torch.addmm` copies its `input` into a fresh
+result before the GEMM, which for a `[rows, 19,968]` MLP projection is the largest single copy in the step — larger
+than the delta GEMM itself — and the same GEMM with `beta=1` reads that output where it stands.
+
 One mask shared by the group and a mask of its own per adapter have the same marginal distribution on the same tensor,
 which is the only sense in which the dropout stays PEFT's: two adapters seeded alike no longer see the same pattern as
 they would apart. The parameters are untouched — `lora_A`/`lora_B` stay the per-module tensors PEFT saves, loads and
