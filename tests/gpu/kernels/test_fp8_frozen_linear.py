@@ -1,15 +1,23 @@
 #!/usr/bin/env python
 """The real ``_scaled_mm`` path the FP8 frozen base runs on a training card: the rowwise-scaled call at both of a
-layer's orientations, the fused row quantizer against the eager one byte for byte, the forward and the input gradient
-against ``F.linear`` at Muse Glimmer's dense widths in the ``[batch, seq, hidden]`` shape a model hands a projection
-with a token row and a cotangent four to eight orders down, the two e4m3 copies costing the bytes the bf16 weight did,
-and both GEMMs beating bf16's."""
+layer's orientations, the fused row quantizer against the eager one byte for byte, the transpose that builds the input
+gradient's orientation out of the one copy the layer holds against the eager form byte for byte, the forward and the
+input gradient against ``F.linear`` at Muse Glimmer's dense widths in the ``[batch, seq, hidden]`` shape a model hands a
+projection with a token row and a cotangent four to eight orders down, the one e4m3 copy costing half the bytes the bf16
+weight did, and both GEMMs and the transpose between them beating bf16's."""
 
 import torch
 import torch.nn.functional as F
 
 from halo.kernels.lowp.frozen_linear import FrozenBaseFP8Linear, _scaled_mm
 from halo.kernels.lowp.row_quant_triton import quantize_rows, quantize_rows_eager, supports_row_quant
+from halo.kernels.lowp.weight_transpose_triton import (
+    quantize_weight_rows,
+    supports_transpose_quant,
+    transpose_quant,
+    transpose_quant_eager,
+    weight_column_scale,
+)
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.rank_log import log
 
@@ -18,6 +26,8 @@ DEV = "cuda"
 # [hidden, I], as ``(out_features, in_features)``.
 SHAPES = ((6656, 6656), (19968, 6656), (6656, 19968))
 TOKENS = 4096
+# A transpose whose edges are not a whole 64-wide tile, where the kernel's masks carry the tile it cannot fill.
+TRANSPOSE_EDGES = (640, 544)
 # A model hands a projection [batch, seq, hidden]: two rows of TOKENS/2 keep the token count and the padding a batch can
 # bring.
 BATCH = 2
@@ -159,16 +169,24 @@ def check_glimmer_input_gradient() -> None:
 
 
 def check_memory() -> None:
-    """The two e4m3 copies take exactly the bytes the bf16 weight did."""
+    """The one e4m3 copy takes half the bytes the bf16 weight did, and the transpose the backward pass reads takes no
+    buffer of its own: a relaxed checkpointing plan spends exactly what the dropped copy freed."""
     linear = _frozen_linear(*SHAPES[1])
     bf16_bytes = linear.weight.numel() * linear.weight.element_size()
 
     swapped = FrozenBaseFP8Linear(linear)
 
-    copies = sum(buffer.numel() * buffer.element_size() for buffer in (swapped.weight_fwd, swapped.weight_dx))
-    assert copies == bf16_bytes, f"the two e4m3 copies take {copies} bytes where bf16 took {bf16_bytes}"
+    held = sum(
+        buffer.numel() * buffer.element_size() for buffer in (swapped.weight_fwd, swapped.scale_fwd, swapped.scale_dx)
+    )
+    assert "weight_dx" not in dict(swapped.named_buffers()), "the input gradient's orientation is held again"
+    assert held * 2 <= bf16_bytes, f"the copy takes {held} bytes where bf16 took {bf16_bytes}"
+    # The scale vectors are fp32 and the weight e4m3, so the copy alone is exactly half.
+    weight_only = swapped.weight_fwd.numel() * swapped.weight_fwd.element_size()
+    assert weight_only * 2 == bf16_bytes, f"the e4m3 weight takes {weight_only} bytes of {bf16_bytes} of bf16"
     log(
-        f"  [{SHAPES[1][0]}, {SHAPES[1][1]}]: {copies} bytes of e4m3 for {bf16_bytes} of bf16, on {swapped.weight_fwd.device}"
+        f"  [{SHAPES[1][0]}, {SHAPES[1][1]}]: {weight_only} bytes of e4m3 weight for {bf16_bytes} of bf16, "
+        f"{held} with the scales, on {swapped.weight_fwd.device}"
     )
 
 
@@ -211,6 +229,33 @@ def check_quantize_bitwise() -> None:
         log(f"  quantize [{rows}, {in_features}]: bit-identical to eager")
 
 
+def check_transpose_bitwise() -> None:
+    """The transpose that builds the input gradient's orientation, against the eager form: the same e4m3 bytes at
+    Glimmer's dense widths, and at an edge that is not a whole tile. The kernel's two fp32 multiplies are a power of two
+    each, so this is exact rather than close, and the copy it writes is what a quantization of the bound weight's
+    transpose writes, all but the elements the destination's subnormals cannot hold."""
+    for out_features, in_features in (*SHAPES, TRANSPOSE_EDGES):
+        weight = _frozen_linear(out_features, in_features).weight
+        quantized, scale = quantize_weight_rows(weight)
+        column_scale = weight_column_scale(weight)
+        assert supports_transpose_quant(quantized), "the transpose fell back to the eager form on a training card"
+
+        fused = transpose_quant(quantized, scale, column_scale)
+        eager = transpose_quant_eager(quantized, scale, column_scale)
+        direct, _ = quantize_weight_rows(weight.t())
+
+        differing = (fused.view(torch.uint8) != eager.view(torch.uint8)).nonzero()
+        assert differing.shape[0] == 0, (
+            f"[{out_features}, {in_features}]: the fused transpose differs from eager on {differing.shape[0]} elements"
+        )
+        same = (fused.view(torch.uint8) == direct.view(torch.uint8)).float().mean().item()
+        assert same >= 0.999, (
+            f"[{out_features}, {in_features}]: {1 - same:.3%} of the transposed bytes differ from quantizing the "
+            f"weight itself"
+        )
+        log(f"  transpose [{out_features}, {in_features}]: bit-identical to eager, {same:.4%} of the direct bytes")
+
+
 def _time(fn) -> float:
     fn()
     torch.cuda.synchronize()
@@ -225,11 +270,12 @@ def _time(fn) -> float:
 
 def check_speed(metrics: dict[str, float]) -> None:
     """A step's arithmetic per shape, split so a slow run names its own cause. The forward's two halves: the quantizer
-    alone and the scaled matmul alone, against bf16's ``F.linear``. The backward's, likewise: the cotangent's quantizer,
-    the dx GEMM, the copy a cotangent in the other order would pay, against bf16's own ``grad @ weight``. And the two
-    end to end: the module's forward, and the forward plus the input gradient a checkpointed LoRA step's recompute and
-    backward run, which is the pair the gate reads at the two shapes whose rows a 4,096-token step spends most of its
-    time multiplying. Every shape is measured before the gate is read, so one slow shape still reports the others."""
+    alone and the scaled matmul alone, against bf16's ``F.linear``. The backward's, likewise: the transpose that builds
+    the input gradient's orientation out of the one copy the layer holds, the cotangent's quantizer, the dx GEMM, the
+    copy a cotangent in the other order would pay, against bf16's own ``grad @ weight``. And the two end to end: the
+    module's forward, and the forward plus the input gradient a checkpointed LoRA step's recompute and backward run,
+    which is the pair the gate reads at the two shapes whose rows a 4,096-token step spends most of its time
+    multiplying. Every shape is measured before the gate is read, so one slow shape still reports the others."""
     generator = torch.Generator(device=DEV).manual_seed(4)
     gated: list[str] = []
     for out_features, in_features in SHAPES:
@@ -257,16 +303,16 @@ def check_speed(metrics: dict[str, float]) -> None:
         bf16_act = rows.detach().clone().requires_grad_(True)
         fp8_act = rows.detach().clone().requires_grad_(True)
 
+        transposed = transpose_quant(swapped.weight_fwd, swapped.scale_fwd, swapped.scale_dx)
         times = {
             "quantize": _time(lambda: quantize_rows(rows)),
+            "transpose": _time(lambda: transpose_quant(swapped.weight_fwd, swapped.scale_fwd, swapped.scale_dx)),
             "scaled_mm": _time(lambda: _scaled_mm(quantized, swapped.weight_fwd.t(), act_scale, swapped.scale_fwd)),
             "bf16_forward": _time(lambda: F.linear(rows, linear.weight)),
             "fp8_forward": _time(lambda: swapped(act)),
             "cotangent_quantize": _time(lambda: quantize_rows(flat_grad)),
             "cotangent_copy": _time(lambda: strided_grad.contiguous()),
-            "dx_matmul": _time(
-                lambda: _scaled_mm(quantized_grad, swapped.weight_dx.t(), grad_scale, swapped.scale_dx)
-            ),
+            "dx_matmul": _time(lambda: _scaled_mm(quantized_grad, transposed.t(), grad_scale, swapped.scale_dx)),
             "bf16_dx": _time(lambda: flat_grad @ linear.weight),
             "bf16_step": _time(lambda: torch.autograd.grad(linear(bf16_act), bf16_act, flat_grad)),
             "fp8_step": _time(lambda: torch.autograd.grad(swapped(fp8_act), fp8_act, flat_grad)),
@@ -278,10 +324,11 @@ def check_speed(metrics: dict[str, float]) -> None:
         metrics[f"{prefix}_step_rate"] = step_rate
         log(
             f"  {prefix}: forward quantize {times['quantize']:.3f} ms + matmul {times['scaled_mm']:.3f} ms, bf16 "
-            f"F.linear {times['bf16_forward']:.3f} ms; backward quantize {times['cotangent_quantize']:.3f} ms + dx "
-            f"matmul {times['dx_matmul']:.3f} ms, bf16 dx {times['bf16_dx']:.3f} ms, a strided cotangent's copy "
-            f"{times['cotangent_copy']:.3f} ms; forward {times['bf16_forward']:.3f}/{times['fp8_forward']:.3f} ms, "
-            f"forward+input gradient {times['bf16_step']:.3f}/{times['fp8_step']:.3f} ms = {step_rate:.2f}x"
+            f"F.linear {times['bf16_forward']:.3f} ms; backward transpose {times['transpose']:.3f} ms + quantize "
+            f"{times['cotangent_quantize']:.3f} ms + dx matmul {times['dx_matmul']:.3f} ms, bf16 dx "
+            f"{times['bf16_dx']:.3f} ms, a strided cotangent's copy {times['cotangent_copy']:.3f} ms; forward "
+            f"{times['bf16_forward']:.3f}/{times['fp8_forward']:.3f} ms, forward+input gradient "
+            f"{times['bf16_step']:.3f}/{times['fp8_step']:.3f} ms = {step_rate:.2f}x"
         )
         if in_features == GLIMMER_HIDDEN and step_rate < STEP_RATE_GATE:
             gated.append(f"{prefix} at {step_rate:.2f}x")
@@ -298,6 +345,7 @@ def run(ctx) -> dict:
     metrics: dict[str, float] = {}
     record_check(checks, "rowwise_scales", check_rowwise_scales)
     record_check(checks, "quantize_bitwise", check_quantize_bitwise)
+    record_check(checks, "transpose_bitwise", check_transpose_bitwise)
     record_check(checks, "glimmer_forward", check_glimmer_forward)
     record_check(checks, "glimmer_input_gradient", check_glimmer_input_gradient)
     record_check(checks, "memory", check_memory)

@@ -506,10 +506,17 @@ SFT-only and disables entropy logging.
 
 ## An e4m3 frozen base
 
-`HALO_FP8_FROZEN_BASE=1` holds the frozen linear under each adapter as two e4m3 weight copies and runs that linear's
-forward and input gradient through `torch._scaled_mm` (`halo/kernels/lowp/frozen_linear.py`). The forward reads
-`[N, K]` with a scale per output channel; the input gradient reads the transpose, `[K, N]`, with a scale per input
-channel, because its reduction runs over `N`, where the forward's scale cannot be factored out. Activations are
+`HALO_FP8_FROZEN_BASE=1` holds the frozen linear under each adapter as one e4m3 weight copy and runs that linear's
+forward and input gradient through `torch._scaled_mm` (`halo/kernels/lowp/frozen_linear.py`). The copy is the
+orientation the forward reads, `[N, K]`, with a scale per output channel. `_scaled_mm` multiplies a row-major `mat1`
+by a column-major `mat2` and takes no transposed operand, so the input gradient's orientation — `[K, N]`, with a scale
+per input channel, because its reduction runs over `N`, where the forward's scale cannot be factored out — is
+transposed out of that copy in the backward pass (`halo/kernels/lowp/weight_transpose_triton.py`), into a buffer the
+allocator hands to the next layer. Every weight scale is a power of two, so the transpose is an exponent shift and not
+a second rounding: `q[n, k] * scale_fwd[n] / scale_dx[k]` lands on e4m3's own grid, and the bytes it writes are the
+bytes a quantization of the weight's transpose writes, all but the elements the destination's subnormals cannot hold.
+A power-of-two scale maps a row's amax up to an octave below e4m3's largest magnitude and costs nothing there, since
+e4m3 is a float. Activations are
 quantized per token on the fly — a projection's `[batch, seq, hidden]` input flattens into token rows for both GEMMs
 and comes back in its own shape — by one Triton kernel that reads a row for its amax and again to cast it; a row's scale
 comes from its own amax with only a `1e-12` floor under it, so a cotangent's rows at 1e-8 under a mean-reduced loss keep
@@ -517,8 +524,10 @@ their full e4m3 range instead of rounding to zero
 (`halo/kernels/lowp/row_quant_triton.py`), compiled at load for each row length the run will hand it; the eager form a
 CPU build takes is the arithmetic that kernel reproduces bit for bit — a row's scale is its amax times `1/448` and its
 elements one multiply by the row's reciprocal, which is what torch's own CUDA divide does, so the inner loop stays a
-multiply and the two agree instead of landing a ulp apart. The bf16 weight is dropped: the two copies take the bytes it did, so a swapped layer
-changes no point's peak memory. `swap_frozen_base_linears` runs once, after the adapter is built
+multiply and the two agree instead of landing a ulp apart. The bf16 weight is dropped and only one e4m3 copy replaces
+it, so a swapped layer holds half the bytes it did — on Glimmer's 30B of frozen projections, about 28 GiB freed for the
+gradient-checkpointing plan to spend on layers it can leave un-checkpointed ([Callbacks → the plan](../training-methods/callbacks.md#gradientcheckpointingplancallback)).
+`swap_frozen_base_linears` runs once, after the adapter is built
 (`prepare_policy_model`, and `DistributedSFTTrainer.__init__` for the TRL-built one), and leaves everything else — LoRA
 A/B and their dropout, norms, embeddings, `lm_head`, the vision tower, and every trainable parameter — in the run dtype.
 A projection `_scaled_mm` cannot tile (an edge that is not a multiple of 16) or that is narrower than 512 channels stays
@@ -539,8 +548,11 @@ ask. Each side logs one info line naming the count it judged and the knob it jud
 Both GEMMs are a rounding away from bf16's, not bit-identical: on the CPU emulation of the scaled matmul (a cast to
 e4m3 and back, then an fp32 matmul) a Gaussian layer's output and input gradient land within 4% of bf16's relative
 Frobenius error, and the direction survives at a cosine above 0.999
-(`tests/cpu/kernels/test_fp8_frozen_linear.py`). A judged point has to measure the loss drift this leaves before
-relying on it.
+(`tests/cpu/kernels/test_fp8_frozen_linear.py`). The transposed operand costs no accuracy of its own: it dequantizes to
+the held copy's values, where requantizing an `amax / 448` grid the same way ran a layer's input gradient from 3.7% to
+4.6% off bf16's and its cosine from 0.9993 to 0.9990 — the reason the scales are powers of two
+(`tests/cpu/kernels/test_weight_transpose_triton.py`, and the `transpose_bitwise` check on a card). A judged point has to
+measure the loss drift this leaves before relying on it.
 
 The swap refuses a DoRA layer, whose magnitude vector rescales the weight it replaced, a base that is not bf16 (the
 scaled matmul returns bf16), and a trainable base. It is a training-time switch: a swapped model cannot be merged or
