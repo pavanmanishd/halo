@@ -15,6 +15,7 @@ from halo.checkpoint.weights_source import LOADED_WEIGHTS_FROM_ATTR, LOADED_WEIG
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
+from halo.env import env_flag
 from halo.model_loading.dtype import configure_float32_matmul_precision
 from halo.model_loading.liger.dispatch import apply_liger_kernel
 from halo.model_loading.model_preparation import (
@@ -39,6 +40,7 @@ from halo.model_loading.parallel.lowp_compute import apply_lowp_compute
 from halo.model_loading.parallel.model_source import ModelSource, resolve_model_source
 from halo.model_loading.parallel.mtp_head import attach_mtp_head
 from halo.model_loading.parallel.pp import load_pp_stage_model
+from halo.model_loading.parallel.streamed import FAST_START_ENV, load_streamed_model, streamed_load_blocker
 from halo.model_loading.parallel.tp import (
     load_ep_tp_model,
     load_tp_model,
@@ -170,16 +172,28 @@ def _load_undistributed_model(
         if source.random_init_seed is not None
         else {"place_on_device": False, "device_map": {"": get_local_rank()}}
     )
-    model = load_whole_model(
-        model_class,
+    blocker = streamed_load_blocker(
         source,
         pc,
-        load_phase="Model load",
-        ep_config=ep_config,
+        from_pretrained_kwargs=from_pretrained_kwargs,
         preserve_checkpoint_precision=preserve_checkpoint_precision,
-        **placement,
-        **from_pretrained_kwargs,
+        wraps_experts=wraps_experts,
     )
+    if blocker is None:
+        model = load_streamed_model(model_class, source, from_pretrained_kwargs)
+    else:
+        if env_flag(FAST_START_ENV) and is_global_main_process():
+            logger.info(f"Loading {source.name} through from_pretrained: {blocker}.")
+        model = load_whole_model(
+            model_class,
+            source,
+            pc,
+            load_phase="Model load",
+            ep_config=ep_config,
+            preserve_checkpoint_precision=preserve_checkpoint_precision,
+            **placement,
+            **from_pretrained_kwargs,
+        )
     if wraps_experts:
         model = apply_ep_layers(model, ep_config)
     mode = "Grouped GEMM EP layers (no EP distribution)" if wraps_experts else "standard DDP"

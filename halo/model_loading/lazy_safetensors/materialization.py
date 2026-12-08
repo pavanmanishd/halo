@@ -22,6 +22,7 @@ from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.checkpoint_coverage import verify_checkpoint_coverage
 from halo.model_loading.dtype import reject_fp8_tensor
 from halo.model_loading.lazy_safetensors.conversion import FanIn
+from halo.model_loading.lazy_safetensors.pinned_stream import PinnedTensorReader, load_threads, prefetch
 from halo.models.introspection.param_roles import fp32_pinned_names
 
 logger = logging.getLogger(__name__)
@@ -128,13 +129,19 @@ def assign_tensor_to_model(model: nn.Module, key: str, tensor: torch.Tensor, *, 
 
 class SafetensorsWeightLoader:
     """Materializes weight plans from a checkpoint whose index is ``weight_map``. Plan-named shards open before any
-    read, so a missing one fails first; a shard reached only through a fan-in sibling opens on first use."""
+    read, so a missing one fails first; a shard reached only through a fan-in sibling opens on first use.
 
-    def __init__(self, model_path: str, weight_map: dict[str, str], device: str = "cpu"):
+    ``threads`` above 1 reads the plans through that many threads, each staging its shard bytes in pinned memory so the
+    device copy overlaps the next read: the tensors assigned, and the order they are assigned in, are the serial load's.
+    """
+
+    def __init__(self, model_path: str, weight_map: dict[str, str], device: str = "cpu", *, threads: int = 0):
         self._model_path = model_path
         self._weight_map = weight_map
         self._device = device
         self._handles: dict = {}
+        self._threads = threads
+        self._streamer = PinnedTensorReader(model_path, device) if threads > 1 else None
 
     def load_into_model(
         self,
@@ -152,9 +159,9 @@ class SafetensorsWeightLoader:
             for shard_file in sorted({plan.shard_file for plan in live}):
                 self._handle(shard_file)
             expert_sharded = 0
-            for plan in live:
+            reads = [partial(self._read_for, model, plan) for plan in live]
+            for plan, tensor in zip(live, prefetch(reads, workers=self._read_workers(live)), strict=True):
                 # Ops act on non-shard dims (asserted at planning), so the ranged reads stay valid.
-                tensor = materialize_weight_plan(plan, self._read)
                 sharded = plan.action == WeightAction.EXPERT_SHARD
                 verify_loaded_shape(
                     model,
@@ -175,6 +182,25 @@ class SafetensorsWeightLoader:
             logger.info(f"Loaded {len(live)} parameters ({expert_sharded} expert-sharded) to device={self._device}")
         finally:
             self._handles.clear()
+            if self._streamer is not None:
+                self._streamer.close()
+
+    def _read_workers(self, plans: list[WeightPlan]) -> int:
+        """The threads this load reads with. A plan that reads through safetensors keeps the load serial: its handles
+        are shared, and its ranged reads and conversion ops were never written for more than one thread."""
+        streamable = all(plan.action is WeightAction.REPLICATE and not plan.ops for plan in plans)
+        return self._threads if streamable else 1
+
+    def _read_for(self, model: nn.Module, plan: WeightPlan) -> torch.Tensor:
+        """``plan``'s tensor: one the shard holds whole, at the target's own dtype and shape, is copied straight from
+        pinned staging, and anything else goes through the plan's read and its conversion ops."""
+        if self._streamer is not None and plan.action is WeightAction.REPLICATE and not plan.ops:
+            target = _target_tensor(model, plan.model_key)
+            if isinstance(target, torch.Tensor):
+                streamed = self._streamer.read(plan.shard_file, plan.disk_key, dtype=target.dtype, shape=target.shape)
+                if streamed is not None:
+                    return streamed
+        return materialize_weight_plan(plan, self._read)
 
     def _handle(self, shard_file: str):
         handle = self._handles.get(shard_file)
@@ -383,7 +409,7 @@ def stream_planned_weights(
     # Before the stream, with the planned set final: a task head the checkpoint lacks (``score`` on a CausalLM
     # base) is nobody else's to initialize, and the trainer's meta sweep would hand it per-rank garbage.
     run(partial(init_checkpoint_absent_modules, model, planned, device, label, dtype=dtype))
-    loader = SafetensorsWeightLoader(model_path, weight_map, device=device)
+    loader = SafetensorsWeightLoader(model_path, weight_map, device=device, threads=load_threads())
     run(partial(loader.load_into_model, model, plans, dtype=dtype, keep_fp32=keep_fp32))
     gc.collect()
     if torch.cuda.is_available():

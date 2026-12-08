@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import socket
 import traceback
 from dataclasses import dataclass
@@ -50,6 +51,10 @@ HUB_SUBFOLDER_IGNORE_PATTERNS = ("*/*",)
 _LOCAL_DIRECTORY = "a local directory"
 # transformers' gate refusing a config whose class is remote code the caller did not trust.
 _REMOTE_CODE_GATE = "resolve_trust_remote_code"
+
+# A revision naming a commit, whose files can never change under it: unlike a branch or a tag, listing it again can only
+# return what this rank's cache holds already.
+_PINNED_COMMIT = re.compile(r"[0-9a-fA-F]{40}")
 
 # Warn once per model path, not once per call: the probe runs from several call sites per rank.
 _name_heuristic_warned: set[str] = set()
@@ -124,6 +129,30 @@ def _weight_files(snapshot: str) -> tuple[str, ...]:
     return (*index, *layout.shard_files, *legacy)
 
 
+def _complete_cached_snapshot(
+    model_name_or_path: str, revision: str | None, *, fetch: bool, whole_repo: bool
+) -> str | None:
+    """The snapshot this rank's cache already holds for a pinned commit, when it holds every weight file.
+
+    Resolving a pinned commit through the Hub costs seconds of a large model's start-up and cannot return another file
+    list: the commit's contents are fixed. A cache that lacks a weight file is fetched as before, and a branch or tag
+    can move, so both go through the Hub."""
+    if not fetch or whole_repo or is_offline_mode() or _PINNED_COMMIT.fullmatch(revision or "") is None:
+        return None
+    try:
+        snapshot = snapshot_download(
+            model_name_or_path,
+            revision=revision,
+            local_files_only=True,
+            ignore_patterns=list(HUB_SUBFOLDER_IGNORE_PATTERNS),
+        )
+    except (HFValidationError, LocalEntryNotFoundError):
+        return None
+    if all(os.path.isfile(os.path.join(snapshot, name)) for name in _weight_files(snapshot)):
+        return snapshot
+    return None
+
+
 def _resolve_on_this_rank(
     model_name_or_path: str, revision: str | None, *, fetch: bool, whole_repo: bool
 ) -> _SourceView:
@@ -133,12 +162,14 @@ def _resolve_on_this_rank(
     if os.path.isdir(model_name_or_path):
         return _SourceView(_LOCAL_DIRECTORY)
     try:
-        snapshot = snapshot_download(
-            model_name_or_path,
-            revision=revision,
-            local_files_only=not fetch or is_offline_mode(),
-            ignore_patterns=None if whole_repo else list(HUB_SUBFOLDER_IGNORE_PATTERNS),
-        )
+        snapshot = _complete_cached_snapshot(model_name_or_path, revision, fetch=fetch, whole_repo=whole_repo)
+        if snapshot is None:
+            snapshot = snapshot_download(
+                model_name_or_path,
+                revision=revision,
+                local_files_only=not fetch or is_offline_mode(),
+                ignore_patterns=None if whole_repo else list(HUB_SUBFOLDER_IGNORE_PATTERNS),
+            )
     except (HFValidationError, LocalEntryNotFoundError) as exc:
         raise FileNotFoundError(_unresolvable_reason(model_name_or_path, revision, exc if fetch else None)) from exc
     return _SourceView(os.path.basename(snapshot), snapshot, _weight_files(snapshot))
