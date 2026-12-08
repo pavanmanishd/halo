@@ -15,12 +15,20 @@ from trl.trainer.utils import entropy_from_logits
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.lowp.frozen_linear import swap_frozen_base_linears
+from halo.model_loading.liger.cross_entropy import (
+    SUPERVISED_HEAD_LOSS_ENV,
+    FusedHeadLossUnavailable,
+    install_supervised_head_loss,
+    supervised_head_loss_enabled,
+)
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import expert_load_token_weights
 from halo.models.moe.config_fields import require_router_aux_loss_coef
 from halo.models.mtp.acceptance import MTP_ACCEPTANCE_GREEDY, MTP_ACCEPTANCE_TV, MTP_SCORED_POSITIONS, MTP_TOP1
+from halo.models.mtp.head import find_mtp_head
+from halo.models.peft_packed import install_packed_lora
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
@@ -130,6 +138,8 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     # False for a subclass whose own loss records none of the loss metrics below: their per-log flush would be a
     # world collective carrying nothing.
     RECORDS_LOSS_METRICS: ClassVar[bool] = True
+    # Read before `__init__` on a hand-built trainer, which skips the per-run assignment.
+    _supervised_head_loss: ClassVar[bool] = False
 
     def __init__(self, *args, **kwargs):
         _replace_chunked_nll_loss_type(get_ctor_config(args, kwargs, _CTOR_POSITIONS))
@@ -149,8 +159,55 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         self._configure_distributed_modes()
         # TRL built the adapter here, so the frozen base it left in place is what the swap reads.
         swap_frozen_base_linears(self.model, training_config=self.args)
+        install_packed_lora(self.model)
+        self._supervised_head_loss = self._install_supervised_head_loss()
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
+
+    def _install_supervised_head_loss(self) -> bool:
+        """Score the loss through the fused head on the positions whose shifted label is kept, where this trainer's
+        loss is the model's own and nothing else in the forward reads its labels; otherwise state why the run keeps
+        the full-logits loss."""
+        if not supervised_head_loss_enabled():
+            return False
+        model = self._top_level_model()
+        reason = self._supervised_head_loss_refusal(model)
+        if reason is None:
+            try:
+                install_supervised_head_loss(model)
+            except FusedHeadLossUnavailable as error:
+                reason = str(error)
+        if reason is not None:
+            logger.warning(
+                f"{SUPERVISED_HEAD_LOSS_ENV} is set but not engaged: {reason}. Training with the full-logits loss."
+            )
+            return False
+        if is_global_main_process():
+            logger.info(
+                "Supervised head loss: the backbone runs unchanged and the fused head scores only the positions whose "
+                "shifted label is kept."
+            )
+        return True
+
+    def _supervised_head_loss_refusal(self, model) -> str | None:
+        config = self.parallelism_config
+        if type(self) is not DistributedSFTTrainer:
+            return f"{type(self).__name__} scores its own loss"
+        if config.world_size != 1:
+            return f"world_size={config.world_size}, and the fused head is validated single-process"
+        if config.is_cp_mode:
+            return "context parallelism scores its own chunk of the sequence"
+        if not torch.cuda.is_available():
+            return "Liger's fused linear cross-entropy is CUDA-only"
+        if getattr(self.args, "loss_type", "nll") != "nll":
+            return f"loss_type={getattr(self.args, 'loss_type', None)!r}"
+        if self.label_smoother is not None or self.compute_loss_func is not None:
+            return "a label smoother or compute_loss_func consumes the labels"
+        if self.aux_loss_enabled:
+            return "the router auxiliary loss needs the model's own labels forward"
+        if find_mtp_head(model) is not None:
+            return "an MTP head reads the model's labels forward"
+        return None
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where

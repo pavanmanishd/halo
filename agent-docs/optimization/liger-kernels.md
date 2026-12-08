@@ -142,6 +142,29 @@ sites, warning on a request, and `cross_entropy` serves the loss.
 
 `glm4_moe` (full GLM-4.5/4.7) has no EP layer, doc page or example in Halo, so it has no spec either.
 
+### The supervised head loss
+
+`HALO_SUPERVISED_HEAD_LOSS=1` scores an SFT run's loss with the head folded in, on the positions a shift keeps:
+`fused_head_ce_sum` applies the family's [`HeadTransform`](../models/adding-a-model.md#declare-the-head-transform) —
+hidden scale, logit scale, softcap and vocabulary cut — inside Liger's fused linear cross-entropy, so the `[tokens,
+vocab]` plane exists neither in the forward nor in the backward. That head transform is exactly what
+`fused_linear_cross_entropy` cannot reproduce unfused (a softcap or a vocabulary cut makes the dispatch refuse it), and
+it is why a family like Muse Glimmer scores its own head eagerly: the kernel carries the softcap instead.
+
+The trainer installs it in place of the model's forwards (`install_supervised_head_loss`), which then runs the same
+backbone call and hands the kernel only the rows whose shifted label is not `-100`, gathered out of the hidden states.
+A recipe that trains on the completions (`train_on_completions_only`) therefore multiplies the kept rows by a fifth or
+less of the plane, and the head's share of the step drops with the vocabulary. The kernel writes the activation and
+weight gradients in its forward, chunked by its own token budget, so the activation checkpointing plan has less to
+recompute rather than more.
+
+It engages only on one process, on CUDA, at `loss_type: nll`, and where nothing else in the forward reads the labels:
+a label smoother, `compute_loss_func`, a router auxiliary loss and an MTP head all keep the full-logits loss, and the
+trainer logs one WARNING naming the reason. The reduction is the run's own — the mean over the kept positions, or the
+trainer's `num_items_in_batch` — and the value is a rounding off the full-logits loss: the kernel accumulates its logits
+in fp32 where the eager head rounds them to bf16 first, and the logit scale folds onto the hidden states. A judged point
+needs its loss drift measured, as [`HALO_FP8_FROZEN_BASE`](peft.md#an-e4m3-frozen-base) does.
+
 ### Upstream-covered families the toolkit extends
 
 Qwen3 MoE, Qwen3.5 / 3.6, Qwen3-Next, GptOss and Gemma 4 resolve to a Halo applier that delegates: upstream
