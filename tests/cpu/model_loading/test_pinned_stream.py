@@ -15,7 +15,7 @@ from halo.model_loading.lazy_safetensors.materialization import (
     WeightAction,
     WeightPlan,
 )
-from halo.model_loading.parallel.pinned_stream import (
+from halo.model_loading.lazy_safetensors.pinned_stream import (
     PinnedTensorReader,
     prefetch,
     read_payloads,

@@ -181,6 +181,16 @@ knowledge: the conversion-op vocabulary and the key plan translated into it (`co
 transformers conversions a load plans with (`conversion_selection.py`), per-key weight plans and the shared
 stream tail (`materialization.py`), and meta-shell instantiation (`meta_shell.py`).
 
+`materialization.py` reads each planned tensor through `halo/model_loading/lazy_safetensors/pinned_stream.py`, which stages a
+shard's payload bytes in pinned host buffers with `pread` on a pool of threads and hands each one to a `copy_` the
+device completes while the next read runs; `from_pretrained` instead reads a tensor into pageable memory and waits for
+the driver's staged copy, per key, which is most of a 30B model's load. `loader.py` also routes a one-device dense load
+through the planner's whole-checkpoint plan (`streamed.py`) behind `HALO_FAST_START`, with every condition that would
+change what the load produces — a quantized checkpoint, a resume that preserves its precision, fp32 masters, wrapped
+experts, a random init, a family the planner cannot read — falling back to `from_pretrained` and naming itself in the
+log. `model_source.py` resolves a pinned commit from a cache that already holds its weight files without asking the Hub
+for a file list that cannot have changed.
+
 The FSDP2, HSDP, and TP axes ride a torch `DeviceMesh` (`halo/distributed/mesh.py`); EP and CP use
 hand-built groups (`build_groups`) whose all-to-all patterns do not map to a mesh. The trainer reads
 the mesh groups (DP, TP) through the mesh accessors (`dp_group`, `tp_group`) and the expert
