@@ -134,6 +134,13 @@ function that reads it, with `# noqa: PLC0415` and the run path it serves: a rep
 the context-parallel family map binds `fla` through Qwen3.5's modeling file, and TRL's vLLM generation module binds
 `bitsandbytes` under offline GRPO.
 
+Liger's own registry is deferred at a coarser grain: `upstream_liger_appliers()`
+(`halo/model_loading/liger/applier.py`) imports Liger's `model_type` → applier registry on first read, and each toolkit
+applier resolves its upstream entry, its knob defaults and its signature from that registry. Liger's registry imports a
+fused forward for every family it supports, so the chain would otherwise run on every launch; a run that never applies
+Liger, or applies only the toolkit's scoped cross-entropy patch, never reads it, and
+`liger_kernel.transformers.monkey_patch` stays unbound at start-up.
+
 ## Trainers
 
 Every distributed trainer uses multiple inheritance: a base trainer (`trl.SFTTrainer`,

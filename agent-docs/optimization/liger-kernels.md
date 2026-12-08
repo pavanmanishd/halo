@@ -255,7 +255,7 @@ Precedence is generic defaults < per-model defaults < user keys, and user keys w
 force-offs ([below](#ep--cp--tp--pp-behavior)), the wrapper and prefix-LM force-offs, the
 [routed-experts](#routed-experts) force-off and the `layer_norm` force-off, which overwrite an explicit `true`.
 
-Per-model defaults are read off each applier's own signature (`_PER_MODEL_DEFAULTS`), derived from the spec's
+Per-model defaults are read off each applier's own signature (`_per_model_defaults`), derived from the spec's
 `flce_default`, set by the four large-vocabulary families above and nothing else.
 
 Halo overrides two library defaults. It turns TRL's `use_liger_kernel=False` to `True` through
