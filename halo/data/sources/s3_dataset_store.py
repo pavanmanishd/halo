@@ -9,7 +9,6 @@ import re
 import uuid
 from typing import Any
 
-import s3fs
 from datasets import Dataset, DatasetDict, load_from_disk
 
 from halo.checkpoint.atomic import staged_file
@@ -43,6 +42,8 @@ _shared_control_reads: dict[tuple[str, str], tuple[bool, Any]] = {}
 
 def read_json_from_s3(bucket: str, key: str) -> Any:
     """Through s3fs on the default chain; ``FileNotFoundError`` for an absent key, others for an unreachable S3."""
+    import s3fs  # noqa: PLC0415 — only an S3-backed tree builds a filesystem
+
     fs = s3fs.S3FileSystem()
     fs.invalidate_cache()  # s3fs instances are cached; a stale dircache would serve a deleted key
     with fs.open(f"{bucket}/{key}", "r") as f:
