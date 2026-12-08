@@ -160,7 +160,7 @@ class SafetensorsWeightLoader:
                 self._handle(shard_file)
             expert_sharded = 0
             reads = [partial(self._read_for, model, plan) for plan in live]
-            for plan, tensor in zip(live, prefetch(reads, workers=self._threads), strict=True):
+            for plan, tensor in zip(live, prefetch(reads, workers=self._read_workers(live)), strict=True):
                 # Ops act on non-shard dims (asserted at planning), so the ranged reads stay valid.
                 sharded = plan.action == WeightAction.EXPERT_SHARD
                 verify_loaded_shape(
@@ -184,6 +184,12 @@ class SafetensorsWeightLoader:
             self._handles.clear()
             if self._streamer is not None:
                 self._streamer.close()
+
+    def _read_workers(self, plans: list[WeightPlan]) -> int:
+        """The threads this load reads with. A plan that reads through safetensors keeps the load serial: its handles
+        are shared, and its ranged reads and conversion ops were never written for more than one thread."""
+        streamable = all(plan.action is WeightAction.REPLICATE and not plan.ops for plan in plans)
+        return self._threads if streamable else 1
 
     def _read_for(self, model: nn.Module, plan: WeightPlan) -> torch.Tensor:
         """``plan``'s tensor: one the shard holds whole, at the target's own dtype and shape, is copied straight from

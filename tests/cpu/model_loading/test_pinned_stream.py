@@ -135,6 +135,25 @@ def test_a_threaded_load_assigns_what_the_serial_load_did(tmp_path, monkeypatch)
         assert torch.equal(threaded[plan.model_key].view(torch.uint8), tensors[plan.disk_key].view(torch.uint8))
 
 
+def test_a_plan_the_reader_cannot_serve_keeps_the_load_serial(tmp_path):
+    """A ranged read or a conversion op goes through safetensors handles the reader does not own, so the load keeps
+    one thread even where the rest of the plans could have read ahead."""
+    directory, tensors = _checkpoint(tmp_path)
+    whole = WeightPlan(WeightAction.REPLICATE, SHARD, "lin.weight", "lin.weight")
+    sharded = WeightPlan(WeightAction.EXPERT_SHARD, SHARD, "index", "index", shard_dim=0, shard_start=0, shard_end=10)
+    model = _Tiny()
+    loader = SafetensorsWeightLoader(
+        str(directory), {plan.disk_key: SHARD for plan in (whole, sharded)}, device="cpu", threads=4
+    )
+    assert loader._read_workers([whole]) == 4, "a whole-tensor load reads ahead"
+    assert loader._read_workers([whole, sharded]) == 1
+
+    loader.load_into_model(model, [whole, sharded])
+
+    assert torch.equal(model.lin.weight, tensors["lin.weight"])
+    assert torch.equal(model.index, tensors["index"])
+
+
 def test_the_window_bounds_what_the_workers_hold(tmp_path):
     """A run-ahead worker has already allocated its tensor; unbounded, a load materializes the whole model first."""
     in_flight, peak = 0, 0
