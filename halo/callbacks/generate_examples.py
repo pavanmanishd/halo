@@ -1,15 +1,14 @@
 """Sample generations at eval time, parallelism-aware."""
 
+from __future__ import annotations
+
 import logging
 import random
 from contextlib import contextmanager
+from typing import TYPE_CHECKING
 
-import pandas as pd
 import torch
 import torch.distributed as dist
-import wandb
-from clearml import Task
-from datasets import Dataset
 from tabulate import tabulate
 from torch.distributed.tensor import DTensor
 from tqdm import tqdm
@@ -27,6 +26,10 @@ from halo.distributed.pipeline_parallel.stage import PipelineStageModule
 from halo.models.introspection.unwrapping import unwrap_framework_wrappers
 from halo.runtime.collectives import barrier
 from halo.runtime.ranks import get_global_rank, get_global_world_size, is_global_main_process
+
+if TYPE_CHECKING:
+    import pandas as pd
+    from datasets import Dataset
 
 logger = logging.getLogger(__name__)
 
@@ -106,7 +109,7 @@ class GenerateExamplesCallback(TrainerCallback):
         self.samples = self.dataset.select(sample_indices)
 
     @classmethod
-    def from_config(cls, args, training_config, generate_dataset, tokenizer) -> "GenerateExamplesCallback | None":
+    def from_config(cls, args, training_config, generate_dataset, tokenizer) -> GenerateExamplesCallback | None:
         """``None`` unless ``args.generate_eval_examples`` is set and ``generate_dataset`` carries tokenized
         ``input_ids``, since generation replays the tokenized prompt."""
         if not args.generate_eval_examples:
@@ -155,6 +158,8 @@ class GenerateExamplesCallback(TrainerCallback):
                 records = self._generate_split_ranks(model)
 
         if is_global_main_process() and records:
+            import pandas as pd  # noqa: PLC0415 — absent from a run that never generates examples
+
             combined_df = pd.DataFrame(records)
             self._log_results(combined_df, state)
             n_print = min(3, len(combined_df))
@@ -221,6 +226,8 @@ class GenerateExamplesCallback(TrainerCallback):
 
     def _log_results(self, df: pd.DataFrame, state: TrainerState):
         if self.logger_backend == "clearml":
+            from clearml import Task  # noqa: PLC0415 — optional reporting backend
+
             task = Task.current_task()
             if task:
                 task_logger = task.get_logger()
@@ -231,4 +238,6 @@ class GenerateExamplesCallback(TrainerCallback):
                     table_plot=df,
                 )
         elif self.logger_backend == "wandb":
+            import wandb  # noqa: PLC0415 — optional reporting backend
+
             wandb.log({f"eval/generated_text_{state.global_step}": wandb.Table(dataframe=df)})
