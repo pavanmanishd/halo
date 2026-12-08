@@ -1,6 +1,7 @@
 """The FP8 frozen base: only an adapter's frozen linear is swapped, only where a micro-batch carries the tokens the
-swap pays for, the swap costs no bytes, and on the CPU emulation of the scaled matmul its output and input gradient stay
-within 5% of bf16's while the weight takes no gradient."""
+swap pays for, the one copy it holds takes half the weight's bytes and the input gradient's orientation is transposed
+out of it in the backward pass, and on the CPU emulation of the scaled matmul its output and input gradient stay within
+5% of bf16's while the weight takes no gradient."""
 
 import logging
 from types import SimpleNamespace
@@ -11,7 +12,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from peft import LoraConfig, inject_adapter_in_model
 
-from halo.kernels.lowp import frozen_linear, row_quant_triton
+from halo.kernels.lowp import frozen_linear, row_quant_triton, weight_transpose_triton
 from halo.kernels.lowp.frozen_linear import (
     FP8_FROZEN_BASE_ENV,
     FP8_MIN_TOKENS_ENV,
@@ -88,7 +89,9 @@ def test_only_the_adapters_frozen_base_is_swapped(monkeypatch):
     assert model.lm_head.weight.dtype is torch.bfloat16
 
 
-def test_the_two_copies_take_the_weight_s_bytes(monkeypatch):
+def test_the_one_copy_takes_half_the_weight_s_bytes(monkeypatch):
+    """The other orientation is built in the backward pass instead of held, which is the whole of what a relaxed
+    checkpointing plan has to spend."""
     monkeypatch.setenv(FP8_FROZEN_BASE_ENV, "1")
     model = _adapted(target_modules=["q_proj"])
     bf16_bytes = model.q_proj.base_layer.weight.numel() * 2
@@ -96,7 +99,7 @@ def test_the_two_copies_take_the_weight_s_bytes(monkeypatch):
     swap_frozen_base_linears(model)
     base = model.q_proj.base_layer
     assert base.weight_fwd.numel() * base.weight_fwd.element_size() == bf16_bytes // 2
-    assert base.weight_dx.numel() * base.weight_dx.element_size() == bf16_bytes // 2
+    assert "weight_dx" not in dict(base.named_buffers())
     assert not [name for name, _ in base.named_parameters() if name == "weight"]
 
 
@@ -450,3 +453,42 @@ def test_a_channel_a_global_scale_would_flush_survives_the_row_scale():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_the_input_gradient_transposes_the_copy_the_forward_reads(monkeypatch):
+    """One copy is held, in the forward's orientation. The backward hands the transposer that copy with its own scale
+    and the input gradient's, and reads the orientation it returns."""
+    linear = _random_linear(1024, 512)
+    swapped = FrozenBaseFP8Linear(linear)
+    calls = []
+    real = frozen_linear.transpose_quant
+
+    def recording(weight, src_scale, dst_scale):
+        built = real(weight, src_scale, dst_scale)
+        calls.append({"weight": (tuple(weight.shape), weight.dtype), "out": (tuple(built.shape), built.dtype)})
+        return built
+
+    monkeypatch.setattr(frozen_linear, "transpose_quant", recording)
+    act = torch.randn(16, 1024, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(15), requires_grad=True)
+
+    swapped(act).sum().backward()
+
+    assert calls == [{"weight": ((512, 1024), torch.float8_e4m3fn), "out": ((1024, 512), torch.float8_e4m3fn)}], calls
+    assert act.grad is not None and act.grad.abs().max() > 0
+
+
+def test_the_transposed_operand_is_a_quantization_of_the_bound_weight():
+    """The transpose rescales by a power of two, so the e4m3 bytes it writes are the bytes a quantization of the bound
+    weight's transpose would have written, all but the elements the destination's subnormals cannot hold."""
+    linear = _random_linear(768, 1024, seed=17)
+    swapped = FrozenBaseFP8Linear(linear)
+    direct, _ = weight_transpose_triton.quantize_weight_rows(linear.weight.t())
+
+    built = frozen_linear.transpose_quant(swapped.weight_fwd, swapped.scale_fwd, swapped.scale_dx)
+
+    same = (built.view(torch.uint8) == direct.view(torch.uint8)).float().mean().item()
+    assert same >= 0.999, f"{1 - same:.3%} of the transposed bytes differ from quantizing the weight itself"
+    dequantized = built.float() * swapped.scale_dx.t()
+    held = (swapped.weight_fwd.float() * swapped.scale_fwd.t()).t()
+    steps = ((dequantized - held) / swapped.scale_dx.t()).abs()
+    assert steps.max() <= 1.0, f"a differing element is {steps.max():.2f} e4m3 steps from the copy it came from"

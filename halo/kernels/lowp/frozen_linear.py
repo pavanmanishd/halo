@@ -1,8 +1,10 @@
 """A frozen LoRA base's dense linears on e4m3 weights: the forward and the input gradient through ``_scaled_mm``.
 
-The weight is quantized once into the two orientations its two GEMMs read and the bf16 copy is dropped, so a swapped
-layer occupies the bytes it did; every layer that is not an adapter's frozen base, and every trainable parameter,
-stays in the run's dtype.
+The weight is quantized once, into the orientation the forward reads, and the bf16 copy is dropped: a swapped layer
+takes half the bytes it did. The input gradient's orientation — the transpose, which ``_scaled_mm`` will not read out
+of the copy the forward holds — is rebuilt from it in the backward pass, exactly, because every weight scale is a power
+of two (:mod:`~halo.kernels.lowp.weight_transpose_triton`). Every layer that is not an adapter's frozen base, and every
+trainable parameter, stays in the run's dtype.
 """
 
 from __future__ import annotations
@@ -16,6 +18,12 @@ from torch.autograd import Function
 
 from halo.env import env_flag, env_int
 from halo.kernels.lowp.row_quant_triton import quantize_rows, warm_row_quant
+from halo.kernels.lowp.weight_transpose_triton import (
+    quantize_weight_rows,
+    transpose_quant,
+    warm_transpose_quant,
+    weight_column_scale,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -75,26 +83,28 @@ def _scaled_mm(mat1: torch.Tensor, mat2: torch.Tensor, scale1: torch.Tensor, sca
 
 class _FrozenBaseFP8LinearFn(Function):
     @staticmethod
-    def forward(ctx, act, weight_fwd, scale_fwd, weight_dx, scale_dx, bias) -> torch.Tensor:
-        ctx.save_for_backward(weight_dx, scale_dx)
+    def forward(ctx, act, weight_fwd, scale_fwd, scale_dx, bias) -> torch.Tensor:
+        ctx.save_for_backward(weight_fwd, scale_fwd, scale_dx)
         quantized, scale = quantize_rows(act)
         out = _scaled_mm(quantized, weight_fwd.t(), scale, scale_fwd)
         return out if bias is None else out + bias
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
-        weight_dx, scale_dx = ctx.saved_tensors
+        weight_fwd, scale_fwd, scale_dx = ctx.saved_tensors
+        weight_dx = transpose_quant(weight_fwd, scale_fwd, scale_dx)
         quantized, scale = quantize_rows(grad_output)
         grad_act = _scaled_mm(quantized, weight_dx.t(), scale, scale_dx)
-        grad_bias = grad_output.sum(dim=0) if ctx.needs_input_grad[5] else None
-        return grad_act, None, None, None, None, grad_bias
+        grad_bias = grad_output.sum(dim=0) if ctx.needs_input_grad[4] else None
+        return grad_act, None, None, None, grad_bias
 
 
 class FrozenBaseFP8Linear(nn.Module):
-    """A frozen ``nn.Linear``'s weight as the two e4m3 copies its two GEMMs read. ``weight_fwd`` is ``[N, K]`` with a
-    scale per output channel, ``weight_dx`` the transpose, ``[K, N]``, with one per input channel; together they take
-    the bytes the bf16 weight did. Only the input's gradient comes back out, which is what a frozen base owes. A
-    batched input's leading dimensions flatten into token rows for the GEMMs and come back on the way out."""
+    """A frozen ``nn.Linear``'s weight as one e4m3 copy: ``weight_fwd`` is ``[N, K]`` with a power-of-two scale per
+    output channel, which is the orientation the forward reads, and it takes half the bytes the bf16 weight did. The
+    input gradient's orientation, ``[K, N]`` with a scale per input channel (``scale_dx``, held either way), is
+    transposed out of it in the backward pass. Only the input's gradient comes back out, which is what a frozen base
+    owes. A batched input's leading dimensions flatten into token rows for the GEMMs and come back on the way out."""
 
     def __init__(self, linear: nn.Linear):
         super().__init__()
@@ -110,11 +120,10 @@ class FrozenBaseFP8Linear(nn.Module):
             )
         weight = linear.weight.detach()
         self.in_features, self.out_features = linear.in_features, linear.out_features
-        weight_fwd, scale_fwd = quantize_rows(weight)
-        weight_dx, scale_dx = quantize_rows(weight.t())
+        weight_fwd, scale_fwd = quantize_weight_rows(weight)
+        scale_dx = weight_column_scale(weight)
         self.register_buffer("weight_fwd", weight_fwd)
         self.register_buffer("scale_fwd", scale_fwd.reshape(1, -1))
-        self.register_buffer("weight_dx", weight_dx)
         self.register_buffer("scale_dx", scale_dx.reshape(1, -1))
         self.bias = None
         if linear.bias is not None:
@@ -122,9 +131,7 @@ class FrozenBaseFP8Linear(nn.Module):
 
     def forward(self, act: torch.Tensor) -> torch.Tensor:
         rows = act.reshape(-1, self.in_features)
-        out = _FrozenBaseFP8LinearFn.apply(
-            rows, self.weight_fwd, self.scale_fwd, self.weight_dx, self.scale_dx, self.bias
-        )
+        out = _FrozenBaseFP8LinearFn.apply(rows, self.weight_fwd, self.scale_fwd, self.scale_dx, self.bias)
         return out.reshape(*act.shape[:-1], self.out_features)
 
     def extra_repr(self) -> str:
@@ -208,15 +215,17 @@ def swap_frozen_base_linears(model: nn.Module, *, training_config: object | None
                 or "the model holds no adapter on a plain nn.Linear",
             )
         return 0
-    # Before the weights are quantized, whose two orientations are the two row lengths the step's activations take: a
-    # binary compiled at the first training step stalls every peer at the next collective.
+    # Before the weights are quantized: the row lengths the step's activations take, then the shapes its backward
+    # transposes. A binary compiled at the first training step stalls every peer at the next collective.
     device = targets[0][2].weight.device
     for size in sorted({size for _, _, base in targets for size in (base.in_features, base.out_features)}):
         warm_row_quant(size, torch.bfloat16, device)
+    for _, _, base in targets:
+        warm_transpose_quant(base.out_features, base.in_features, device)
     for _, module, base in targets:
         module.base_layer = FrozenBaseFP8Linear(base)
     logger.info(
-        "Quantized %d frozen base linears to e4m3, since %s; left in the run dtype: %s.",
+        "Quantized %d frozen base linears to e4m3, one copy each, since %s; left in the run dtype: %s.",
         len(targets),
         f"a micro-batch carries {tokens} tokens, at or over {FP8_MIN_TOKENS_ENV}={floor}"
         if tokens is not None
