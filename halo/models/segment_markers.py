@@ -259,6 +259,19 @@ def single_row_varlen_kwargs(batch: Mapping[str, Any]) -> dict[str, torch.Tensor
     return segment_marker_kwargs(torch.arange(input_ids.shape[1]).unsqueeze(0), SegmentMarkers(cu_seq_lens=True))
 
 
+def padded_row_varlen_kwargs(length: int, device: torch.device) -> dict[str, torch.Tensor | int]:
+    """The varlen set of one ``[1, length]`` row padded on the right: one segment over the whole row, whose padding
+    follows every real token, so a causal call scores the real ones as their own prefix would. Built once per shape, at
+    host-int max lengths, so a captured flash call reads no device state on the host."""
+    cu_seq_lens = torch.tensor([0, length], dtype=torch.int32, device=device)
+    return {
+        "cu_seq_lens_q": cu_seq_lens,
+        "cu_seq_lens_k": cu_seq_lens,
+        "max_length_q": length,
+        "max_length_k": length,
+    }
+
+
 def packed_row_segment_kwargs(position_ids: torch.Tensor, markers: SegmentMarkers) -> dict[str, torch.Tensor | int]:
     """Built from a single host copy of ``position_ids``. Empty for a row whose positions do not restart."""
     host = position_ids.cpu()

@@ -4,7 +4,7 @@ step, and the host copies the row in and issues one replay."""
 
 import logging
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import pyarrow.compute as pc
 import torch
@@ -12,6 +12,7 @@ from torch import nn
 
 from halo.env import env_flag
 from halo.models.gradient_checkpointing import model_consumes_rng
+from halo.models.segment_markers import padded_row_varlen_kwargs
 from halo.runtime.ranks import get_global_world_size, is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -21,8 +22,8 @@ ROW_LENGTH_BUCKET = 128
 
 @dataclass
 class RowStepInputs:
-    """A captured step's static inputs: the row right-padded to its bucket, and which shifted positions score a
-    completion token."""
+    """A captured step's static inputs: the row right-padded to its bucket, which shifted positions score a completion
+    token, and the varlen set a flash backend takes over that row (empty on SDPA, which runs the padded row dense)."""
 
     input_ids: torch.Tensor
     loss_mask: torch.Tensor
@@ -30,6 +31,7 @@ class RowStepInputs:
     group_sizes: torch.Tensor
     normalizer: torch.Tensor
     min_log_prob: torch.Tensor | None
+    varlen_kwargs: dict[str, torch.Tensor | int] = field(default_factory=dict)
 
 
 RowStep = Callable[[RowStepInputs], tuple[torch.Tensor, dict[str, torch.Tensor]]]
@@ -57,29 +59,46 @@ def dataset_row_lengths(dataset) -> list[int]:
     return pc.unique(pc.add(prompt, completion)).to_pylist()
 
 
-def resolve_row_step_graphs(args, model: nn.Module, beta: float, packs_microbatches: bool) -> str | None:
-    """Why this run keeps the eager one-row step, or ``None`` when every training micro-batch is one row the graphs can
-    replay: a single process on CUDA, no accumulation window, no KL reference forward and no draw from the RNG, whose
-    checkpoint would read its state mid-capture."""
+def resolve_row_step_config(args, beta: float, packs_microbatches: bool) -> str | None:
+    """Why the config alone rules the graphs out, or ``None``: the conditions the model load reads before it picks an
+    attention backend for the rows a captured step forwards."""
     if args.per_device_train_batch_size != 1 or packs_microbatches:
         return "the micro-batch holds more than one row"
     if not env_flag("HALO_ROW_STEP_GRAPHS", True):
         return "HALO_ROW_STEP_GRAPHS=0"
-    if not torch.cuda.is_available() or get_global_world_size() != 1:
-        return "the run is not a single CUDA process"
     if args.gradient_accumulation_steps != 1:
         return "gradient_accumulation_steps is above 1"
     if beta != 0.0:
         return "kl_beta scores a reference inside the step"
+    return None
+
+
+def resolve_row_step_graphs(args, model: nn.Module, beta: float, packs_microbatches: bool) -> str | None:
+    """Why this run keeps the eager one-row step, or ``None`` when every training micro-batch is one row the graphs can
+    replay: a single process on CUDA, no accumulation window, no KL reference forward and no draw from the RNG, whose
+    checkpoint would read its state mid-capture."""
+    refusal = resolve_row_step_config(args, beta, packs_microbatches)
+    if refusal is not None:
+        return refusal
+    if not torch.cuda.is_available() or get_global_world_size() != 1:
+        return "the run is not a single CUDA process"
     if model_consumes_rng(model):
         return "the forward draws random numbers"
     return None
 
 
 def build_row_inputs(
-    length: int, pad_token_id: int, batch: Mapping[str, torch.Tensor], normalizer: torch.Tensor, scheduled: bool
+    length: int,
+    pad_token_id: int,
+    batch: Mapping[str, torch.Tensor],
+    normalizer: torch.Tensor,
+    scheduled: bool,
+    *,
+    flash: bool = False,
 ) -> RowStepInputs:
-    """Static inputs for one bucket, typed and placed like ``batch``, a collated one-row training batch."""
+    """Static inputs for one bucket, typed and placed like ``batch``, a collated one-row training batch. A flash backend
+    also takes a varlen set over the padded row: without one, every attention layer probes the row for packing, a host
+    read a replay cannot make."""
     ids = batch["completion_input_ids"]
     return RowStepInputs(
         input_ids=torch.full((1, length), pad_token_id, dtype=ids.dtype, device=ids.device),
@@ -88,6 +107,7 @@ def build_row_inputs(
         group_sizes=torch.ones_like(batch["group_size"]),
         normalizer=torch.ones_like(normalizer),
         min_log_prob=torch.zeros((), dtype=torch.float32, device=ids.device) if scheduled else None,
+        varlen_kwargs=padded_row_varlen_kwargs(length, ids.device) if flash else {},
     )
 
 
@@ -124,12 +144,15 @@ class RowStepGraphs:
     same gradient tensors, so they replay one at a time on the current stream, and a replay after the optimizer dropped
     the gradients reattaches and zeroes them first, as autograd would start them fresh."""
 
-    def __init__(self, row_lengths: Iterable[int], pad_token_id: int, scheduled_min_log_prob: bool):
+    def __init__(
+        self, row_lengths: Iterable[int], pad_token_id: int, scheduled_min_log_prob: bool, *, flash: bool = False
+    ):
         self.lengths = row_length_buckets(row_lengths)
         if not self.lengths:
             raise ValueError("Row step graphs need at least one training row length to capture")
         self._pad_token_id = pad_token_id
         self._scheduled_min_log_prob = scheduled_min_log_prob
+        self._flash = flash
         self._rows: dict[int, _CapturedRow] = {}
         self._grads: list[tuple[nn.Parameter, torch.Tensor]] = []
         self._uncovered: set[int] = set()
@@ -144,7 +167,9 @@ class RowStepGraphs:
         """Warm every bucket eagerly on a side stream, then capture each in turn. The warm-up's first backward allocates
         the gradients every graph accumulates into; they are zeroed once all buckets are captured."""
         buffers = {
-            length: build_row_inputs(length, self._pad_token_id, batch, normalizer, self._scheduled_min_log_prob)
+            length: build_row_inputs(
+                length, self._pad_token_id, batch, normalizer, self._scheduled_min_log_prob, flash=self._flash
+            )
             for length in self.lengths
         }
         device = batch["completion_input_ids"].device

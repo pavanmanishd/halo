@@ -29,6 +29,7 @@ from halo.data.collators.collator_rules import (
 )
 from halo.distributed.tensor_parallel.hf_plan import is_input_embedding_tp_sharded
 from halo.entrypoints.script import ScriptContext
+from halo.env import env_flag
 from halo.model_loading.dtype import resolve_quantization_config, resolve_training_dtype
 from halo.model_loading.liger.dispatch import finalize_liger_after_direct_load
 from halo.model_loading.parallel.frozen_models import load_reference_model_for_preference
@@ -281,6 +282,26 @@ def grpo_row_attn_implementation(
             checkpoint_config=checkpoint_config,
         ).attn_default
     return default_padded_attn_implementation(model_config, sinks_reset=sinks_reset)
+
+
+def grpo_row_step_attn_implementation(
+    model_config: ModelArguments, grpo_config, *, sinks_reset: bool, checkpoint_config=None
+) -> str | None:
+    """Attention for a GRPO script whose batch-1 step replays from CUDA graphs: each captured row is handed a static
+    varlen set, so its attention reaches the varlen kernels the padded default's SDPA would skip.
+
+    The packed plan's request covers the refusals, both handing their rows the same kernels: a pin wins, and live sinks
+    or ``HALO_ROW_STEP_FLASH=0`` keep the padded default. COLLECTIVE where ``checkpoint_config`` is omitted and the
+    request reads it."""
+    if not sinks_reset or not env_flag("HALO_ROW_STEP_FLASH", True):
+        return default_padded_attn_implementation(model_config, sinks_reset=sinks_reset)
+    return grpo_row_attn_implementation(
+        model_config,
+        grpo_config,
+        packed_microbatches=True,
+        sinks_reset=sinks_reset,
+        checkpoint_config=checkpoint_config,
+    )
 
 
 def reject_multimodal_model_without_seq_cls_head(model_config: ModelArguments) -> None:

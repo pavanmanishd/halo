@@ -19,6 +19,7 @@ from halo.entrypoints.model_setup import (
     apply_prompt_completion_window,
     default_padded_attn_implementation,
     grpo_row_attn_implementation,
+    grpo_row_step_attn_implementation,
     load_export_processor,
     load_model_and_tokenizer,
     log_model_info,
@@ -36,6 +37,7 @@ from halo.model_loading.parallel.frozen_models import load_frozen_reference_mode
 from halo.model_loading.parallel.peft_setup import configure_adapter_training, wraps_in_peft_model
 from halo.runtime.collectives import barrier
 from halo.trainers.grpo.offline.offline_rules import reject_unsupported_reference_input
+from halo.trainers.grpo.offline.row_graphs import resolve_row_step_config
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 
 
@@ -118,7 +120,8 @@ def main():
     )
 
     # Padded batches: the CP collator right-pads full rows, the non-CP layout left-pads prompts. Packed training
-    # micro-batches need a varlen flash backend, where the padded default's SDPA would mask the whole flattened batch.
+    # micro-batches and the one-row graphed step both hand attention a varlen set, where the padded default's SDPA
+    # would mask the whole flattened batch or probe the padded row in every layer.
     packs_train_rows = (
         offline_grpo_config.per_device_train_batch_size > 1
         and not parallelism_config.is_cp_mode
@@ -126,19 +129,27 @@ def main():
         and args.reset_sinks
         and not model_config.attn_implementation
     )
-    requested_attn = (
-        grpo_row_attn_implementation(
+    graphs_train_rows = (
+        not parallelism_config.is_cp_mode
+        and not parallelism_config.is_pp_mode
+        and resolve_row_step_config(offline_grpo_config, offline_grpo_config.kl_beta, packs_train_rows) is None
+    )
+    if packs_train_rows:
+        requested_attn = grpo_row_attn_implementation(
             model_config,
             offline_grpo_config,
             packed_microbatches=True,
             sinks_reset=args.reset_sinks,
             checkpoint_config=None,
         )
-        if packs_train_rows
-        else default_padded_attn_implementation(
+    elif graphs_train_rows:
+        requested_attn = grpo_row_step_attn_implementation(
+            model_config, offline_grpo_config, sinks_reset=args.reset_sinks
+        )
+    else:
+        requested_attn = default_padded_attn_implementation(
             model_config, sinks_reset=args.reset_sinks, context_parallel=parallelism_config.is_cp_mode
         )
-    )
     model, tokenizer = load_model_and_tokenizer(
         context, offline_grpo_config, model_config, args, attn_default=requested_attn
     )
