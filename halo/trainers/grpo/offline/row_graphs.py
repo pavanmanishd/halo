@@ -70,6 +70,8 @@ def resolve_row_step_config(args, beta: float, packs_microbatches: bool) -> str 
         return "gradient_accumulation_steps is above 1"
     if beta != 0.0:
         return "kl_beta scores a reference inside the step"
+    if getattr(args, "use_chunked_grpo_logprobs", False):
+        return "use_chunked_grpo_logprobs scores the row from an attention mask the mask-free captured row has none of"
     return None
 
 

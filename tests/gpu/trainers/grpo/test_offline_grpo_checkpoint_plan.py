@@ -69,6 +69,7 @@ def _config(output_dir: str, batch_size: int) -> OfflineGRPOConfig:
         gradient_checkpointing_kwargs={"use_reentrant": False},
         loss_type="dapo",
         initial_min_log_prob=-0.5,
+        use_chunked_grpo_logprobs=False,
         max_grad_norm=1.0,
         logging_nan_inf_filter=False,
     )
