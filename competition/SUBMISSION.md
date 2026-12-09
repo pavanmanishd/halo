@@ -25,13 +25,35 @@ Each fast path refuses the layouts it cannot keep bit-identical and logs why, an
 eager step. The packed backward takes its determinism from the run's switch instead of forcing it, and a row whose
 length no captured graph covers falls back to the eager step.
 
+Start-up was 54 s per launch on the base, as long as the 100 measured steps at batch 1. Three changes take 12-15 s
+off it, none of which changes a number the run trains on:
+
+- A dataset map no longer forks a worker pool once the process holds a CUDA context: such a fork copies the context's
+  page tables into every worker, which cost 1-4 s per map whatever its size (`halo/data/pipeline/coordinated_map.py`).
+- Offline GRPO tokenizes all prompts and all completions of a split in one batched tokenizer call, on the tokenizer's
+  own threads (`halo/data/pipeline/prompt_completion.py`, `halo/trainers/grpo/offline/group_rows.py`).
+- The training scripts import reporting backends, Liger's model registry, the context-parallel family modules,
+  bitsandbytes' converter and the S3 client only on the path that uses them, about 2 s per launch
+  (`tests/cpu/conventions/test_entrypoint_startup_imports.py` holds them out).
+
 ## Result
 
 `qwen3-4b-offline-grpo-1gpu` on one H200, base f08583f6 and this branch's code in the same job, 3 interleaved
-repeats a side: samples per second per GPU go from 7.23 to 16.9 over the row's two points, a gain of 2.3341. At
-6,144 tokens and batch 1 the step goes from 4.60 to 11.8 samples/s/GPU, at batch 8 from 11.3 to 24.1. Every check
-passed on every repeat: finite_loss, batch_digests, step1_loss, loss_mean. The manifest holds the full block as
-`compare.py report` printed it.
+repeats a side: samples per second per GPU go from 7.05 to 16.7 over the row's two points, a gain of 2.3625. At
+6,144 tokens and batch 1 the step goes from 4.37 to 11.8 samples/s/GPU (2.70x), at batch 8 from 11.4 to 23.5
+(2.07x). Every check passed on every repeat: finite_loss, batch_digests, step1_loss, loss_mean. The manifest holds
+the full block as `compare.py report` printed it.
+
+| Phase of one launch | Base | This branch | Speedup |
+|---|---:|---:|---:|
+| Start-up, batch 1 (launch to end of step 1) | 54.6 s | 42.7 s | 1.28x |
+| Start-up, batch 8 | 54.7 s | 40.0 s | 1.37x |
+| Steps 2-100, batch 1 | 22.7 s | 8.4 s | 2.70x (measured rate, steps 6-100) |
+| Steps 2-100, batch 8 | 69.6 s | 34.0 s | 2.07x (measured rate, steps 6-100) |
+| Whole launch, batch 1 | 77.7 s | 51.1 s | 1.52x |
+| Whole launch, batch 8 | 124.3 s | 73.7 s | 1.69x |
+
+Tokenization and data processing are not changed on this branch.
 
 ## How to reproduce
 
@@ -47,7 +69,7 @@ each with its own `--root`: the last line of both holds the same `batch_digests_
 | Platform | What we used it for |
 |---|---|
 | Modal | Kit rows on H200 nodes, one GPU, and the 16-CPU rows' A/B launches |
-| Hugging Face Jobs | Kit rows on the `cpu-xl` flavor, 16 vCPU, for the tokenization and data-processing work |
+| Hugging Face Jobs | Two-point A/B runs of the start-up changes on one H200, the in-image import-time profiles and CPU tests |
 
 ## What it builds on
 
