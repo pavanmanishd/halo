@@ -25,7 +25,17 @@ Each fast path refuses the layouts it cannot keep bit-identical and logs why, an
 eager step. The packed backward takes its determinism from the run's switch instead of forcing it, and a row whose
 length no captured graph covers falls back to the eager step.
 
-Start-up was 54 s per launch on the base, as long as the 100 measured steps at batch 1. Three changes take 12-15 s
+The batch-1 graph now runs FlashAttention 3 instead of SDPA. FlashAttention reads the sequence layout from the host,
+which a capture cannot do, so each captured length gets a static varlen set (`cu_seq_lens` = [0, L], `max_length` = L)
+built before the capture (`halo/models/segment_markers.py`); `HALO_ROW_STEP_FLASH=0` keeps the SDPA graph.
+
+The row config checkpoints every layer. `halo/trainers/grpo/offline/checkpoint_plan.py` plans the policy from the data
+instead: it takes the longest micro-batch the dataset can form, measures activation bytes per token with one probe
+forward, and picks the sparsest checkpointing that fits the GPU's free memory with a 1.25x margin. The 4B row fits with
+no checkpointing at batch 1 and batch 8. The plan lands at the first training step, after `Trainer.train` has switched
+checkpointing on for every layer, and `HALO_OFFLINE_GC_PLAN=0` keeps the config's policy.
+
+Start-up was 58-59 s per launch on the base, longer than the 100 measured steps at batch 1. Four changes take 16-21 s
 off it, none of which changes a number the run trains on:
 
 - A dataset map no longer forks a worker pool once the process holds a CUDA context: such a fork copies the context's
@@ -35,23 +45,30 @@ off it, none of which changes a number the run trains on:
 - The training scripts import reporting backends, Liger's model registry, the context-parallel family modules,
   bitsandbytes' converter and the S3 client only on the path that uses them, about 2 s per launch
   (`tests/cpu/conventions/test_entrypoint_startup_imports.py` holds them out).
+- A run that evaluates nothing no longer renders the eval split or its generation dataset
+  (`scripts/training/grpo/offline.py`).
 
 ## Result
 
 `qwen3-4b-offline-grpo-1gpu` on one H200, base f08583f6 and this branch's code in the same job, 3 interleaved
-repeats a side: samples per second per GPU go from 7.05 to 16.7 over the row's two points, a gain of 2.3625. At
-6,144 tokens and batch 1 the step goes from 4.37 to 11.8 samples/s/GPU (2.70x), at batch 8 from 11.4 to 23.5
-(2.07x). Every check passed on every repeat: finite_loss, batch_digests, step1_loss, loss_mean. The manifest holds
+repeats a side: samples per second per GPU go from 6.96 to 21.6 over the row's two points, a gain of 3.0984. At
+6,144 tokens and batch 1 the step goes from 4.28 to 14.6 samples/s/GPU (3.40x), at batch 8 from 11.3 to 32.0
+(2.82x). Every check passed on every repeat: finite_loss, batch_digests, step1_loss, loss_mean. The manifest holds
 the full block as `compare.py report` printed it.
 
 | Phase of one launch | Base | This branch | Speedup |
 |---|---:|---:|---:|
-| Start-up, batch 1 (launch to end of step 1) | 54.6 s | 42.7 s | 1.28x |
-| Start-up, batch 8 | 54.7 s | 40.0 s | 1.37x |
-| Steps 2-100, batch 1 | 22.7 s | 8.4 s | 2.70x (measured rate, steps 6-100) |
-| Steps 2-100, batch 8 | 69.6 s | 34.0 s | 2.07x (measured rate, steps 6-100) |
-| Whole launch, batch 1 | 77.7 s | 51.1 s | 1.52x |
-| Whole launch, batch 8 | 124.3 s | 73.7 s | 1.69x |
+| Start-up, batch 1 (launch to end of step 1) | 59.1 s | 42.8 s | 1.38x |
+| Start-up, batch 8 | 57.9 s | 36.4 s | 1.59x |
+| Steps 2-100, batch 1 | 23.2 s | 6.8 s | 3.40x (measured rate, steps 6-100) |
+| Steps 2-100, batch 8 | 69.8 s | 25.2 s | 2.82x (measured rate, steps 6-100) |
+| Whole launch, batch 1 | 82.1 s | 49.7 s | 1.65x |
+| Whole launch, batch 8 | 127.7 s | 62.6 s | 2.04x |
+
+Peak allocated memory goes from 31.5 to 30.1 GiB at batch 1 and from 31.6 to 45.9 GiB at batch 8, where dropping
+checkpointing keeps every layer's activations. The FlashAttention graph and the planned checkpointing are not
+bit-identical to the base: step-1 loss and gradient norm match it (3.3/3.3 at batch 1, 1.4/1.4 at batch 8), and the
+kit's step1_loss and loss_mean checks pass on every repeat.
 
 Tokenization and data processing are not changed on this branch.
 
