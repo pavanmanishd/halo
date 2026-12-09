@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 """Scripts with padded batches request the padded-workload backend: nothing on Blackwell (FA4 outruns SDPA) except a
-remote-code or softcapped checkpoint, ``sdpa`` elsewhere. Offline GRPO packs a several-row training micro-batch, so it
-requests the loader's varlen flash pick there instead. With live sinks the resolver refuses a sink-dropping impl, so
-``default_padded_attn_implementation`` drops the default."""
+remote-code or softcapped checkpoint, ``sdpa`` elsewhere. Offline GRPO hands attention a varlen set — one packed
+micro-batch, or the one-row graphed step — so it requests the loader's varlen flash pick there instead. With live sinks
+the resolver refuses a sink-dropping impl, so ``default_padded_attn_implementation`` drops the default."""
 
 import ast
 import contextlib
@@ -30,7 +30,9 @@ _GRPO_SCRIPTS = ["grpo/offline.py", "grpo/environmental.py", "grpo/online.py"]
 
 _HELPER = "default_padded_attn_implementation"
 # The GRPO scripts reach it through this, which passes the run's flag on.
-_HELPERS = (_HELPER, "grpo_row_attn_implementation")
+_HELPERS = (_HELPER, "grpo_row_attn_implementation", "grpo_row_step_attn_implementation")
+# The one-row offline GRPO run whose graphed step hands attention a varlen set.
+_ROW = "per_device_train_batch_size: 1\n"
 
 
 class _StopAtModelLoad(Exception):
@@ -128,24 +130,16 @@ def _requested_attn(
     return captured["requested"]
 
 
-@pytest.mark.parametrize(
-    ("script", "yaml_body"),
-    [
-        pytest.param("grpo/environmental.py", "", id="grpo/environmental.py"),
-        pytest.param("grpo/online.py", "", id="grpo/online.py"),
-        # Offline GRPO packs a several-row micro-batch, so its padded case is the one-row run.
-        pytest.param("grpo/offline.py", "per_device_train_batch_size: 1\n", id="one-row-grpo/offline.py"),
-    ],
-)
-def test_unpinned_config_requests_the_padded_workload_backend(script, yaml_body, tmp_path):
+@pytest.mark.parametrize("script", ["grpo/environmental.py", "grpo/online.py"])
+def test_unpinned_config_requests_the_padded_workload_backend(script, tmp_path):
     """Padded GRPO batches would land on FA4's varlen path."""
-    assert _requested_attn(script, yaml_body, tmp_path) == "sdpa"
+    assert _requested_attn(script, "", tmp_path) == "sdpa"
 
 
-def test_a_packed_offline_micro_batch_asks_for_the_on_policy_flash_backend(tmp_path):
-    """Offline GRPO flattens a several-row micro-batch after the load, where a dense mask as wide as the batch would
-    run, so a batch of 8 asks for the loader's flash pick, FA3 on Hopper, exactly as the on-policy scripts do. A
-    one-row run keeps the padded default's SDPA."""
+def test_an_offline_run_that_hands_attention_a_varlen_set_asks_for_the_flash_pick(tmp_path):
+    """Offline GRPO flattens a several-row micro-batch after the load and hands its one-row graphed step a static varlen
+    set, where the padded default's SDPA would run a dense mask as wide as the batch or probe each row in every layer:
+    both ask for the loader's flash pick, FA3 on Hopper, exactly as the on-policy scripts do."""
     with _hopper():
         packed = _requested_attn("grpo/offline.py", "per_device_train_batch_size: 8\n", tmp_path)
         one_row = _requested_attn("grpo/offline.py", "per_device_train_batch_size: 1\n", tmp_path)
@@ -154,7 +148,31 @@ def test_a_packed_offline_micro_batch_asks_for_the_on_policy_flash_backend(tmp_p
         )
     assert packed is None, "the padded default must not pin SDPA on a run that packs"
     assert resolved == "flash_attention_3"
-    assert one_row == "sdpa"
+    assert one_row is None, "the padded default must not pin SDPA on a graphed one-row step"
+
+
+@pytest.mark.parametrize(
+    ("yaml_body", "row_step_flash", "checkpoint_config", "expected"),
+    [
+        (_ROW, None, None, None),
+        (_ROW, "0", None, "sdpa"),
+        (_ROW + "gradient_accumulation_steps: 2\n", None, None, "sdpa"),
+        (_ROW + "kl_beta: 0.1\n", None, None, "sdpa"),
+        (_ROW + "reset_sinks: false\n", None, None, None),
+        # A pin the load would keep on the row wins, and is checked against the varlen kernels' limits first.
+        (_ROW + "attn_implementation: flash_attention_4\n", None, Qwen3Config(), "flash_attention_4"),
+    ],
+    ids=["graphed", "flag-off", "accumulation", "kl", "live-sinks", "pinned"],
+)
+def test_the_row_step_pick_covers_exactly_the_runs_the_graphs_replay(
+    yaml_body, row_step_flash, checkpoint_config, expected, tmp_path, monkeypatch
+):
+    """Anything that keeps the eager step — the flag, an accumulation window, a KL reference — keeps the padded
+    default's SDPA too, so the A/B and a pinned label mean what they say."""
+    if row_step_flash is not None:
+        monkeypatch.setenv("HALO_ROW_STEP_FLASH", row_step_flash)
+    with mock.patch.object(selection, "is_blackwell_gpu", lambda: False):
+        assert _requested_attn("grpo/offline.py", yaml_body, tmp_path, checkpoint_config=checkpoint_config) == expected
 
 
 def test_offline_keeps_the_padded_default_under_pipeline_parallelism(tmp_path):

@@ -49,6 +49,7 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
+from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
 from halo.models.gradient_checkpointing_plan import (
     CHECKPOINTING_OFF,
     DENSE_BUDGET_FRACTION,
@@ -365,8 +366,12 @@ class OfflineGRPOTrainer(
             if is_global_main_process():
                 logger.info(f"Keeping the eager one-row training step: {refusal}")
             return
+        config = self.accelerator.unwrap_model(self.model).config
         self._row_step_graphs = RowStepGraphs(
-            dataset_row_lengths(train_dataset), self.padding_value, self._live_min_log_prob is not None
+            dataset_row_lengths(train_dataset),
+            self.padding_value,
+            self._live_min_log_prob is not None,
+            flash=is_flash_attn_implementation(effective_attn_implementation(config)),
         )
 
     def _plan_offline_checkpointing(self, train_dataset) -> None:
@@ -471,7 +476,9 @@ class OfflineGRPOTrainer(
             self.compute_loss_context_manager(),
             peft_bf16_autocast(self._peft_has_been_casted_to_bf16, self.accelerator.device),
         ):
-            logps = self._get_per_token_logps(model, inputs.input_ids, None, inputs.input_ids.size(1) - 1)
+            logps = self._get_per_token_logps(
+                model, inputs.input_ids, None, inputs.input_ids.size(1) - 1, varlen_kwargs=inputs.varlen_kwargs
+            )
             loss, sample_values = self._policy_loss(
                 logps,
                 inputs.loss_mask,
@@ -629,17 +636,21 @@ class OfflineGRPOTrainer(
         attention_mask = torch.cat([batch["prompt_attention_mask"], batch["completion_attention_mask"]], dim=1)
         return input_ids, attention_mask, completion_ids.size(1)
 
-    def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep):
+    def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep, varlen_kwargs=None):
         """A train-mode micro-batch of several rows scores through the packed chunked sweep; every other call keeps the
         configured scorer, since evaluation, the run-start reference sweep and a one-row micro-batch would pay the
-        flattened row's document markers for nothing."""
+        flattened row's document markers for nothing. ``varlen_kwargs`` is a flash backend's varlen set for that one
+        row, in place of a derivation from ``position_ids`` in every attention layer."""
         if self._packs_microbatches and self.model.training:
             selected_logps, _ = self._chunked_completion_logps(model, input_ids, attention_mask, logits_to_keep)
             return selected_logps
         if self._scores_full_logits:
             # +1 because the last logit (next-token pred) is excluded below.
             logits = model(
-                input_ids=input_ids, attention_mask=attention_mask, logits_to_keep=logits_to_keep + 1
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                logits_to_keep=logits_to_keep + 1,
+                **(varlen_kwargs or {}),
             ).logits
             logits = logits[:, :-1, :]  # (B, L-1, V)
 

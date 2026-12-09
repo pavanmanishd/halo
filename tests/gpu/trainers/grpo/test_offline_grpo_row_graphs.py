@@ -2,7 +2,8 @@
 """Offline GRPO at one row per micro-batch on one GPU, with the captured row-step graphs and with the eager step from
 the same seed: the graphed run captures, and its per-step losses and gradient norms follow the eager run's. The model
 trains in fp32 at full matmul precision: in bf16 the head's logits round differently at the padded row's GEMM shape, and
-that rounding alone moves a short row's gradient norm by several percent."""
+that rounding alone moves a short row's gradient norm by several percent. A third pair replays the same rows from a
+captured flash step against the eager SDPA step, both in bf16 as flash requires, under a bf16 tolerance."""
 
 import math
 import os
@@ -19,13 +20,19 @@ from tests.common.distributed import cleanup_dirs, shared_scratch_dir
 from tests.common.harness import gpu_test_main
 from tests.common.memory import cleanup_memory
 from tests.common.models import QWEN3_0_6B
+from tests.common.packed_flash_varlen import use_flash
 from tests.common.rank_log import log
 
 MAX_STEPS = 12
+FLASH_STEPS = 6
 SEED = 42
 LOSS_RTOL = 1e-3
 GRAD_NORM_RTOL = 5e-3
 ABS_TOL = 1e-4
+# A flash kernel sums the same products in another order than SDPA's mem-efficient one, in bf16.
+BF16_LOSS_RTOL = 5e-3
+BF16_GRAD_NORM_RTOL = 5e-2
+FLASH = "flash_attention_2"
 
 
 class _StepClock(TrainerCallback):
@@ -37,13 +44,28 @@ class _StepClock(TrainerCallback):
         self.ends.append(time.perf_counter())
 
 
-def _train(graphs: bool, tokenizer, train_dataset, output_dir: str) -> tuple[list[dict], float, bool]:
+def _train(
+    graphs: bool,
+    tokenizer,
+    train_dataset,
+    output_dir: str,
+    *,
+    attn_implementation: str = "sdpa",
+    dtype: torch.dtype = torch.float32,
+    max_steps: int = MAX_STEPS,
+) -> tuple[list[dict], float, bool, bool]:
+    """One run's step entries, its steady step time, whether the graphs captured, and whether a captured row took a
+    varlen set."""
     os.environ["HALO_ROW_STEP_GRAPHS"] = "1" if graphs else "0"
     torch.manual_seed(SEED)
-    model = AutoModelForCausalLM.from_pretrained(QWEN3_0_6B, dtype=torch.float32, attn_implementation="sdpa")
+    model = AutoModelForCausalLM.from_pretrained(QWEN3_0_6B, dtype=dtype, attn_implementation=attn_implementation)
+    if attn_implementation != "sdpa":
+        # What the load applies: transformers' packing probe skipped in mask construction, which a capture cannot make.
+        use_flash(model.config, attn_implementation)
+    precision = "bf16" if dtype is torch.bfloat16 else "fp32"
     config = OfflineGRPOConfig(
-        output_dir=os.path.join(output_dir, "graphs" if graphs else "eager"),
-        max_steps=MAX_STEPS,
+        output_dir=os.path.join(output_dir, f"{precision}-{attn_implementation}-{'graphs' if graphs else 'eager'}"),
+        max_steps=max_steps,
         per_device_train_batch_size=1,
         gradient_accumulation_steps=1,
         learning_rate=1e-6,
@@ -51,7 +73,7 @@ def _train(graphs: bool, tokenizer, train_dataset, output_dir: str) -> tuple[lis
         max_grad_norm=1.0,
         seed=SEED,
         data_seed=SEED,
-        bf16=False,
+        bf16=dtype is torch.bfloat16,
         gradient_checkpointing=True,
         gradient_checkpointing_kwargs={"use_reentrant": False},
         optim="adamw_torch_fused",
@@ -79,16 +101,21 @@ def _train(graphs: bool, tokenizer, train_dataset, output_dir: str) -> tuple[lis
     trainer.train()
     logs = [entry for entry in trainer.state.log_history if "loss" in entry]
     steady = (clock.ends[-1] - clock.ends[2]) / (len(clock.ends) - 3)
-    captured = trainer._row_step_graphs is not None and trainer._row_step_graphs.captured
+    graphs_captured = trainer._row_step_graphs is not None and trainer._row_step_graphs.captured
+    varlen_handed = bool(
+        graphs_captured and any(row.inputs.varlen_kwargs for row in trainer._row_step_graphs._rows.values())
+    )
     del trainer, model
     cleanup_memory()
-    return logs, steady, captured
+    return logs, steady, graphs_captured, varlen_handed
 
 
-def _close(checks: dict[str, bool], name: str, graph: float, eager: float, rtol: float) -> None:
-    checks[name] = math.isclose(graph, eager, rel_tol=rtol, abs_tol=ABS_TOL)
+def _close(checks: dict[str, bool], name: str, value: float, reference: float, rtol: float) -> None:
+    checks[name] = math.isclose(value, reference, rel_tol=rtol, abs_tol=ABS_TOL)
     if not checks[name]:
-        log(f"  FAIL {name}: graphs {graph:.6g} eager {eager:.6g}, |diff| {abs(graph - eager):.3g} over rtol {rtol}")
+        log(
+            f"  FAIL {name}: {value:.6g} against {reference:.6g}, |diff| {abs(value - reference):.3g} over rtol {rtol}"
+        )
 
 
 def run(ctx) -> dict:
@@ -98,8 +125,8 @@ def run(ctx) -> dict:
     tokenizer = AutoTokenizer.from_pretrained(QWEN3_0_6B)
     train_dataset = create_offline_grpo_dataset(tokenizer, 64, seed=SEED)
 
-    eager_logs, eager_step_s, eager_captured = _train(False, tokenizer, train_dataset, output_dir)
-    graph_logs, graph_step_s, graph_captured = _train(True, tokenizer, train_dataset, output_dir)
+    eager_logs, eager_step_s, eager_captured, _ = _train(False, tokenizer, train_dataset, output_dir)
+    graph_logs, graph_step_s, graph_captured, _ = _train(True, tokenizer, train_dataset, output_dir)
 
     checks = {
         "graphs_captured": graph_captured,
@@ -121,6 +148,32 @@ def run(ctx) -> dict:
         _close(checks, f"step{step}_loss", graph["loss"], eager["loss"], LOSS_RTOL)
         _close(checks, f"step{step}_grad_norm", graph["grad_norm"], eager["grad_norm"], GRAD_NORM_RTOL)
     log(f"  steady step: graphs {graph_step_s * 1e3:.1f} ms, eager {eager_step_s * 1e3:.1f} ms")
+
+    sdpa_logs, _, _, _ = _train(
+        False, tokenizer, train_dataset, output_dir, dtype=torch.bfloat16, max_steps=FLASH_STEPS
+    )
+    flash_logs, _, flash_captured, flash_varlen = _train(
+        True,
+        tokenizer,
+        train_dataset,
+        output_dir,
+        attn_implementation=FLASH,
+        dtype=torch.bfloat16,
+        max_steps=FLASH_STEPS,
+    )
+    checks["flash_captured"] = flash_captured
+    checks["flash_hands_a_varlen_set"] = flash_varlen
+    checks["flash_same_step_count"] = len(flash_logs) == len(sdpa_logs) == FLASH_STEPS
+    for name in ("flash_captured", "flash_hands_a_varlen_set", "flash_same_step_count"):
+        if not checks[name]:
+            log(f"  FAIL {name}: captured {flash_captured}, varlen set {flash_varlen}, {len(flash_logs)} steps")
+    for step, (flash, sdpa) in enumerate(zip(flash_logs, sdpa_logs, strict=False), start=1):
+        log(
+            f"  step {step}: loss flash {flash['loss']:.6f} sdpa {sdpa['loss']:.6f}, "
+            f"grad_norm flash {flash['grad_norm']:.5f} sdpa {sdpa['grad_norm']:.5f}"
+        )
+        _close(checks, f"flash_step{step}_loss", flash["loss"], sdpa["loss"], BF16_LOSS_RTOL)
+        _close(checks, f"flash_step{step}_grad_norm", flash["grad_norm"], sdpa["grad_norm"], BF16_GRAD_NORM_RTOL)
     return {"checks": checks, "metrics": {"graph_step_ms": graph_step_s * 1e3, "eager_step_ms": eager_step_s * 1e3}}
 
 

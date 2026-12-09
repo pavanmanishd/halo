@@ -67,6 +67,8 @@ def _config(output_dir: str, batch_size: int) -> OfflineGRPOConfig:
         per_device_eval_batch_size=batch_size,
         gradient_checkpointing=True,
         gradient_checkpointing_kwargs={"use_reentrant": False},
+        loss_type="dapo",
+        initial_min_log_prob=-0.5,
         max_grad_norm=1.0,
         logging_nan_inf_filter=False,
     )

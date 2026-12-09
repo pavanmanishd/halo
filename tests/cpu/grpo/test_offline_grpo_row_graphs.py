@@ -1,15 +1,18 @@
 #!/usr/bin/env python
 """Offline GRPO's graphed one-row step on a CPU model: a row right-padded to its bucket trains and scores exactly as the
-eager step does, the buckets cover the split's rows, and the runs the graphs cannot replay keep the eager step."""
+eager step does, a flash backend's varlen set over that row leaves it training the same step with no host read, the
+buckets cover the split's rows, and the runs the graphs cannot replay keep the eager step."""
 
 from types import SimpleNamespace
 
 import pytest
 import torch
 from datasets import Dataset
+from transformers import modeling_flash_attention_utils as flash_utils
 
 from halo.data.collators.offline_grpo import OfflineGRPODataCollatorWithPadding
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.model_loading.model_preparation import apply_family_patches
 from halo.trainers.grpo.offline import row_graphs
 from halo.trainers.grpo.offline.row_graphs import (
     RowStepGraphMixin,
@@ -17,22 +20,48 @@ from halo.trainers.grpo.offline.row_graphs import (
     build_row_inputs,
     dataset_row_lengths,
     load_row,
+    resolve_row_step_config,
     resolve_row_step_graphs,
     row_length_buckets,
 )
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from halo.trainers.metrics.world_metrics import WorldMetrics
 from tests.common.length_deal import single_process_accelerator, tiny_llama
+from tests.common.packed_flash_varlen import AttentionHostReads, hide_kernels, install_reference_flash
+from tests.common.segment_isolation import tiny_model
 
 _VOCAB = 64
 _PAD = 0
 _TOL = {"rtol": 2e-5, "atol": 2e-6}
+_FLASH = "flash_attention_2"
+# The transformers module globals the reference kernels and the derivation counters rebind.
+_FLASH_STATE = (
+    "_loaded_implementation",
+    "_flash_fn",
+    "_flash_varlen_fn",
+    "_flash_with_kvcache_fn",
+    "_process_flash_kwargs_fn",
+    "_is_packed_sequence",
+    "_prepare_from_posids",
+    "_upad_input",
+)
+_BUCKET = 24
 
 
-def _host(min_log_prob: float | None) -> OfflineGRPOTrainer:
+@pytest.fixture
+def flash_model(monkeypatch):
+    """A tiny Qwen3 on a flash backend, patched as the load patches it, with the flash path restored after."""
+    for name in _FLASH_STATE:
+        monkeypatch.setattr(flash_utils, name, getattr(flash_utils, name))
+    model = tiny_model("qwen3", _FLASH)
+    apply_family_patches(model.config, _FLASH)
+    return model
+
+
+def _host(min_log_prob: float | None, model=None) -> OfflineGRPOTrainer:
     """The surface ``compute_loss`` and ``_row_step`` read, over a CPU model, without a run."""
     host = object.__new__(OfflineGRPOTrainer)
-    host.model = tiny_llama(_VOCAB, seed=0)
+    host.model = tiny_llama(_VOCAB, seed=0) if model is None else model
     host.args = SimpleNamespace(policy_gradient_formulation="prob_weighted")
     host.accelerator = SimpleNamespace(**vars(single_process_accelerator()), backward=lambda loss: loss.backward())
     host.parallelism_config = ParallelismConfig()
@@ -91,6 +120,63 @@ def test_a_padded_row_trains_and_scores_as_the_eager_step(advantage, min_log_pro
     scored = sample_values["logps_unclamped"][inputs.loss_mask.bool()]
     torch.testing.assert_close(scored, eager_logps.flatten(), **_TOL)
     assert inputs.input_ids[0, 11:].eq(_PAD).all()
+
+
+def test_the_flash_row_inputs_carry_a_varlen_set_over_the_padded_row():
+    """One segment over the bucket, whose padding follows every real token, at host-int max lengths."""
+    batch = _row(1.0, completion=6)
+    normalizer = torch.tensor(9.0)
+
+    inputs = build_row_inputs(_BUCKET, _PAD, batch, normalizer, scheduled=False, flash=True)
+
+    varlen = inputs.varlen_kwargs
+    assert varlen["cu_seq_lens_q"].tolist() == [0, _BUCKET]
+    assert varlen["cu_seq_lens_k"] is varlen["cu_seq_lens_q"]
+    assert varlen["cu_seq_lens_q"].dtype == torch.int32
+    assert (varlen["max_length_q"], varlen["max_length_k"]) == (_BUCKET, _BUCKET)
+    assert build_row_inputs(_BUCKET, _PAD, batch, normalizer, scheduled=False).varlen_kwargs == {}
+
+
+def _flash_row_step(host: OfflineGRPOTrainer, model, flash: bool) -> tuple[torch.Tensor, list, dict, list[str]]:
+    """One row step over the reference flash kernels: the loss, the kernels' calls, the per-layer derivations and the
+    reads of device state the attention interface made."""
+    batch = _row(1.0, completion=6)
+    normalizer = torch.tensor(9.0)
+    inputs = build_row_inputs(_BUCKET, _PAD, batch, normalizer, scheduled=False, flash=flash)
+    load_row(inputs, _PAD, batch, normalizer, None)
+    model.zero_grad(set_to_none=True)
+    kernels, counts = install_reference_flash(attn_implementation=_FLASH)
+    reads = AttentionHostReads()
+    reads.attending(_FLASH)
+    hide_kernels(reads)
+    with reads:
+        loss, _ = host._row_step(model, inputs)
+    return loss, kernels.calls, counts, reads.reads
+
+
+def test_a_graphed_flash_row_step_reads_no_device_state(flash_model):
+    """The handed-over set is what keeps a replay legal: left to derive one, every layer reads the device. It spans the
+    whole padded row, whose padding sits after every real token, so the step trains what SDPA's does."""
+    host = _host(None, model=flash_model)
+    layers = flash_model.config.num_hidden_layers
+
+    handed_loss, handed_calls, handed_counts, handed_reads = _flash_row_step(host, flash_model, flash=True)
+    derived_loss, derived_calls, derived_counts, derived_reads = _flash_row_step(host, flash_model, flash=False)
+    flash_model.config._attn_implementation = "sdpa"
+    try:
+        sdpa_loss, _, _, _ = _flash_row_step(host, flash_model, flash=False)
+    finally:
+        flash_model.config._attn_implementation = _FLASH
+
+    assert handed_reads == []
+    assert handed_counts["_is_packed_sequence"] == 0
+    assert derived_counts["_is_packed_sequence"] == len(derived_reads) == layers
+    assert [call[0] for call in handed_calls] == ["varlen"] * layers
+    assert [list(bounds) for bounds in handed_calls[0][1:3]] == [[0, _BUCKET], [0, _BUCKET]]
+    assert handed_calls[0][3:5] == (_BUCKET, _BUCKET)
+    assert [call[0] for call in derived_calls] == ["dense"] * layers
+    torch.testing.assert_close(handed_loss, derived_loss, **_TOL)
+    torch.testing.assert_close(handed_loss, sdpa_loss, **_TOL)
 
 
 def test_a_reloaded_bucket_drops_the_longer_row_before_it():
@@ -223,6 +309,18 @@ def test_a_host_without_cuda_keeps_the_eager_step(monkeypatch):
     monkeypatch.setattr(row_graphs.torch.cuda, "is_available", lambda: False)
     refusal = resolve_row_step_graphs(_args(), tiny_llama(_VOCAB, seed=0), 0.0, packs_microbatches=False)
     assert "single CUDA process" in refusal
+
+
+def test_the_config_alone_names_the_refusals_the_model_load_reads(monkeypatch):
+    """The pre-load check reads no device and no model, so a script can pick an attention backend from it."""
+    monkeypatch.setattr(row_graphs.torch.cuda, "is_available", lambda: False)
+    assert resolve_row_step_config(_args(), 0.0, packs_microbatches=False) is None
+    monkeypatch.setenv("HALO_ROW_STEP_GRAPHS", "0")
+    assert resolve_row_step_config(_args(), 0.0, False) == "HALO_ROW_STEP_GRAPHS=0"
+    monkeypatch.setenv("HALO_ROW_STEP_GRAPHS", "1")
+    assert "kl_beta" in resolve_row_step_config(_args(), 0.1, False)
+    assert "more than one row" in resolve_row_step_config(_args(per_device_train_batch_size=2), 0.0, False)
+    assert "more than one row" in resolve_row_step_config(_args(), 0.0, True)
 
 
 if __name__ == "__main__":
