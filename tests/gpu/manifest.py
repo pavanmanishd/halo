@@ -1789,6 +1789,9 @@ MANIFEST: dict[str, TestSpec] = {
     "trainers/grpo/test_offline_grpo_row_graphs.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "qwen3"), timeout=600
     ),
+    "trainers/grpo/test_offline_grpo_checkpoint_plan.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "qwen3"), timeout=600
+    ),
     "trainers/grpo/test_offline_grpo_chunked.py": TestSpec(
         # FA4 dense + varlen kernels JIT once each before the parity check; 900s covers both compiles.
         nproc=2,

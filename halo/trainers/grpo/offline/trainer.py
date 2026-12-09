@@ -35,6 +35,7 @@ from transformers import (
 )
 from trl.trainer.utils import disable_dropout_in_model, selective_log_softmax
 
+from halo.callbacks.gradient_checkpointing_plan import GradientCheckpointingPlanCallback
 from halo.callbacks.variable_scheduler import VariableSchedulerCallback
 from halo.configs.grpo_offline import OfflineGRPOConfig
 from halo.data.collators.offline_grpo import (
@@ -48,10 +49,16 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
+from halo.models.gradient_checkpointing_plan import (
+    CHECKPOINTING_OFF,
+    DENSE_BUDGET_FRACTION,
+    apply_checkpointing_policy,
+    plan_layers,
+)
 from halo.models.introspection.context_window import is_bounded_length
 from halo.models.moe.balancing import iter_balancing_routers
 from halo.runtime.collectives import all_gather_cat, barrier
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import get_global_world_size, is_global_main_process
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns, uses_evaluation
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.full_logits_memory import LogitsWidth
@@ -64,6 +71,13 @@ from halo.trainers.grpo.objective.offline_loss import (
     offline_loss,
     offline_loss_normalizer,
     offline_token_objective,
+)
+from halo.trainers.grpo.offline.checkpoint_plan import (
+    OPTIMIZER_STATE_BYTES_PER_PARAMETER,
+    PROBE_TOKEN_CAP,
+    checkpoint_plan_refusal,
+    resolve_offline_policy,
+    worst_microbatch_tokens,
 )
 from halo.trainers.grpo.offline.group_rows import tokenize_offline_splits
 from halo.trainers.grpo.offline.group_sampler import GroupedLoaderMixin
@@ -80,6 +94,7 @@ from halo.trainers.grpo.offline.packed_rows import resolve_packed_train_rows
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
 from halo.trainers.grpo.offline.row_graphs import (
+    ROW_LENGTH_BUCKET,
     RowStepGraphMixin,
     RowStepGraphs,
     RowStepInputs,
@@ -304,6 +319,7 @@ class OfflineGRPOTrainer(
         self._verify_full_logits_fit(self._loss_logits_width())
         if self._packs_microbatches:
             self._warm_packed_train_rows()
+        self._plan_offline_checkpointing(train_dataset)
         if self._precompute_reference:
             self.train_dataset = self._precompute_reference_logps(self.train_dataset, "training")
             if self.eval_dataset is not None:
@@ -350,6 +366,99 @@ class OfflineGRPOTrainer(
         self._row_step_graphs = RowStepGraphs(
             dataset_row_lengths(train_dataset), self.padding_value, self._live_min_log_prob is not None
         )
+
+    def _plan_offline_checkpointing(self, train_dataset) -> None:
+        """Leave only the decoder layers the device cannot afford plain, from the split's worst micro-batch: the
+        one-row graphs capture at the first step under the policy chosen here, so it is decided before that capture
+        rather than from a step's reading."""
+        refusal = checkpoint_plan_refusal(
+            self.args,
+            self.model,
+            self.parallelism_config,
+            world_size=get_global_world_size(),
+            cuda_available=torch.cuda.is_available(),
+        )
+        if refusal is None and any(
+            isinstance(callback, GradientCheckpointingPlanCallback) for callback in self.callbacks
+        ):
+            refusal = "gradient_checkpointing_plan: auto reads a step of its own, which a plan of none leaves empty"
+        if refusal is None and not isinstance(train_dataset, datasets.Dataset):
+            refusal = "the training split is not a map-style datasets.Dataset, so it holds no row lengths"
+        row_lengths = dataset_row_lengths(train_dataset) if refusal is None else []
+        if refusal is None and not row_lengths:
+            refusal = "the training split holds no row to price"
+        if refusal is not None:
+            if is_global_main_process():
+                logger.info(f"Keeping the configured checkpointing: {refusal}")
+            return
+        layers = plan_layers(self.model)
+        batch_size = self.args.per_device_train_batch_size
+        worst_tokens = worst_microbatch_tokens(
+            row_lengths,
+            batch_size,
+            ROW_LENGTH_BUCKET if self._row_step_graphs is not None else None,
+            padded=not self._packs_microbatches,
+        )
+        trainable = [parameter for parameter in self.model.parameters() if parameter.requires_grad]
+        static_bytes = torch.cuda.memory_allocated() + sum(
+            parameter.numel() * (parameter.element_size() + OPTIMIZER_STATE_BYTES_PER_PARAMETER)
+            for parameter in trainable
+        )
+        bytes_per_token = self._plan_activation_bytes_per_token(layers, worst_tokens, batch_size)
+        if bytes_per_token is None:
+            if is_global_main_process():
+                logger.info(
+                    "Keeping every checkpointed layer: the probe's uncheckpointed micro-batch does not fit this device"
+                )
+            return
+        # The device holds what sits outside the allocator too (the CUDA context, NCCL and DeepEP buffers).
+        free, total = torch.cuda.mem_get_info()
+        budget_bytes = int(total * DENSE_BUDGET_FRACTION) - ((total - free) - torch.cuda.memory_reserved())
+        every_n, predicted = resolve_offline_policy(
+            len(layers), worst_tokens, bytes_per_token, static_bytes, budget_bytes
+        )
+        checkpointed = apply_checkpointing_policy(self.model, every_n)
+        if is_global_main_process():
+            gib = 2**30
+            logger.info(
+                f"Offline checkpointing plan: worst micro-batch {worst_tokens} tokens at {bytes_per_token} B/token of "
+                f"activations, static {static_bytes / gib:.2f} GiB against a {budget_bytes / gib:.2f} GiB budget, "
+                f"predicted peak {predicted / gib:.2f} GiB: gradient_checkpointing every_n_layers={every_n} "
+                f"(0 = off), {checkpointed} of {len(layers)} layers checkpointed."
+            )
+
+    def _plan_activation_bytes_per_token(self, layers, worst_tokens: int, batch_size: int) -> int | None:
+        """Bytes one token's activations hold with no layer checkpointed, from one forward of ``worst_tokens`` tokens
+        shaped like a training micro-batch. The backward keeps every one of them, so the allocator's delta after the
+        forward is the set a plain layer saves. The graph is dropped without a backward. ``None`` when that forward does
+        not fit, since the run must not outgrow the fully checkpointed one it replaces."""
+        model = self.model
+        device = self.accelerator.device
+        rows = batch_size
+        width = max(-(-min(worst_tokens, PROBE_TOKEN_CAP) // rows), 2)
+        input_ids = torch.full((rows, width), self.padding_value, dtype=torch.long, device=device)
+        configured = [layer.gradient_checkpointing for layer in layers]
+        apply_checkpointing_policy(model, CHECKPOINTING_OFF)
+        was_training = model.training
+        model.train()
+        held = None
+        logps = None
+        try:
+            with peft_bf16_autocast(self._peft_has_been_casted_to_bf16, device):
+                before = torch.cuda.memory_allocated()
+                logps = self._get_per_token_logps(model, input_ids, torch.ones_like(input_ids), width - 1)
+                held = torch.cuda.memory_allocated() - before
+        except torch.cuda.OutOfMemoryError:
+            held = None
+        finally:
+            del logps
+            model.train(was_training)
+            model.zero_grad(set_to_none=True)
+            for layer, checkpointed in zip(layers, configured, strict=True):
+                layer.gradient_checkpointing = checkpointed
+            if held is None:
+                torch.cuda.empty_cache()
+        return None if held is None else -(-held // (rows * width))
 
     def _row_step(self, model, inputs: RowStepInputs) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """The graphed step's forward and backward over a right-padded row: causal attention keeps every real token's
