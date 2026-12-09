@@ -123,7 +123,7 @@ def _host(model, args, parallelism_config=None) -> OfflineGRPOTrainer:
     host.args = args
     host.parallelism_config = _layout() if parallelism_config is None else parallelism_config
     host._row_step_graphs = None
-    host.callbacks = []
+    host.callback_handler = SimpleNamespace(callbacks=[])
     return host
 
 
@@ -182,7 +182,7 @@ def test_a_run_whose_callback_owns_the_plan_is_left_alone(monkeypatch) -> None:
     monkeypatch.setattr(trainer_module.torch.cuda, "is_available", lambda: True)
     model = _configured_model()
     host = _host(model, _args())
-    host.callbacks = [object.__new__(GradientCheckpointingPlanCallback)]
+    host.callback_handler = SimpleNamespace(callbacks=[object.__new__(GradientCheckpointingPlanCallback)])
 
     host._plan_offline_checkpointing(_split())
 
