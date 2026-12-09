@@ -1,7 +1,10 @@
 #!/usr/bin/env python
 """Distributed offline GRPO: group-relative policy optimization over pre-computed completions and rewards."""
 
+import logging
 from functools import partial
+
+from datasets import DatasetDict
 
 from halo.callbacks.generate_examples import GenerateExamplesCallback
 from halo.configs.grpo_offline import OfflineGRPOConfig, OfflineGRPOScriptArguments
@@ -35,8 +38,12 @@ from halo.entrypoints.script import (
 from halo.model_loading.parallel.frozen_models import load_frozen_reference_model
 from halo.model_loading.parallel.peft_setup import configure_adapter_training, wraps_in_peft_model
 from halo.runtime.collectives import barrier
+from halo.runtime.ranks import is_global_main_process
+from halo.trainers.construction.training_args_overrides import uses_evaluation
 from halo.trainers.grpo.offline.offline_rules import reject_unsupported_reference_input
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
+
+logger = logging.getLogger(__name__)
 
 
 def render_offline_grpo_row(row, tokenizer, tools_field: str | None, reasoning_effort_field: str | None):
@@ -52,6 +59,12 @@ def render_offline_grpo_row(row, tokenizer, tools_field: str | None, reasoning_e
         [("completions", completion) for completion in row["completions"]],
     )
     return row
+
+
+def prepares_eval_split(args, *, sweeps_reference: bool) -> bool:
+    """Whether anything reads the test split: an evaluation in the loop (``eval_strategy``, ``eval_on_start``) or the
+    run-start KL reference sweep, which scores it beside the training split before the first update."""
+    return uses_evaluation(args) or sweeps_reference
 
 
 def _load_kl_reference(
@@ -96,6 +109,7 @@ def main():
         trainer_cls=OfflineGRPOTrainer,
     )
     parallelism_config = context.parallelism_config
+    evaluates = uses_evaluation(offline_grpo_config)
 
     ds, dataset_presharded = load_script_datasets(
         args,
@@ -104,18 +118,20 @@ def main():
     )
     with render_column_checks_across_ranks(str(args.dataset), sharded=dataset_presharded):
         reject_image_columns(ds, "Offline GRPO")
+    sweeps_reference = OfflineGRPOTrainer.sweeps_run_start_reference(
+        model_config.model_name_or_path,
+        offline_grpo_config.kl_beta,
+        parallelism_config,
+        peft=wraps_in_peft_model(model_config),
+    )
     # The trainer refuses the same splits at construction; checked here, before the model load.
     reject_unsupported_reference_input(
         ds["train"],
         ds["test"],
-        active=OfflineGRPOTrainer.sweeps_run_start_reference(
-            model_config.model_name_or_path,
-            offline_grpo_config.kl_beta,
-            parallelism_config,
-            peft=wraps_in_peft_model(model_config),
-        ),
+        active=sweeps_reference,
         presharded=dataset_presharded,
     )
+    prepares_eval = prepares_eval_split(offline_grpo_config, sweeps_reference=sweeps_reference)
 
     # Padded batches: the CP collator right-pads full rows, the non-CP layout left-pads prompts. Packed training
     # micro-batches need a varlen flash backend, where the padded default's SDPA would mask the whole flattened batch.
@@ -171,13 +187,13 @@ def main():
     map_kwargs = {"num_proc": resolve_map_num_proc(offline_grpo_config.dataset_num_proc)}
 
     ds_processed = coordinated_map(
-        ds,
+        ds if prepares_eval else DatasetDict({"train": ds["train"]}),
         partial(render_offline_grpo_row, tokenizer=tokenizer, **template_column_kwargs(args)),
         desc="Applying chat templates",
         **map_kwargs,
     )
 
-    # Only when the callback will consume it: the prep tokenizes the whole test split.
+    # Only when the callback will consume it: it fires on evaluation, and the prep tokenizes the whole test split.
     generate_dataset = (
         coordinated_map(
             ds["test"],
@@ -190,12 +206,17 @@ def main():
             desc="Preparing generation dataset",
             **map_kwargs,
         )
-        if args.generate_eval_examples
+        if args.generate_eval_examples and evaluates
         else None
     )
 
     train_dataset = ds_processed["train"]
-    eval_dataset = ds_processed["test"]
+    eval_dataset = ds_processed["test"] if prepares_eval else None
+    if not prepares_eval and is_global_main_process():
+        logger.info(
+            "The run never evaluates and scores no run-start KL reference, so the eval split is left unrendered and "
+            "untokenized and no generation dataset is built."
+        )
 
     log_script_dataset_examples(
         {"train": train_dataset, "test": eval_dataset, "generate": generate_dataset},

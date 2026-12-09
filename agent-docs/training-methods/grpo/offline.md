@@ -28,6 +28,7 @@ Three conversational columns. A group is one **row**: put every completion of a 
 - Strict templates (Qwen3.5) work: the script renders `prompt + completion` and strips the prompt.
 - A `tools_field` column is passed as `tools=`, and a `reasoning_effort_field` column as `reasoning_effort=`.
 - Every split, one passed to `evaluate()` included, must be a map-style `datasets.Dataset`: the sampler cuts rows by group, and anything else raises.
+- A run that never evaluates (`eval_strategy: "no"` with `eval_on_start` off) and holds no run-start KL reference leaves the test split unrendered and untokenized, and builds no `generate_eval_examples` dataset: the script passes the trainer no eval split, so a later `evaluate()` must supply one. The training split's rows are the same either way.
 
 `scripts/inference/reward_model/rejection_sample.py` emits this shape with `--output_format offline_grpo`. `scripts/before_training/score_offline_grpo.py` writes the `rewards` of rows that carry only `prompt` and `completions` with any reward terms, a `whitecircle` term included ([Offline GRPO](rewards/whitecircle.md#offline-grpo)).
 
