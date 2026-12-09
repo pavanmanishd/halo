@@ -12,92 +12,109 @@
 
 ## What changed and why
 
-On one H200, the Muse Glimmer 30B LoRA row multiplies every frozen base weight in bf16 and checkpoints every layer at
-every point, including the short ones where the GPU has room for the activations. Five changes take that time back:
+On one H200, the Muse Glimmer 30B LoRA row multiplied every frozen base weight in bf16, built the full
+202k-vocabulary logits, ran each LoRA adapter as its own small GEMMs and checkpointed every layer at every point. Six
+switches take that time back, and every kit check still passes at every point:
 
-- **e4m3 frozen base for LoRA linears** (`HALO_FP8_FROZEN_BASE=1`). Only the LoRA adapters train, so the base
-  weights never change: each one is stored once in e4m3 with row-wise scales, and the forward and the input-gradient
-  matmuls run through torch's scaled matmul, the input quantized per row by one Triton kernel. The adapters, their
-  gradients and the optimizer stay in bf16. Linears too narrow to pay (6656x256) stay in bf16, and so does a
-  micro-batch under 2,048 tokens, where the per-row quantization costs more than the GEMM saves.
-- **Checkpointing plan for unpacked rows** (`HALO_GC_PLAN=1`). Halo's checkpointing-plan callback measures the first
-  steps and picks the lightest checkpointing that fits a predicted memory budget, but it refused an unpacked corpus.
-  It now admits one whose rows all hold the same token count, which the reference rows do. On this row it turns
-  checkpointing off at 1k and 2k tokens and keeps it where nothing else fits. A run that cannot take a plan logs why
-  and trains fully checkpointed.
-- **Fused norms.** Muse Glimmer's RMS norms run through torch's fused kernel instead of the eager chain.
-- **Multi-tensor AdamW on Hopper.** AdamWBF16 takes its grouped launch on sm_90 too and keeps its launch tables
-  between steps; a GPU test checks it against the per-parameter step bit for bit over several steps.
-- **Less host work per step.** The setup heap is frozen before the first step, so the garbage collector stops
-  walking it, and the checkpoint's RNG-state save is skipped when no forward draws a random number.
+- **e4m3 frozen base** (`HALO_FP8_FROZEN_BASE=1`). Only the adapters train, so each frozen base weight is stored once
+  in e4m3 with a power-of-two scale per row. The forward and the input gradient run through torch's scaled matmul; the
+  input gradient's transposed operand is rebuilt per backward pass by one Triton kernel, which is exact because the
+  scales are powers of two. One copy takes half the bytes of bf16, about 28 GB less on this model. Linears too narrow
+  to pay (6656x256) and micro-batches under 2,048 tokens stay in bf16.
+- **Loss on the supervised positions only** (`HALO_SUPERVISED_HEAD_LOSS=1`). The row trains on completions only, so
+  the head and the softcapped cross-entropy run through Liger's fused linear cross-entropy on the rows whose label is
+  not -100, in chunks. The 202k-wide logits never exist in full: 36 GB less at 16k tokens.
+- **Packed LoRA** (`HALO_PACKED_LORA=1`). The q/k/v adapters, and the gate/up adapters, read the same input, so their
+  `lora_A` projections run as one GEMM per group, and every LoRA delta is added into the base output in place instead
+  of into a 780 MB copy. Parameters, optimizer state and the saved adapter keep PEFT's per-module layout.
+- **An exact checkpointing plan** (`HALO_GC_PLAN=1`). The plan measures the first step fully checkpointed and leaves
+  exactly as many of the top layers out of a checkpoint as its memory budget holds, with the margins it always had. On
+  this row it left all 52 layers out at 1k and 2k batch 1, 9 at 4k batch 5 and 13 at 16k batch 1.
+- **Norm weight in the run's dtype** (`HALO_NORM_WEIGHT_RUN_DTYPE=1`). Glimmer's centred RMSNorm weight `1 + w` is held
+  in bf16, so the fused norm reads the activation directly instead of through an fp32 copy and a cast back.
+- **Shorter start-up** (`HALO_FAST_START=1`, plus import changes that are always on). The weights stream from the
+  safetensors shards through pinned, threaded reads, and the training scripts import reporting backends, Liger's model
+  registry and the context-parallel family modules only on the path that uses them.
 
-The branch also carries the CPU preparation work shared with our other entries (span-worker tokenization with a
-chunk dictionary and gigatoken's bulk encoder: 10.05x on `muse-spark-open-tokenization-cpu16`, ids unchanged).
+Fused Glimmer norms, AdamWBF16's multi-tensor launch on Hopper and the skipped checkpoint RNG-state save carry over from
+this branch's earlier stack.
 
 ## Result
 
-`muse-glimmer-30b-sft-lora-1gpu` on one H200, base f08583f6 and this branch in the same job, 25 steps a launch, 3
-interleaved repeats a side, `HALO_GC_PLAN=1 HALO_FP8_FROZEN_BASE=1`: tokens/s/GPU go from 2,312.8 to 3,682.3 over the
-row, a gain of **1.592** over the 9 points both sides fit. Every point is outside noise and every check passed on
-every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. 32k fits on neither side.
+`muse-glimmer-30b-sft-lora-1gpu` on one H200, base f08583f6 and this branch in the same Modal job, 25 steps a launch,
+3 interleaved repeats a side, all six switches set: tokens/s/GPU go from 2,288.7 to 4,417.8 over the row, a gain of
+**1.930** over the 9 points both sides fit. Every point is outside noise and every check passed on every repeat:
+finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. 32k fits on this branch (3,832 tokens/s,
+96.9 GiB) and not on the base.
 
-| Point | Base tok/s | Head tok/s | Speedup | Peak GiB base/head |
+| Point | Base tok/s | This branch | Speedup | Peak GiB base/head |
 |---|---:|---:|---:|---|
-| 1k, batch 1 | 1,645.7 | 3,459.9 | 2.102 | 61.1 / 81.9 |
-| 1k, batch 16 | 2,538.3 | 3,738.9 | 1.473 | 111.8 / 111.8 |
-| 2k, batch 1 | 2,130.8 | 4,700.6 | 2.206 | 64.4 / 106.2 |
-| 2k, batch 8 | 2,514.7 | 3,691.7 | 1.468 | 111.8 / 111.8 |
-| 4k, batch 1 | 2,355.2 | 3,487.5 | 1.481 | 71.2 / 71.2 |
-| 4k, batch 5 | 2,495.0 | 3,642.9 | 1.460 | 125.3 / 125.4 |
-| 8k, batch 1 | 2,417.8 | 3,522.6 | 1.457 | 84.7 / 84.8 |
-| 8k, batch 2 | 2,458.5 | 3,568.5 | 1.451 | 111.8 / 111.8 |
-| 16k, batch 1 | 2,421.2 | 3,472.4 | 1.434 | 111.8 / 111.8 |
+| 1k, batch 1 | 1,533.3 | 3,259.6 | 2.126 | 61.1 / 73.9 |
+| 1k, batch 16 | 2,527.8 | 4,603.3 | 1.821 | 111.8 / 108.5 |
+| 2k, batch 1 | 2,144.0 | 4,686.1 | 2.186 | 64.4 / 68.0 |
+| 2k, batch 8 | 2,507.3 | 4,543.6 | 1.812 | 111.8 / 108.5 |
+| 4k, batch 1 | 2,337.7 | 5,323.4 | 2.277 | 71.2 / 99.9 |
+| 4k, batch 5 | 2,486.3 | 4,363.9 | 1.755 | 125.3 / 103.3 |
+| 8k, batch 1 | 2,413.8 | 4,709.1 | 1.951 | 84.7 / 109.8 |
+| 8k, batch 2 | 2,446.9 | 4,339.7 | 1.774 | 111.8 / 108.5 |
+| 16k, batch 1 | 2,409.0 | 4,226.5 | 1.754 | 111.8 / 108.6 |
 
-The manifest holds the full block as `compare.py report` printed it. Without the e4m3 base (`HALO_GC_PLAN=1`
-alone) the same row measured 1.299 in the same kind of job, every check passing: 2.12x and 1.76x at 1k and 2k batch
-1, and 1.12 to 1.36x elsewhere.
+Phases of one launch, base/head medians in the same job:
+
+| Phase | Base | This branch | Speedup |
+|---|---:|---:|---:|
+| Start-up, launch to the end of step 1 | 48-57 s | 46-53 s | 1.08x (geometric mean) |
+| Training steps | | | 1.930x (row gain) |
+| Whole launch, start-up plus steps | 66-253 s | 57-163 s | 1.43x (geometric mean; 1.17x at 1k batch 1, 1.57x at 2k batch 8) |
+| Tokenization, data processing | | | not changed on this row |
+
+Imports fell from 26.8 s to 20.0 s in that job. Modal reads the weights from a network volume, where the streamed load
+took 13-15 s against `from_pretrained`'s 10 s; on a Hugging Face H200 with a local disk it took 3-6 s against 9.6 s, and
+start-up went from 35.3 s to 31.5 s at 4k batch 1.
 
 ## Differences from the base
 
-Not bit-identical. From 2,048 tokens per micro-batch the frozen base matmuls run in e4m3, so the losses move a
-little: the step-1 loss is within 0.2% of the base at every point, and every kit loss check (step1_loss, loss_band,
-loss_mean) passes. Step-1 gradient norms differ more; the kit prints them and does not judge them. The plan changes
-which activations are recomputed, not what is computed.
+Not bit-identical. The frozen base GEMMs run in e4m3 from 2,048 tokens per micro-batch; the head loss is a fused,
+chunked cross-entropy; the packed q/k/v and gate/up adapters share one dropout mask per group (each element still drops
+with p = 0.05); and the norm weight `1 + w` rounds to bf16, at most one bf16 ulp per element. Every kit loss check
+(step1_loss, loss_band, loss_mean) passes on every repeat. The checkpointing plan changes only what is recomputed.
 
 ## How to reproduce
 
 ```bash
-HALO_GC_PLAN=1 HALO_FP8_FROZEN_BASE=1 python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-sft-lora-1gpu --point 4096x1
+HALO_GC_PLAN=1 HALO_FP8_FROZEN_BASE=1 HALO_FAST_START=1 HALO_SUPERVISED_HEAD_LOSS=1 HALO_PACKED_LORA=1 \
+  HALO_NORM_WEIGHT_RUN_DTYPE=1 \
+  python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-sft-lora-1gpu --point 4096x1
 ```
 
 One H200, about 2 minutes a launch. Run it in a checkout of `f08583f65e4bb927f0f3d61d6d16daaa01ef7824` and in this
-branch. The whole row:
+branch. The whole row, with the same variables set:
 
 ```bash
-HALO_GC_PLAN=1 HALO_FP8_FROZEN_BASE=1 python scripts/benchmarks/reference/compare.py run \
-  muse-glimmer-30b-sft-lora-1gpu --base f08583f65e4bb927f0f3d61d6d16daaa01ef7824 --repeats 3
+python scripts/benchmarks/reference/compare.py run muse-glimmer-30b-sft-lora-1gpu \
+  --base f08583f65e4bb927f0f3d61d6d16daaa01ef7824 --repeats 3
 ```
 
-Both variables have to reach every launch: without them the head trains fully checkpointed and in bf16, like the
-base.
+All six variables have to reach every launch: without them the head trains in bf16, fully checkpointed, like the base.
 
 ## Platforms used
 
 | Platform | What we used it for |
 |---|---|
-| Modal | Two-point kit A/B runs and GPU unit tests on one H200 while the plan, the AdamW launch and the e4m3 base were built (about $25), and the 16-CPU preparation runs |
-| Hugging Face Jobs | The two full rows above, each on one h200 node (about 3 hours each) |
+| Modal | The profiler run that ranked the step's kernels, the three-point check of the full stack, and the official full row above, each on one H200; earlier two-point A/B runs and the 16-CPU preparation rows |
+| Hugging Face Jobs | Two-point A/B runs of each change on one H200, the in-image import-time profiles and CPU tests, and the earlier full rows |
 
 ## What it builds on
 
-- gigatoken 0.9.0, the Rust batch tokenizer Halo takes as an optional extra, for the CPU preparation work.
+- Liger Kernel's fused linear cross-entropy, which Halo already ships, for the supervised-position loss.
+- gigatoken 0.9.0, the Rust batch tokenizer Halo takes as an optional extra, for the CPU preparation work this branch
+  also carries.
 
 ## Limits
 
-The e4m3 path was tested on Hopper (H200) only and runs only on frozen LoRA bases; a full fine-tune does not use it.
-Under 2,048 tokens per micro-batch it stays off. The checkpointing plan relaxes only where memory allows, here at 1k
-and 2k tokens; from 4k up the gain comes from the e4m3 base, the norms, the optimizer and the host changes (1.43 to
-1.48x). The plan predicts its peak from the first steps.
+Tested on Hopper (H200) only. The e4m3 path runs only on frozen LoRA bases and stays off under 2,048 tokens per
+micro-batch. The checkpointing plan predicts its peak from the first steps. `HALO_FAST_START`'s streamed load runs on
+one rank per node and is slower than `from_pretrained` on a network volume.
 
 ## Acknowledgment
 
