@@ -53,6 +53,7 @@ from halo.models.gradient_checkpointing_plan import (
     CHECKPOINTING_OFF,
     DENSE_BUDGET_FRACTION,
     apply_checkpointing_policy,
+    checkpointed_layer_count,
     plan_layers,
 )
 from halo.models.introspection.context_window import is_bounded_length
@@ -137,6 +138,7 @@ class OfflineGRPOTrainer(
         "ref_logps": ("positive", "negative"),
         "ref_logps_unclamped": ("negative",),
     }
+    _planned_checkpointing: int | None = None
 
     def __init__(
         self,
@@ -379,7 +381,7 @@ class OfflineGRPOTrainer(
             cuda_available=torch.cuda.is_available(),
         )
         if refusal is None and any(
-            isinstance(callback, GradientCheckpointingPlanCallback) for callback in self.callbacks
+            isinstance(callback, GradientCheckpointingPlanCallback) for callback in self.callback_handler.callbacks
         ):
             refusal = "gradient_checkpointing_plan: auto reads a step of its own, which a plan of none leaves empty"
         if refusal is None and not isinstance(train_dataset, datasets.Dataset):
@@ -417,14 +419,16 @@ class OfflineGRPOTrainer(
         every_n, predicted = resolve_offline_policy(
             len(layers), worst_tokens, bytes_per_token, static_bytes, budget_bytes
         )
-        checkpointed = apply_checkpointing_policy(self.model, every_n)
+        # Trainer.train enables checkpointing on every layer at its start, so the policy lands at the first step.
+        self._planned_checkpointing = every_n
         if is_global_main_process():
             gib = 2**30
+            checkpointed = checkpointed_layer_count(len(layers), every_n)
             logger.info(
                 f"Offline checkpointing plan: worst micro-batch {worst_tokens} tokens at {bytes_per_token} B/token of "
                 f"activations, static {static_bytes / gib:.2f} GiB against a {budget_bytes / gib:.2f} GiB budget, "
                 f"predicted peak {predicted / gib:.2f} GiB: gradient_checkpointing every_n_layers={every_n} "
-                f"(0 = off), {checkpointed} of {len(layers)} layers checkpointed."
+                f"(0 = off), {checkpointed} of {len(layers)} layers checkpointed from the first step."
             )
 
     def _plan_activation_bytes_per_token(self, layers, worst_tokens: int, batch_size: int) -> int | None:
@@ -531,6 +535,9 @@ class OfflineGRPOTrainer(
                 "denominator. Trainer.get_batch_samples computes it through the _get_num_items_in_batch override; "
                 "a transformers release that renames or bypasses that hook needs the override moved with it."
             )
+        if self._planned_checkpointing is not None:
+            apply_checkpointing_policy(self.accelerator.unwrap_model(model), self._planned_checkpointing)
+            self._planned_checkpointing = None
         return super().training_step(model, inputs, num_items_in_batch)
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):

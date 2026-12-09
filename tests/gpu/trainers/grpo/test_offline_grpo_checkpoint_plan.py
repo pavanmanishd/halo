@@ -87,10 +87,10 @@ def _train(planned: bool, batch_size: int, checkpoint: str, train_dataset, outpu
         processing_class=AutoTokenizer.from_pretrained(checkpoint),
         parallelism_config=ParallelismConfig(),
     )
-    layers = plan_layers(trainer.model)
-    checkpointed = sum(layer.gradient_checkpointing for layer in layers)
     graphs = trainer._row_step_graphs
     trainer.train()
+    layers = plan_layers(trainer.model)
+    checkpointed = sum(layer.gradient_checkpointing for layer in layers)
     reading = {
         "logs": [entry for entry in trainer.state.log_history if "loss" in entry],
         "checkpointed": checkpointed,
