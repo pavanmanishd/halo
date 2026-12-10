@@ -214,7 +214,7 @@ def test_the_span_encode_drops_rejected_rows_without_a_filter(monkeypatch):
 
 
 def test_the_span_encode_keeps_the_per_row_rows_in_order_across_spans():
-    """More rows than one 2048-row batch and four spans: ids and row order are the per-row rules' at either count."""
+    """More rows than one 4096-row batch and four spans: ids and row order are the per-row rules' at either count."""
     tokenizer = _tokenizer(QWEN3_0_6B)
     texts = [f"document {index} on row {index}" for index in range(4 * 2048 + 17)]
     dataset = Dataset.from_dict({"text": texts})
