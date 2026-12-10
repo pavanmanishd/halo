@@ -372,7 +372,10 @@ class WorldMetrics:
         self._record(key, "cov", (x * y).sum(), x.sum(), y.sum(), mask.sum())
 
     def moments(self, key: str, values: torch.Tensor, mask: torch.Tensor) -> None:
-        self.moments_many((key,), values.unsqueeze(0), mask)
+        mask, values = mask.bool(), values.detach().double()
+        inside = torch.where(mask, values, 0.0)
+        low, high = torch.where(mask, values, math.inf).min(), torch.where(mask, values, -math.inf).max()
+        self._record(key, "moments", inside.sum(), (inside * inside).sum(), mask.sum(), low, high)
 
     def moments_many(self, keys: Sequence[str], values: torch.Tensor, mask: torch.Tensor) -> None:
         """One ``moments`` record per ``key``, from its row of ``[keys, ...]`` ``values``, over the shared ``mask``: one

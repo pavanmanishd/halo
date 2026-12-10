@@ -31,7 +31,7 @@ built before the capture (`halo/models/segment_markers.py`); `HALO_ROW_STEP_FLAS
 
 The row config checkpoints every layer. `halo/trainers/grpo/offline/checkpoint_plan.py` plans the policy from the data
 instead: it takes the longest micro-batch the dataset can form, measures activation bytes per token with one probe
-forward, and picks the sparsest checkpointing that fits the GPU's free memory with a 1.25x margin. The 4B row fits with
+forward, and picks the sparsest checkpointing whose predicted peak fits 85% of the card past what the run already holds, with a 25% margin on the predicted activations. The 4B row fits with
 no checkpointing at batch 1 and batch 8. The plan lands at the first training step, after `Trainer.train` has switched
 checkpointing on for every layer, and `HALO_OFFLINE_GC_PLAN=0` keeps the config's policy.
 
@@ -60,8 +60,8 @@ the full block as `compare.py report` printed it.
 |---|---:|---:|---:|
 | Start-up, batch 1 (launch to end of step 1) | 59.1 s | 42.8 s | 1.38x |
 | Start-up, batch 8 | 57.9 s | 36.4 s | 1.59x |
-| Steps 2-100, batch 1 | 23.2 s | 6.8 s | 3.40x (measured rate, steps 6-100) |
-| Steps 2-100, batch 8 | 69.8 s | 25.2 s | 2.82x (measured rate, steps 6-100) |
+| Measured steps 6-100, batch 1 | 4.28 samples/s | 14.6 samples/s | 3.40x |
+| Measured steps 6-100, batch 8 | 11.3 samples/s | 32.0 samples/s | 2.82x |
 | Whole launch, batch 1 | 82.1 s | 49.7 s | 1.65x |
 | Whole launch, batch 8 | 127.7 s | 62.6 s | 2.04x |
 
@@ -70,7 +70,7 @@ checkpointing keeps every layer's activations. The FlashAttention graph and the 
 bit-identical to the base: step-1 loss and gradient norm match it (3.3/3.3 at batch 1, 1.4/1.4 at batch 8), and the
 kit's step1_loss and loss_mean checks pass on every repeat.
 
-Tokenization and data processing are not changed on this branch.
+Token ids and dataset rows are unchanged: each split is tokenized in one batched call and an unused eval split is no longer rendered.
 
 ## How to reproduce
 

@@ -48,6 +48,16 @@ def test_moments_many_records_the_same_values_as_a_pass_per_key():
         _assert_moments(reported, key, _reported(values[index].numpy()[mask.numpy()]))
 
 
+def test_moments_of_a_rows_by_tokens_value_covers_every_masked_token():
+    """The online loss forward records ``[rows, tokens]`` values under one key: one record over all of them."""
+    torch.manual_seed(1)
+    values = torch.randn(3, ROWS)
+    mask = torch.rand(3, ROWS) > 0.4
+    world = WorldMetrics()
+    world.moments("ratio", values, mask)
+    _assert_moments(world.flush(), "ratio", _reported(values.numpy()[mask.numpy()]))
+
+
 def test_moments_many_of_a_key_no_row_keeps_reports_nothing():
     world = WorldMetrics()
     world.moments_many(KEYS, torch.zeros(len(KEYS), ROWS), torch.zeros(ROWS, dtype=torch.bool))
