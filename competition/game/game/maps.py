@@ -39,15 +39,6 @@ class MutableMap:
             pos in self.keys or pos in self.doors or pos in self.switches or pos in self.bridges or pos in self.blocks
         )
 
-    def free_cell(self, pos: Pos) -> bool:
-        return (
-            self.inside(pos)
-            and self.at(pos) != WALL
-            and pos != self.start
-            and pos != self.goal
-            and not self.occupied(pos)
-        )
-
     def freeze(self) -> GameMap:
         symbols = {*self.switches.values(), *self.bridges.values()}
         bridge_up = tuple(sorted((symbol, self.bridge_up.get(symbol, False)) for symbol in symbols))

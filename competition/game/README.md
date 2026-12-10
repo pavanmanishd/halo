@@ -173,7 +173,7 @@ check can prove that a rephrased rule kept its meaning.
 pytest competition/game/tests
 ```
 
-85 tests: transition semantics for every variant, BFS against brute-force enumeration, canonical invariance
+87 tests: transition semantics for every variant, BFS against brute-force enumeration, canonical invariance
 under all transforms and renamings, generator invariants (certified labels, balance, held-out sets, dedupe,
 determinism), parser and reward tiers, dataset row shapes, eval aggregation with dummy responders and the HTML
 replay.
@@ -210,5 +210,5 @@ competition/game/
   manual audit above.
 - The offline GRPO completions are solver answers and mutations, not samples from the base model. Regenerating
   them with the policy is the natural next step if the offline run underperforms.
-- No GPU training or real-model evaluation was run while building this: the numbers above are the exact solver,
-  the random-play baseline and the dummy-model checks.
+- The baseline table above comes from the exact solver, random play and the dummy responders. The measured base
+  and fine-tuned results are in `competition/SUBMISSION.md` and the manifest.

@@ -31,8 +31,8 @@ def shortest_witness(
 ) -> Witness | None:
     """The shortest action sequence after which exactly one build has won, or None when none exists within limit.
 
-    A build that has won stops moving, but the pair is only abandoned once both builds have won or both have lost:
-    a losing build can still win later, and that later win is itself a witness at that step.
+    A build that has won or lost stops moving. A pair where one build has lost is kept, so the other build's later
+    win is still a witness; it is abandoned once both have lost.
     """
     root = (initial_state(level), initial_state(level))
     seen = {root}

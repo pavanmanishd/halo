@@ -100,7 +100,7 @@ def _push(
         cur = (cur[0] + dx, cur[1] + dy)
         if len(chain) > 1 and rules.blocks == "push_single":
             return False
-    if cur in blocks or not _block_target_free(level, cur):
+    if not _block_target_free(level, cur):
         return False
     for pos in chain:
         blocks.remove(pos)

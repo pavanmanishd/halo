@@ -79,8 +79,6 @@ def _cell(level: Level, state: State, pos: tuple[int, int], status: int) -> str:
     if pos in level.bridge_at:
         label = level.bridge_labels[level.bridge_at[pos]]
         return terrain + (label.upper() if level.bridge_at[pos] in state.bridges else label)
-    if terrain == "G":
-        return terrain + "."
     return terrain + "."
 
 

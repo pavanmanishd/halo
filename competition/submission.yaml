@@ -91,6 +91,8 @@ result:
     - {label: "witness accuracy, 3 seeds", baseline: 0.000, value: 0.600}
     - {label: "none accuracy, 3 seeds", baseline: 0.000, value: 0.957}
     - {label: "witness accuracy, spiral topology (never trained)", baseline: 0.000, value: 0.663}
+    - {label: "witness accuracy, blocks changed", baseline: 0.000, value: 0.314}
+    - {label: "witness accuracy, bridges changed", baseline: 0.000, value: 0.314}
     - {label: "reference: always none", baseline: 0.500, value: 0.500}
     - {label: "reference: random search, 128 trials", baseline: 0.600, value: 0.600}        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
 
@@ -170,7 +172,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
+notes: "The SFT config reads competition/game/data/sft_train.jsonl, which is not committed: generate it with competition/game/generate.py and competition/game/dataset.py as competition/game/README.md shows, or download sft_train.jsonl from the dataset repo named in finetune.dataset into competition/game/data/."           # free form: anything else the judges should know
 limitations: "Witness accuracy is lowest where the changed mechanic needs several interacting objects (blocks and bridges, 0.31). none labels are certified up to each item's move limit, not globally. The simulator is small and fully specified; a real game needs its rules written down before this applies."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
