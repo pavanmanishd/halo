@@ -47,22 +47,20 @@
   number here is reported per length bucket and the eval always samples the <code>&gt;400</code> bucket.</p>
 
   <h2>Results</h2>
-  <p>Filled in when the runs land. <code>exact@1</code> is turn 1 without feedback, <code>verified@K</code>
-  allows the repair turns.</p>
+  <p>One seed, greedy, one turn, 2,048 new tokens. <code>exact@1</code> is the first answer compiling to the
+  original's code object. The offline GRPO round was not run.</p>
   <div class="table-wrap">
     <table>
       <thead>
-        <tr><th>Model</th><th>Split</th><th>Items</th><th>exact@1</th><th>verified@K</th>
+        <tr><th>Model</th><th>Split</th><th>Items</th><th>exact@1</th>
             <th>&lt;100</th><th>100–400</th><th>&gt;400</th></tr>
       </thead>
       <tbody>
-        <tr><td>Ministral-3-8B-Instruct (base)</td><td>eval</td><td>100</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td></tr>
-        <tr><td>+ SFT LoRA</td><td>eval</td><td>100</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td></tr>
-        <tr><td>+ SFT LoRA + offline GRPO</td><td>eval</td><td>100</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td></tr>
-        <tr><td>Ministral-3-8B-Instruct (base)</td><td>fresh</td><td>100</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td></tr>
-        <tr><td>+ SFT LoRA</td><td>fresh</td><td>100</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td></tr>
-        <tr><td>+ SFT LoRA + offline GRPO</td><td>fresh</td><td>100</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td><td class="pending">—</td></tr>
-        <tr><td>pybytecode-v3-1.5b (prior model, reported)</td><td>eval</td><td>—</td><td>84.33</td><td>—</td><td>—</td><td>—</td><td>0</td></tr>
+        <tr><td>Ministral-3-8B-Instruct (base)</td><td>held-out</td><td>99</td><td>9.1</td><td>24.2</td><td>3.0</td><td>0.0</td></tr>
+        <tr><td>+ SFT LoRA</td><td>held-out</td><td>99</td><td>65.7</td><td>97.0</td><td>66.7</td><td>33.3</td></tr>
+        <tr><td>Ministral-3-8B-Instruct (base)</td><td>fresh</td><td>88</td><td>5.7</td><td>12.1</td><td>3.0</td><td>0.0</td></tr>
+        <tr><td>+ SFT LoRA</td><td>fresh</td><td>88</td><td>64.8</td><td>87.9</td><td>69.7</td><td>22.7</td></tr>
+        <tr><td>pybytecode-v3-1.5b (prior model, reported)</td><td>eval</td><td>—</td><td>84.33</td><td>—</td><td>—</td><td>0</td></tr>
       </tbody>
     </table>
   </div>
@@ -70,9 +68,11 @@
   the corpus snapshot, so their code did not exist when the corpus was frozen.</p>
 
   <h2>Run it yourself</h2>
-  <pre><code>VLLM_SERVER_URL=http://localhost:8000/v1 python competition/decompile/eval.py \
-    --model &lt;hf-user&gt;/pybytecode-decompile-ministral3-8b-lora \
-    --splits eval fresh --turns 3 --count 100</code></pre>
+  <pre><code>python competition/decompile/eval.py \
+    --model mistralai/Ministral-3-8B-Instruct-2512-BF16 \
+    --adapter pavanmanishd/Ministral-3-8B-pybytecode-decompile-lora \
+    --items competition/decompile/data/items --splits eval fresh --count 100 \
+    --turns 1 --temperature 0.0 --max-new-tokens 2048 --general-check --compare-base</code></pre>
   <p>The same checker runs on your own code:</p>
   <pre><code>python competition/decompile/make_items.py --src path/to/your/tree \
     --package mine --licence MIT --split eval --out /tmp/mine

@@ -45,7 +45,7 @@ description: >-
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
 # and the submitted commit is your submission.
-base_commit: ""
+base_commit: "f08583f65e4bb927f0f3d61d6d16daaa01ef7824"
 
 # ------------------------------------------------------------------------------------------------------------
 # 2. How we run it                                                                              (every track)
@@ -80,7 +80,7 @@ result:
   value: 65.7       # the same WITH it
   repeats: 1     # how many times you measured each side. At least 3.
   seed: 42
-  conditions: "greedy (temperature 0), one attempt, 2,048 new tokens; 99 held-out and 88 fresh items, a third each of <100, 100-400 and >400 listing lines; training seed 42"    # anything else that fixes the measurement: batch size, context length, sampling settings
+  conditions: "greedy (temperature 0), one attempt, 2,048 new tokens; 99 held-out items, 33 each of <100, 100-400 and >400 listing lines, and 88 fresh items, 33/33/22; training seed 42"    # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k

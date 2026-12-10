@@ -20,7 +20,7 @@ is in `competition/decompile/`.
 ## Result
 
 exact@1 on held-out packages: 9.1% for the base model, 65.7% with the adapter. Greedy decoding, one attempt, 2,048
-new tokens, one H200, training seed 42; 99 held-out and 88 fresh items, a third each by listing length.
+new tokens, one H200, training seed 42; 99 held-out items, 33 per listing-length bucket, and 88 fresh items, 33/33/22.
 
 - held-out, all: 9.1 -> 65.7
 - held-out, <100 lines: 24.2 -> 97.0

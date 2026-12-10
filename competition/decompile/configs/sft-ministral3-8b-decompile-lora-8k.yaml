@@ -32,7 +32,7 @@ lr_scheduler_type: cosine
 warmup_steps: 32
 max_grad_norm: 1.0
 
-# --- Sequence length and packing (a listing plus its target: build_sft.py drops rows over 4096) ---
+# --- Sequence length and packing (a listing plus its target: build_sft.py --max-tokens 8192 drops longer rows) ---
 max_length: 8192
 packing: true
 

@@ -54,7 +54,7 @@ def test_the_grpo_recipe_takes_the_chunked_scorer_and_a_full_group():
     assert config["use_peft"] is True
 
 
-def test_the_writeup_is_a_static_space_with_no_numbers_invented_yet():
+def test_the_writeup_is_a_static_space_carrying_the_manifest_numbers():
     space_readme = DECOMPILE_DIR / "writeup" / "README.md"
     page = (DECOMPILE_DIR / "writeup" / "index.html").read_text()
     card = space_readme.read_text()
@@ -63,6 +63,10 @@ def test_the_writeup_is_a_static_space_with_no_numbers_invented_yet():
     assert "sdk: static" in card
     assert "baseUrl" not in page  # a static page, not a Gradio or Streamlit app
     assert "pybytecode-v3-1.5b" in page
-    # six rows times five metrics stay blank; the prior model's two reported numbers are the only ones on the page
-    assert page.count('<td class="pending">—</td>') == 30
+    manifest = yaml.safe_load((DECOMPILE_DIR.parent / "submission.yaml").read_text())
+    for point in manifest["result"]["points"]:
+        if point["label"].startswith("general check"):
+            continue
+        assert f"<td>{point['baseline']:.1f}</td>" in page, point["label"]
+        assert f"<td>{point['value']:.1f}</td>" in page, point["label"]
     assert page.count("<td>84.33</td>") == 1

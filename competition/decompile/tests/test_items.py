@@ -157,7 +157,7 @@ def test_the_split_holds_out_whole_packages():
     assert items.package_split("pkg7") == items.package_split("pkg7")
 
 
-def test_dedupe_keeps_one_row_per_bytecode_and_no_package_crosses_splits():
+def test_dedupe_keeps_one_row_per_bytecode():
     kept = []
     for index, package in enumerate(("alpha", "beta", "gamma")):
         found, _dropped = extract()

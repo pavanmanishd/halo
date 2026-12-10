@@ -196,21 +196,19 @@ would sleep thirty seconds — both come back exact with neither side effect, wh
 
 ## Results
 
-Filled in as the runs land. `exact@1` is turn 1 without feedback; `verified@K` allows the repair turns.
+Measured with the manifest's command: one seed, greedy, one turn, 2,048 new tokens. `exact@1` is the first answer
+compiling to the original's code object. The offline GRPO round was not run.
 
-| Model | Split | Items | exact@1 | verified@K | `<100` | `100-400` | `>400` |
-|---|---|---|---|---|---|---|---|
-| Ministral-3-8B-Instruct (base) | eval | 100 | | | | | |
-| + SFT LoRA | eval | 100 | | | | | |
-| + SFT LoRA + offline GRPO | eval | 100 | | | | | |
-| Ministral-3-8B-Instruct (base) | fresh | 100 | | | | | |
-| + SFT LoRA | fresh | 100 | | | | | |
-| + SFT LoRA + offline GRPO | fresh | 100 | | | | | |
-| pybytecode-v3-1.5b (prior model, reported) | eval | — | 84.33 | — | — | — | 0 |
+| Model | Split | Items | exact@1 | `<100` | `100-400` | `>400` |
+|---|---|---|---|---|---|---|
+| Ministral-3-8B-Instruct (base) | held-out | 99 | 9.1 | 24.2 | 3.0 | 0.0 |
+| + SFT LoRA | held-out | 99 | 65.7 | 97.0 | 66.7 | 33.3 |
+| Ministral-3-8B-Instruct (base) | fresh | 88 | 5.7 | 12.1 | 3.0 | 0.0 |
+| + SFT LoRA | fresh | 88 | 64.8 | 87.9 | 69.7 | 22.7 |
+| pybytecode-v3-1.5b (prior model, reported) | eval | — | 84.33 | — | — | 0 |
 
-Each row is one seed of 100 items at up to three turns; the same run also reports the 30-item general check by
-area (instruction following, knowledge, math, code, tool use), which is where a decompiler fine-tune shows damage
-first. The last row is self-reported by that model's author, not measured on our items: 84.33 overall and 0 above
+Held-out buckets hold 33 items each; fresh holds 33, 33 and 22. The 30-prompt general check goes from 53.3 to 60.0.
+The last row is self-reported by that model's author, not measured on our items: 84.33 overall and 0 above
 400 lines is the reason this entry reports per bucket.
 
 ## Verification
