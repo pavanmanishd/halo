@@ -159,7 +159,7 @@ def _patched_forward(group: _PackedGroup, member: _Member, original):
             return group.forward(self, member, x, *args, **kwargs)
         if adapter_names is not None:
             kwargs["adapter_names"] = adapter_names
-        return original(self, x, *args, **kwargs)
+        return original(x, *args, **kwargs)
 
     return forward
 

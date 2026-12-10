@@ -76,7 +76,9 @@ start-up went from 35.3 s to 31.5 s at 4k batch 1.
 
 Not bit-identical. The frozen base GEMMs run in e4m3 from 2,048 tokens per micro-batch; the head loss is a fused,
 chunked cross-entropy; the packed q/k/v and gate/up adapters share one dropout mask per group (each element still drops
-with p = 0.05); and the norm weight `1 + w` rounds to bf16, at most one bf16 ulp per element. Every kit loss check
+with p = 0.05) and run one concatenated `lora_A` GEMM with the delta added in place, so their sums round differently from
+PEFT's per-adapter path; the norm weight `1 + w` rounds to bf16, at most one bf16 ulp per element; and the fused
+RMSNorm's fp32 reduction rounds differently from the eager norm's. Every kit loss check
 (step1_loss, loss_band, loss_mean) passes on every repeat. The checkpointing plan changes only what is recomputed.
 
 ## How to reproduce
