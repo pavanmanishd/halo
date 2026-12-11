@@ -173,7 +173,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
 artifacts: []       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
-limitations: "Python 3.12 only. Long functions stay hard (33% of >400-line held-out items vs 73% for gpt-6.2-sol). Targets are ast.unparse output, so comments and formatting are not recovered. An offline GRPO round with a White Circle penalty lowered held-out exact@1 to 56.6%, so the SFT adapter is the submission. Greedy decoding makes the three eval seeds identical."     # free form: where it does not help, what it costs, what you did not test
+limitations: "Python 3.12 only. Long functions stay hard (33% of >400-line held-out items vs 73% for gpt-6.2-sol). Targets are ast.unparse output, so comments and formatting are not recovered. An offline GRPO round with a White Circle penalty lowered held-out exact@1 to 56.6%, so the SFT adapter is the submission. Greedy decoding makes the three eval seeds identical. The exact-match check compares instructions, constants, names, variable names, flags and the exception table but not the argument counts, so a candidate that moves a parameter between positional, positional-only and keyword-only under the same name still scores as exact; we have not measured how many scored items that affects."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

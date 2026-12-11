@@ -52,7 +52,10 @@ Exchange questions (CC BY-SA, licence and URL on every row).
 Python 3.12 only. Long functions stay hard: a third of the >400-line held-out items are solved. Targets are
 `ast.unparse` output, so comments and formatting are not recovered. An offline GRPO round with a White Circle
 penalty lowered held-out exact@1 to 56.6%, so the SFT adapter is the submission. Greedy decoding makes the three
-eval seeds identical.
+eval seeds identical. The exact-match check compares instructions, constants, names, variable names,
+flags and the exception table but not the argument counts, so a candidate that moves a parameter between
+positional, positional-only and keyword-only under the same name still scores as exact; we have not measured how
+many scored items that affects.
 
 ## Acknowledgment
 
