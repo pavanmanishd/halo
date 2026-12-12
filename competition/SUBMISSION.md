@@ -9,7 +9,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Model: thinkingmachines/Inkling-2-Mini
 - Category (optimization tracks): sft-step-time
 - Reference row (optimization tracks): inkling2-mini-sft-lora-1gpu
-- Best-use tracks: modal
+- Best-use tracks: modal, lovable
 - Team lead: @pavanmanishd
 - Branch of the public fork that holds the final code: opt-inkling-stack
 
@@ -49,6 +49,7 @@ each with its own `--root`: the last line of both holds the same `batch_digests_
 |---|---|
 | Modal | Kit rows on H200 nodes, one GPU, and the 16-CPU rows' A/B launches |
 | Hugging Face Jobs | Kit rows on the `cpu-xl` flavor, 16 vCPU, for the tokenization and data-processing work |
+| Lovable | Interactive writeup and benchmark showcase (synced GitHub repo: https://github.com/pavanmanishd/halo-writeups) |
 
 ## What it builds on
 
