@@ -4,7 +4,7 @@
 
 - Track: ft-hf
 - Model: Qwen/Qwen3-4B-Instruct-2507
-- Best-use tracks: modal
+- Best-use tracks: modal, lovable
 - Team lead: @pavanmanishd
 - Branch of the public fork that holds the final code: ft-game
 
@@ -42,6 +42,14 @@ python competition/game/eval.py --model Qwen/Qwen3-4B-Instruct-2507 --adapter pa
 One GPU; measured on an H100, about 10 minutes. Training:
 `python scripts/training/sft.py competition/game/configs/qwen3-4b-game-sft-lora-1gpu.yaml` (500 steps, 1,003 s on
 one H100) on the data from `generate.py` and `dataset.py`, also published as the dataset.
+
+## Platforms used
+
+| Platform | What we used it for |
+|---|---|
+| Modal | CPU generation and verification checks, base-model evaluations, and SFT + 3-seed evaluations on 1x H100 |
+| Hugging Face Jobs | 40-prompt and shared 30-prompt deterministic general-capability checks on 1x RTX 6000 PRO |
+| Lovable | Interactive writeup and benchmark showcase (synced GitHub repo: https://github.com/pavanmanishd/halo-writeups) |
 
 ## What it builds on
 
