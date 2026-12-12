@@ -9,7 +9,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Model: Qwen/Qwen3-4B-Instruct-2507
 - Category (optimization tracks): other
 - Reference row (optimization tracks): qwen3-4b-offline-grpo-1gpu
-- Best-use tracks: modal
+- Best-use tracks: modal, lovable
 - Team lead: @pavanmanishd
 - Branch of the public fork that holds the final code: opt-hf-final
 
@@ -85,8 +85,9 @@ each with its own `--root`: the last line of both holds the same `batch_digests_
 
 | Platform | What we used it for |
 |---|---|
-| Modal | Kit rows on H200 nodes, one GPU, and the 16-CPU rows' A/B launches |
+| Modal | Kit rows on H200 nodes (one GPU, base and head in the same job) and the CUDA-graph equivalence test |
 | Hugging Face Jobs | Two-point A/B runs of the start-up changes on one H200, the in-image import-time profiles and CPU tests |
+| Lovable | Interactive writeup and benchmark showcase (synced GitHub repo: https://github.com/pavanmanishd/halo-writeups) |
 
 ## What it builds on
 
