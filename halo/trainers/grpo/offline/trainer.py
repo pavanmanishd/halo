@@ -45,6 +45,7 @@ from halo.data.collators.offline_grpo import (
 )
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.kernels.fused_decoder import apply_fused_decoder, fused_decoder_enabled
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
@@ -353,6 +354,14 @@ class OfflineGRPOTrainer(
                 self.ref_model = self.accelerator.prepare_model(self.ref_model, evaluation_mode=True)
         self._cache_group_ids(train_dataset, eval_dataset)
         self._configure_distributed_modes()
+        if (
+            fused_decoder_enabled()
+            and torch.cuda.is_available()
+            and not self.parallelism_config.is_tp_mode
+            and not self.parallelism_config.is_pp_mode
+            and not self.parallelism_config.is_cp_mode
+        ):
+            apply_fused_decoder(self.accelerator.unwrap_model(self.model))
         self._configure_packed_train_rows()
         self._configure_row_step_graphs(train_dataset)
         self._configure_packed_step_graphs(train_dataset)

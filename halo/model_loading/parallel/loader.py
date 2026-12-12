@@ -16,6 +16,7 @@ from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.hardware import supports_grouped_mm
+from halo.kernels.fused_decoder import apply_fused_decoder, fused_decoder_enabled
 from halo.kernels.lowp.full_fp8_linear import (
     apply_full_fp8_linear,
     full_fp8_linear_enabled,
@@ -462,6 +463,16 @@ def load_distributed_model(
         attn_implementation=attn_implementation,
         sinks_pretrained=not sinks_drawn,
     )
+    if (
+        fused_decoder_enabled()
+        and torch.cuda.is_available()
+        and not parallelism_config.is_tp_mode
+        and not parallelism_config.is_pp_mode
+        and not parallelism_config.is_cp_mode
+    ):
+        fused_layers = apply_fused_decoder(model)
+        if fused_layers and is_global_main_process():
+            logger.info(f"Applied fused QK-Norm+RoPE and residual+RMSNorm to {fused_layers} decoder layers")
     if parallelism_config.lowp.enabled:
         apply_lowp_compute(
             model, parallelism_config.lowp, expert_weight_cacheable=not parallelism_config.experts_fsdp_managed
