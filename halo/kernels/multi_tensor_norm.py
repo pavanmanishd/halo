@@ -1,6 +1,6 @@
-"""Single-launch Triton multi-tensor L2 norm squared for CUDA gradient clipping. Replaces PyTorch's per-tensor
-``_foreach_norm`` launches with one Triton launch per 512 tensors plus a small fp32 reduction, keeping layout
-tables cached per device layout so CUDA graph captures make zero host copies."""
+"""Single-launch vectorized Triton multi-tensor L2 norm squared for CUDA gradient clipping. Replaces PyTorch's
+per-tensor ``_foreach_norm`` launches with one 128-bit-vectorized Triton launch per 512 aligned tensors plus a small
+fp32 reduction, caching device tables so CUDA graph captures make zero host copies."""
 
 from __future__ import annotations
 
@@ -23,8 +23,10 @@ _INDEX_ROWS = 3
 # Binary search over 512 slots is 9 probes per program, covering an entire 4B-30B dense model in one launch.
 _MAX_TENSORS_PER_LAUNCH = 512
 _BLOCK_SIZE = 2048
-_BLOCKS_PER_PROGRAM = 64
+_BLOCKS_PER_PROGRAM = 32
 _NUM_WARPS = 8
+_DIVISIBILITY = 16
+_MAX_INT32_NUMEL = (1 << 31) - _BLOCK_SIZE
 _MAX_PLANS = 16
 _SUPPORTED_DTYPES = frozenset({torch.bfloat16, torch.float16, torch.float32})
 
@@ -33,6 +35,8 @@ class _NormLaunchPlan(NamedTuple):
     index: Tensor  # [3, num_tensors] int64 on device
     partial: Tensor  # [num_programs] fp32 on device
     num_programs: int
+    numel_divisible: bool
+    ptr_aligned: bool
 
 
 # Lowercase mutable module state, LRU-evicted by insertion order.
@@ -50,28 +54,35 @@ def _multi_tensor_l2_norm_sq_kernel(
     index_table,
     partial_ptr,
     num_tensors,
+    NUMEL_DIVISIBLE: tl.constexpr,
+    PTR_ALIGNED: tl.constexpr,
     TABLE_SIZE: tl.constexpr,
     BLOCKS_PER_PROGRAM: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    """Per-program fp32 sum-of-squares over up to ``BLOCKS_PER_PROGRAM`` blocks of one tensor, writing one partial
-    scalar per program so the reduction is deterministic and atomic-free."""
-    pid = tl.program_id(0).to(tl.int64)
+    """Per-program vectorized fp32 sum-of-squares over up to ``BLOCKS_PER_PROGRAM`` blocks of one tensor, writing one
+    partial scalar per program so the reduction is deterministic and atomic-free."""
+    pid = tl.program_id(0)
     tensor = 0
     for level in tl.static_range(_halvings(TABLE_SIZE)):
         probe = tl.minimum(tensor + (TABLE_SIZE >> (level + 1)), num_tensors - 1)
         tensor = tl.where(tl.load(index_table + probe) <= pid, probe, tensor)
-    n_elements = tl.load(index_table + _ROW_NUMEL * num_tensors + tensor)
+    n_elements = tl.load(index_table + _ROW_NUMEL * num_tensors + tensor).to(tl.int32)
     elem_offset = tl.load(index_table + _ROW_OFFSET * num_tensors + tensor)
-    first_block = (pid - tl.load(index_table + tensor)) * BLOCKS_PER_PROGRAM
+    if NUMEL_DIVISIBLE:
+        n_elements = tl.multiple_of(n_elements, 16)
+    if PTR_ALIGNED:
+        elem_offset = tl.multiple_of(elem_offset, 16 // base_ptr.dtype.element_ty.itemsize)
+    first_block = ((pid - tl.load(index_table + tensor)) * BLOCKS_PER_PROGRAM).to(tl.int32)
     end_block = tl.minimum(first_block + BLOCKS_PER_PROGRAM, tl.cdiv(n_elements, BLOCK_SIZE))
 
+    tensor_ptr = base_ptr + elem_offset
     acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
-    cols = tl.arange(0, BLOCK_SIZE).to(tl.int64)
+    cols = tl.arange(0, BLOCK_SIZE)
     for block in range(first_block, end_block):
         offsets = block * BLOCK_SIZE + cols
         mask = offsets < n_elements
-        vals = tl.load(base_ptr + elem_offset + offsets, mask=mask, other=0.0).to(tl.float32)
+        vals = tl.load(tensor_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
         acc += vals * vals
     tl.store(partial_ptr + pid, tl.sum(acc, axis=0))
 
@@ -122,7 +133,9 @@ def _get_norm_plan(tensors: Sequence[Tensor]) -> _NormLaunchPlan | None:
         device = tensors[0].device
         index_dev = index.pin_memory().to(device, non_blocking=True) if tensors[0].is_cuda else index.to(device)
         partial = torch.empty((num_programs,), device=device, dtype=torch.float32)
-        plan = _NormLaunchPlan(index_dev, partial, num_programs)
+        numel_divisible = all(t.numel() % _DIVISIBILITY == 0 for t in tensors)
+        ptr_aligned = all(t.data_ptr() % _DIVISIBILITY == 0 for t in tensors)
+        plan = _NormLaunchPlan(index_dev, partial, num_programs, numel_divisible, ptr_aligned)
         while len(_norm_plans) >= _MAX_PLANS:
             _norm_plans.pop(next(iter(_norm_plans)))
     _norm_plans[key] = plan
@@ -135,6 +148,8 @@ def _launch_norm_sq(tensors: Sequence[Tensor], plan: _NormLaunchPlan) -> Tensor:
         plan.index,
         plan.partial,
         len(tensors),
+        NUMEL_DIVISIBLE=plan.numel_divisible,
+        PTR_ALIGNED=plan.ptr_aligned,
         TABLE_SIZE=_MAX_TENSORS_PER_LAUNCH,
         BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
         BLOCK_SIZE=_BLOCK_SIZE,
@@ -156,21 +171,23 @@ def clear_norm_plan_cache() -> None:
 
 
 def multi_tensor_l2_norm_sq(shards: Sequence[Tensor], *, device: torch.device | str) -> Tensor:
-    """Exact fp32 sum of squared L2 norms across ``shards``, 0-dim on ``device``. Uses one Triton launch per 512
-    contiguous CUDA tensors sharing a dtype when ``HALO_FUSED_GRAD_NORM`` is enabled, falling back to
-    ``torch._foreach_norm`` for CPU, single-tensor, non-contiguous or exotic-dtype shards."""
+    """Exact fp32 sum of squared L2 norms across ``shards``, 0-dim on ``device``. Uses one vectorized Triton launch
+    per 512 contiguous CUDA tensors sharing dtype and 16-byte alignment when ``HALO_FUSED_GRAD_NORM`` is enabled,
+    falling back to ``torch._foreach_norm`` for CPU, single-tensor, non-contiguous or exotic-dtype shards."""
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
     if not env_flag("HALO_FUSED_GRAD_NORM", True):
         return _foreach_l2_norm_sq(shards, device=device)
 
-    groups: dict[tuple[torch.device, torch.dtype], list[Tensor]] = defaultdict(list)
+    groups: dict[tuple[torch.device, torch.dtype, bool], list[Tensor]] = defaultdict(list)
     fallback: list[Tensor] = []
     for shard in shards:
-        if shard.numel() == 0:
+        n = shard.numel()
+        if n == 0:
             continue
-        if shard.is_cuda and shard.dtype in _SUPPORTED_DTYPES and shard.is_contiguous():
-            groups[(shard.device, shard.dtype)].append(shard)
+        if shard.is_cuda and shard.dtype in _SUPPORTED_DTYPES and shard.is_contiguous() and n <= _MAX_INT32_NUMEL:
+            key = (shard.device, shard.dtype, shard.data_ptr() % _DIVISIBILITY == 0)
+            groups[key].append(shard)
         else:
             fallback.append(shard)
 

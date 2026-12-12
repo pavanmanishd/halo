@@ -7,6 +7,7 @@ import logging
 import math
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
 import torch
@@ -68,8 +69,11 @@ _MAX_LAUNCH_PLANS = 16
 # the GPU.
 _BLOCKS_PER_PROGRAM = 16
 # 64K registers over 2,048 threads, a lone tensor's launch's count. Uncapped, the per-tensor scalars a program holds
-# across its blocks take 48, and an SM fits 5 programs instead of 8.
+# across its blocks take 48, and an SM fits 5 programs instead of 8. With ZERO_GRAD enabled, allow 40 registers (6
+# programs/SM) so ptxas does not spill the extra zero-store live range to local memory.
 _ADAM_MAX_REGISTERS = 32
+_ADAM_ZERO_GRAD_MAX_REGISTERS = 40
+_HOST_STAGING_SLOTS = 2
 # Triton's launcher specializes an integer argument as divisible when it is a multiple of this, and a pointer
 # argument when its address is.
 _DIVISIBILITY = tl.constexpr(16)
@@ -183,14 +187,17 @@ def _adam_bf16_sr_kernel(
         offsets = block * BLOCK_SIZE + (lane[:, None] * 4 + tl.arange(0, 4)[None, :])
         mask = offsets < n_elements
 
-        p = tl.load(p_base + p_off + offsets, mask=mask).to(tl.float32)
-        grad_raw = tl.load(grad_base + grad_off + offsets, mask=mask)
         if ZERO_GRAD:
+            grad_raw = tl.load(grad_base + grad_off + offsets, mask=mask)
             tl.store(
                 grad_base + grad_off + offsets,
                 tl.zeros((QUARTER, 4), dtype=grad_base.dtype.element_ty),
                 mask=mask,
             )
+            p = tl.load(p_base + p_off + offsets, mask=mask).to(tl.float32)
+        else:
+            p = tl.load(p_base + p_off + offsets, mask=mask).to(tl.float32)
+            grad_raw = tl.load(grad_base + grad_off + offsets, mask=mask)
         grad = grad_raw.to(tl.float32)
         if HAS_GRAD_SCALE:
             scale = tl.load(grad_scale_ptr).to(grad_raw.dtype).to(tl.float32)
@@ -235,10 +242,21 @@ class _FusedUpdate(NamedTuple):
         return (*((tensor.device, tensor.dtype) for tensor in self.tensors), self.divisible)
 
 
-class _LaunchPlan(NamedTuple):
+@dataclass
+class _HostTableSlot:
+    seeds: Tensor
+    hparams: Tensor
+    ready_event: torch.cuda.Event | None
+    in_flight: bool = False
+
+
+@dataclass
+class _LaunchPlan:
     index: Tensor  # device
     hparams: Tensor  # device
     num_programs: int
+    staging: tuple[_HostTableSlot, ...] = field(default=(), repr=False)
+    cursor: int = field(default=0, repr=False)
 
 
 def _step_hparams(group: dict, step: int) -> tuple[float, float, float, float, float, float]:
@@ -330,25 +348,44 @@ def _launch_layout(updates: Sequence[_FusedUpdate]) -> tuple:
 
 
 def _launch_plan(updates: Sequence[_FusedUpdate], plans: dict[tuple, _LaunchPlan]) -> _LaunchPlan:
-    """The device tables of ``updates``, built once per layout: the seed row and the scalars move every step, the
-    offsets and programs only when a tensor does."""
+    """The device tables of ``updates``, built once per layout: the seed row and the scalars move every step via a
+    pre-allocated pinned ring (avoiding per-step ``cudaHostAlloc``/``cudaFreeHost``), while offsets and programs move
+    only when a tensor does."""
     layout = _launch_layout(updates)
     plan = plans.pop(layout, None)
     if plan is None:
         index, hparams, num_programs = _launch_tables(updates)
         device = updates[0].tensors[0].device
+        is_cuda = device.type == "cuda"
+        staging = tuple(
+            _HostTableSlot(
+                seeds=torch.empty(len(updates), dtype=torch.int64).pin_memory(),
+                hparams=torch.empty_like(hparams).pin_memory(),
+                ready_event=torch.cuda.Event() if is_cuda else None,
+            )
+            for _ in range(_HOST_STAGING_SLOTS)
+        )
         # A pageable copy would synchronize the stream at the step's head.
         plan = _LaunchPlan(
             index.pin_memory().to(device, non_blocking=True),
             hparams.pin_memory().to(device, non_blocking=True),
             num_programs,
+            staging=staging,
         )
         while len(plans) >= _MAX_LAUNCH_PLANS:
             plans.pop(next(iter(plans)))
     else:
-        seeds = torch.tensor([update.seed for update in updates], dtype=torch.int64).pin_memory()
-        plan.index[_ROW_SEED.value].copy_(seeds, non_blocking=True)
-        plan.hparams.copy_(_hparam_table(updates).pin_memory(), non_blocking=True)
+        slot = plan.staging[plan.cursor]
+        plan.cursor = (plan.cursor + 1) % len(plan.staging)
+        if slot.in_flight and slot.ready_event is not None:
+            slot.ready_event.synchronize()
+        slot.seeds.copy_(torch.tensor([update.seed for update in updates], dtype=torch.int64))
+        slot.hparams.copy_(_hparam_table(updates))
+        plan.index[_ROW_SEED.value].copy_(slot.seeds, non_blocking=True)
+        plan.hparams.copy_(slot.hparams, non_blocking=True)
+        if slot.ready_event is not None:
+            slot.ready_event.record()
+            slot.in_flight = True
     plans[layout] = plan
     return plan
 
@@ -387,7 +424,7 @@ def _launch_fused(
         BLOCK_SIZE=SR_BLOCK_SIZE,
         ZERO_GRAD=zero_grad,
         num_warps=_ADAM_NUM_WARPS,
-        maxnreg=_ADAM_MAX_REGISTERS,
+        maxnreg=_ADAM_ZERO_GRAD_MAX_REGISTERS if zero_grad else _ADAM_MAX_REGISTERS,
         **_specialization(update.divisible for update in updates),
     )
 
