@@ -1,1 +1,2 @@
 *.jsonl
+!general_check.jsonl

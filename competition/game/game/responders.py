@@ -15,6 +15,10 @@ class Responder:
     def answer(self, items: list[Item], prompts: list[list[dict]]) -> list[str]:
         raise NotImplementedError
 
+    def answer_prompts(self, prompts: list[list[dict]], *, max_new_tokens: int | None = None) -> list[str]:
+        """Answer free-form chat prompts that have no game Item (used by --general-check)."""
+        return ["" for _ in prompts]
+
 
 class SolverResponder(Responder):
     name = "dummy:solver"
@@ -140,8 +144,12 @@ class HuggingFaceResponder(Responder):
         self.model.eval()
 
     def answer(self, items, prompts):
+        return self.answer_prompts(prompts, max_new_tokens=self.max_new_tokens)
+
+    def answer_prompts(self, prompts: list[list[dict]], *, max_new_tokens: int | None = None) -> list[str]:
         torch = self.torch
         torch.manual_seed(self.seed)
+        limit = self.max_new_tokens if max_new_tokens is None else max_new_tokens
         outputs = []
         for start in range(0, len(prompts), self.batch_size):
             batch = prompts[start : start + self.batch_size]
@@ -151,7 +159,7 @@ class HuggingFaceResponder(Responder):
             with torch.inference_mode():
                 generated = self.model.generate(
                     **encoded,
-                    max_new_tokens=self.max_new_tokens,
+                    max_new_tokens=limit,
                     do_sample=self.temperature > 0,
                     temperature=self.temperature if self.temperature > 0 else None,
                     top_p=self.top_p,

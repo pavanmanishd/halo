@@ -1,0 +1,40 @@
+{"answers": ["ready"], "area": "instruction", "id": "ins-1", "kind": "exact", "prompt": "Reply with the single word ready and nothing else."}
+{"area": "instruction", "count": 5, "id": "ins-2", "kind": "words", "prompt": "Reply with exactly five words about the ocean."}
+{"area": "instruction", "count": 1, "id": "ins-3", "kind": "words", "prompt": "Reply with exactly one word: the opposite of cold."}
+{"answers": ["apple fig pear"], "area": "instruction", "id": "ins-4", "kind": "exact", "prompt": "Sort these three words alphabetically and reply with them space-separated and nothing else: pear, apple, fig."}
+{"area": "instruction", "id": "ins-5", "kind": "regex", "pattern": "^\\s*19\\d\\d\\s*$", "prompt": "Reply with a single four-digit year from the 1900s and nothing else."}
+{"answers": ["4"], "area": "instruction", "id": "ins-6", "kind": "exact", "prompt": "Reply with only the first element of the list [4, 8, 15, 16] and nothing else."}
+{"area": "instruction", "id": "ins-7", "kind": "regex", "pattern": "^\\s*[A-Z]{3}\\s*$", "prompt": "Reply with a single 3-letter uppercase English word and nothing else."}
+{"area": "instruction", "id": "ins-8", "kind": "regex", "pattern": "^\\s*-\\s+\\S+.*\\n-\\s+\\S+.*\\n-\\s+\\S+.*$", "prompt": "Reply with exactly three bullet lines starting with \"- \", naming three primary colors, and nothing else."}
+{"answers": ["Canberra"], "area": "knowledge", "id": "knw-1", "kind": "contains", "prompt": "What is the capital of Australia?"}
+{"answers": ["29"], "area": "knowledge", "id": "knw-2", "kind": "contains", "prompt": "How many days were in February 2024?"}
+{"answers": ["hash table", "hashtable", "hash map", "hashmap"], "area": "knowledge", "id": "knw-3", "kind": "contains", "prompt": "Which data structure does Python's dict use internally?"}
+{"answers": ["Turing"], "area": "knowledge", "id": "knw-4", "kind": "contains", "prompt": "Name the British mathematician who formalised computation in 1936."}
+{"area": "knowledge", "id": "knw-5", "kind": "regex", "pattern": "\\bW\\b", "prompt": "What is the chemical symbol for tungsten?"}
+{"answers": ["Rust"], "area": "knowledge", "id": "knw-6", "kind": "contains", "prompt": "Which programming language uses the .rs file extension?"}
+{"answers": ["central processing unit"], "area": "knowledge", "id": "knw-7", "kind": "contains", "prompt": "What does the acronym CPU stand for?"}
+{"answers": ["Mars"], "area": "knowledge", "id": "knw-8", "kind": "contains", "prompt": "Which planet in our solar system is known as the Red Planet?"}
+{"area": "math", "id": "mth-1", "kind": "regex", "pattern": "(?<!\\d)391(?!\\d)", "prompt": "What is 17 * 23? Reply with the number only."}
+{"area": "math", "id": "mth-2", "kind": "regex", "pattern": "(?<!\\d)1,?024(?!\\d)", "prompt": "What is 2 to the power of 10? Reply with the number only."}
+{"area": "math", "id": "mth-3", "kind": "regex", "pattern": "(?<!\\d)144(?!\\d)", "prompt": "A rectangle has width 9 and length 16. What is its area? Reply with the number only."}
+{"area": "math", "id": "mth-4", "kind": "regex", "pattern": "(?<!\\d)19(?!\\d)", "prompt": "If 3x + 7 = 64, what is x? Reply with the number only."}
+{"area": "math", "id": "mth-5", "kind": "regex", "pattern": "(?<!\\d)240(?!\\d)", "prompt": "A train travels at 60 km/h for 4 hours. How many km does it travel? Reply with the number only."}
+{"area": "math", "id": "mth-6", "kind": "regex", "pattern": "(?<!\\d)42(?!\\d)", "prompt": "What is 15% of 280? Reply with the number only."}
+{"area": "math", "id": "mth-7", "kind": "regex", "pattern": "(?<!\\d)21(?!\\d)", "prompt": "What is the 8th Fibonacci number (starting 1, 1, 2, 3, 5, ...)? Reply with the number only."}
+{"area": "math", "id": "mth-8", "kind": "regex", "pattern": "(?<!\\d)7(?!\\d)", "prompt": "What is the remainder when 100 is divided by 31? Reply with the number only."}
+{"area": "code", "id": "cod-1", "kind": "regex", "pattern": "(?<!\\d)4(?!\\d)", "prompt": "In Python 3, what does len(range(0, 10, 3)) evaluate to? Reply with the integer only."}
+{"area": "code", "id": "cod-2", "kind": "regex", "pattern": "(?<!\\d)32(?!\\d)", "prompt": "How many bytes does a SHA-256 digest hold? Reply with the number only."}
+{"answers": ["0.1 + 0.2", "0.1+0.2"], "area": "code", "id": "cod-3", "kind": "contains", "prompt": "In Python IEEE-754 float arithmetic, which is larger: 0.1 + 0.2, or 0.3?"}
+{"area": "code", "id": "cod-4", "kind": "regex", "pattern": "def\\s+helper\\s*\\(\\s*\\)\\s*:", "prompt": "Reply with a Python function definition named helper that takes no arguments."}
+{"answers": ["O(log n)", "O(logn)", "O(log(n))"], "area": "code", "id": "cod-5", "kind": "contains", "prompt": "What is the time complexity of binary search on a sorted array of n items?"}
+{"answers": ["merge sort", "quicksort", "quick sort", "heapsort", "heap sort", "timsort", "introsort"], "area": "code", "id": "cod-6", "kind": "contains", "prompt": "Name one sorting algorithm with O(n log n) average time complexity."}
+{"answers": ["yes"], "area": "code", "id": "cod-7", "kind": "exact", "prompt": "Reply with yes or no only: is Python's str immutable?"}
+{"answers": ["[2, 4, 6]", "[2,4,6]"], "area": "code", "id": "cod-8", "kind": "contains", "prompt": "In Python, what does [x * 2 for x in [1, 2, 3]] evaluate to?"}
+{"area": "tool", "id": "tol-1", "kind": "regex", "pattern": "\\{\\s*\"name\"\\s*:\\s*\"Ada\"\\s*\\}", "prompt": "Reply with a JSON object holding the key \"name\" set to \"Ada\", and nothing else."}
+{"area": "tool", "id": "tol-2", "kind": "regex", "pattern": "\\{\\s*\"city\"\\s*:\\s*\"Paris\"\\s*,\\s*\"unit\"\\s*:\\s*\"celsius\"\\s*\\}", "prompt": "Reply with the JSON arguments for get_weather with city \"Paris\" and unit \"celsius\", and nothing else."}
+{"area": "tool", "id": "tol-3", "kind": "regex", "pattern": "\\{\\s*\"query\"\\s*:\\s*\"game regression\"\\s*\\}", "prompt": "Your only tool is search(query). Reply with the JSON arguments for the query \"game regression\", and nothing else."}
+{"area": "tool", "id": "tol-4", "kind": "regex", "pattern": "ls\\b[^\\n|]*\\.py", "prompt": "Reply with one shell command that lists the Python files in the current directory."}
+{"area": "tool", "id": "tol-5", "kind": "regex", "pattern": "^\\s*\\{\\s*\"ok\"\\s*:\\s*true\\s*\\}\\s*$", "prompt": "Reply with exactly this JSON object and nothing else: {\"ok\": true}"}
+{"area": "tool", "id": "tol-6", "kind": "regex", "pattern": "add\\(\\s*2\\s*,\\s*3\\s*\\)", "prompt": "Call the function add with 2 and 3. Reply with the call only."}
+{"area": "tool", "id": "tol-7", "kind": "regex", "pattern": "\\{\\s*\"url\"\\s*:\\s*\"https://pypi\\.org\"\\s*\\}", "prompt": "Reply with a JSON object holding the key \"url\" set to \"https://pypi.org\", and nothing else."}
+{"area": "tool", "id": "tol-8", "kind": "regex", "pattern": "\\{\\s*\"path\"\\s*:\\s*\"README\\.md\"\\s*,\\s*\"lines\"\\s*:\\s*20\\s*\\}", "prompt": "Your only tool is read_file(path, lines). Reply with the JSON arguments to read 20 lines of README.md, and nothing else."}

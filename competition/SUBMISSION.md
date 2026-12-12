@@ -28,12 +28,15 @@ items, greedy decoding: 0.000 for the base model, 0.778 with the adapter.
 - witness accuracy, 3 seeds: 0.000 -> 0.600
 - `none` accuracy, 3 seeds: 0.000 -> 0.957
 - witness accuracy on the spiral topology, never trained: 0.000 -> 0.663
+- witness accuracy, blocks changed: 0.000 -> 0.314
+- witness accuracy, bridges changed: 0.000 -> 0.314
+- general check, 40 prompts (5 areas × 8): 0.975 -> 0.950 (instruction 1.000, knowledge 1.000, code 1.000, math 0.875, tool 1.000 -> 0.875)
 - references: always `none` scores 0.500; random search with 128 trials scores 0.600
 
 ## How to reproduce
 
 ```bash
-python competition/game/eval.py --model Qwen/Qwen3-4B-Instruct-2507 --adapter pavanmanishd/Qwen3-4B-game-regression-tester-lora --seeds 3
+python competition/game/eval.py --model Qwen/Qwen3-4B-Instruct-2507 --adapter pavanmanishd/Qwen3-4B-game-regression-tester-lora --seeds 3 --general-check
 ```
 
 One GPU; measured on an H100, about 10 minutes. Training:

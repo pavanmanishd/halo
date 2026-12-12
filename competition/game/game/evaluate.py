@@ -6,13 +6,16 @@ import statistics
 import sys
 from pathlib import Path
 
+from game import general_check
 from game.generate import generate_items
 from game.prompts import render_messages
 from game.responders import build_responder
 from game.verifier import ItemScore, score_item
 
 
-def evaluate(responder, seeds, n_witness, n_none, seed_base, dump_path=None) -> dict:
+def evaluate(
+    responder, seeds, n_witness, n_none, seed_base, dump_path=None, *, run_general_check: bool = False
+) -> dict:
     per_seed = []
     all_scores: list[ItemScore] = []
     all_items = []
@@ -45,6 +48,8 @@ def evaluate(responder, seeds, n_witness, n_none, seed_base, dump_path=None) -> 
         "pooled": pooled,
         "slices": _slices(all_scores, all_items),
     }
+    if run_general_check:
+        report["general_check"] = general_check.run(responder)
     if dump_path:
         _dump(all_items, dump_path)
     return report
@@ -141,6 +146,12 @@ def _print_table(report: dict) -> None:
             f"  {name:<44} n={summary['n']:<4} witness={_fmt(summary['witness_accuracy']):>6} "
             f"none={_fmt(summary['none_accuracy']):>6}"
         )
+    if "general_check" in report:
+        gc = report["general_check"]
+        lines.append("")
+        lines.append(f"general check: {gc['score']:.3f} ({gc['passed']}/{gc['count']})")
+        for area, score in gc["by_area"].items():
+            lines.append(f"  {area:<14} {score:.3f}")
     sys.stdout.write("\n".join(lines) + "\n")
 
 
@@ -167,6 +178,7 @@ def main(argv=None) -> int:
     parser.add_argument("--random-trials", type=int, default=128)
     parser.add_argument("--out", default=None)
     parser.add_argument("--dump", default=None)
+    parser.add_argument("--general-check", action="store_true")
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args(argv)
     for path in (args.out, args.dump):
@@ -189,6 +201,7 @@ def main(argv=None) -> int:
         n_none=args.n_none,
         seed_base=args.seed_base,
         dump_path=args.dump,
+        run_general_check=args.general_check,
     )
     if not args.quiet:
         _print_table(report)
