@@ -1,6 +1,7 @@
 """Offline tokenization of a corpus: text and VLM rows to input_ids, attention_mask and baked labels."""
 
 import functools
+import hashlib
 import logging
 import os
 from typing import Any
@@ -237,7 +238,11 @@ def _tokenize_text(
                     keep_attention_mask=not config.pack_sequences,
                     num_proc=num_proc,
                 )
-                return Dataset(table)
+                fp_key = (
+                    f"native-bpe:{dataset._fingerprint}:{config.model_name_or_path}:{config.text_field}:"
+                    f"{config.max_length}:{config.append_eos}:{eos_id}:{config.pack_sequences}"
+                )
+                return Dataset(table, fingerprint=hashlib.md5(fp_key.encode()).hexdigest()[:16])
 
             tokenized = run_load_rank_first(encode_in_memory, f"tokenizing {split_name}")
     else:

@@ -220,7 +220,8 @@ def try_load_fast_text_tokenizer(
     if parse_tokenizer_header(tokenizer_json) is None:
         return None
 
-    native = load_native_bpe_model(tokenizer_json, num_proc)
+    # Cap JSON parse threads to avoid oversubscribing pinned CPUs during overlapped Parquet decoding.
+    native = load_native_bpe_model(tokenizer_json, min(max(1, num_proc), 4))
     if native is None:
         return None
 

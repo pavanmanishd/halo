@@ -442,5 +442,75 @@ def test_cached_competition_tokenizers_bit_identity(tmp_path, monkeypatch):
         ), f"{model_dir} packed digest mismatch"
 
 
+def test_sparse_nfc_overrides_and_distinct_in_memory_fingerprints(tmp_path):
+    """Sparse NFC overrides match full normalization across chunks, and in-memory fingerprints distinguish inputs."""
+    tok_dir = str(tmp_path / "qwen_nfc")
+    _write_synthetic_bytelevel_tokenizer(tok_dir, regex=_CL100K_QWEN_REGEX, ignore_merges=False, use_nfc=True)
+    ref_tok = AutoTokenizer.from_pretrained(tok_dir)
+    if ref_tok.pad_token is None:
+        ref_tok.pad_token = ref_tok.eos_token
+
+    # Chunk 0: pure ASCII, Chunk 1: sparse NFD combining marks, Chunk 2: pure ASCII + nulls + long words.
+    c0 = [f"the hello world information development {i}" for i in range(120)]
+    c1 = [f"doc {i} e\u0301tude cafe\u0301" if i % 11 == 0 else f"plain ascii text {i}" for i in range(120)]
+    c2 = [None if i % 29 == 0 else f"government university {i} 12345!\nnext" for i in range(120)]
+    chunked = pa.table({"text": pa.chunked_array([pa.array(c0), pa.array(c1), pa.array(c2)])})
+    alt_chunked = pa.table({"text": pa.chunked_array([pa.array(c0), pa.array(c1), pa.array(c0)])})
+
+    cfg = PreprocessingConfig(
+        model_name_or_path=tok_dir, mode="text", max_length=64, pack_sequences=True, packing_strategy="bfd", num_proc=4
+    )
+    proxy = try_load_fast_text_tokenizer(tok_dir, num_proc=4)
+    assert isinstance(proxy, FastTextTokenizerProxy)
+    apply_tokenizer_overrides(proxy, cfg)
+
+    with scratch_dataset_maps(str(tmp_path / "sc_nfc")):
+        ds_a = Dataset(chunked, fingerprint="src-a")
+        ds_b = Dataset(alt_chunked, fingerprint="src-b")
+        tok_a = tokenize_dataset(ds_a, proxy, cfg, "train")
+        tok_b = tokenize_dataset(ds_b, proxy, cfg, "train")
+        pack_a = coordinated_pack(tok_a, seq_length=64, strategy="bfd", num_proc=4)
+        pack_b = coordinated_pack(tok_b, seq_length=64, strategy="bfd", num_proc=4)
+
+    assert tok_a._fingerprint and tok_b._fingerprint and tok_a._fingerprint != tok_b._fingerprint
+    assert pack_a._fingerprint and pack_b._fingerprint and pack_a._fingerprint != pack_b._fingerprint
+
+    proc = build_text_batch_processor(
+        tokenizer=ref_tok, max_length=64, text_field="text", append_eos=True, truncate=False, keep_attention_mask=False
+    )
+    ref_tbl = proc({"text": c0 + c1 + c2})
+    ref_tbl = ref_tbl.filter(pc.invert(ref_tbl.column(REJECTION_MARKER))).drop([REJECTION_MARKER])
+    assert digest_rows(tok_a, ("input_ids",)) == digest_rows(Dataset(ref_tbl), ("input_ids",))
+    ref_packed = _pack_bfd(ref_tbl, 64, on_seq_length_overflow="truncate")
+    assert digest_rows(pack_a, ("input_ids", "seq_lengths")) == digest_rows(
+        Dataset(ref_packed), ("input_ids", "seq_lengths")
+    )
+
+
+def test_native_parquet_work_stealing_many_pages(tmp_path):
+    """Multi-page Snappy/plain/dict/v2 Parquet decoding steals blocks across threads without losing order or nulls."""
+    rows = [
+        None if i % 43 == 0 else ("" if i % 37 == 0 else f"row-{i}: " + ("the quick brown fox " * (2 + (i % 12))))
+        for i in range(4000)
+    ]
+    pq_path = str(tmp_path / "many_pages.parquet")
+    for compression, use_dict, version in [("SNAPPY", False, "1.0"), ("SNAPPY", True, "2.0"), ("NONE", False, "2.0")]:
+        pq.write_table(
+            pa.table({"text": pa.array(rows, type=pa.string())}),
+            pq_path,
+            compression=compression,
+            use_dictionary=use_dict,
+            data_page_version=version,
+            data_page_size=4096,
+            row_group_size=1000,
+        )
+        got = read_parquet_string_column(pq_path, "text", num_proc=8)
+        ref = pq.read_table(pq_path, columns=["text"])
+        assert got is not None
+        assert got.column("text").num_chunks > 1
+        assert got.schema == ref.schema
+        assert got.column("text").to_pylist() == ref.column("text").to_pylist()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -334,6 +334,13 @@ static int snappy_decompress_fast(const uint8_t *src, size_t src_len, uint8_t *d
                 len = (size_t)(tag >> 2) + 1u;
                 off = (size_t)s[0] | ((size_t)s[1] << 8);
                 s += 2;
+                if (len <= 16u && off >= 8u && off <= (size_t)(d - dst) && (size_t)(dend - d) >= len) {
+                    const uint8_t *csrc = d - off;
+                    memcpy(d, csrc, 8);
+                    if (len > 8u) memcpy(d + 8, csrc + 8, 8);
+                    d += len;
+                    continue;
+                }
             } else {
                 if ((size_t)(send - s) < 4u) return -1;
                 len = (size_t)(tag >> 2) + 1u;
@@ -501,16 +508,23 @@ typedef struct {
     int err;
 } PqChunkOut;
 
+#define PQ_MAX_BLOCKS 128
+
 typedef struct {
     const PqPageDesc *pages;
-    int p_start;
-    int p_end;
+    int block_p_start[PQ_MAX_BLOCKS];
+    int block_p_end[PQ_MAX_BLOCKS];
+    int n_blocks;
+    volatile int next_block;
+    size_t max_uncomp;
+    int32_t max_pvals;
     const PqDict *dicts;
     const int32_t *rg_comp;
     int max_def_level;
     int out_is_large;
-    PqChunkOut *out;
-} PqChunkTask;
+    PqChunkOut outs[PQ_MAX_BLOCKS];
+    int err;
+} PqJob;
 
 static int ensure_data_cap(uint8_t **buf, size_t *cap, size_t need) {
     if (need <= *cap) return 0;
@@ -523,37 +537,38 @@ static int ensure_data_cap(uint8_t **buf, size_t *cap, size_t need) {
     return 0;
 }
 
-static void *pq_chunk_worker(void *arg) {
-    PqChunkTask *t = (PqChunkTask *)arg;
-    PqChunkOut *out = t->out;
+static int pq_decode_block(
+    const PqJob *job,
+    int b,
+    uint8_t *scratch,
+    uint8_t *valid_buf,
+    uint32_t **dict_idxs_ptr,
+    size_t *dict_idxs_cap,
+    PqChunkOut *out
+) {
     memset(out, 0, sizeof(*out));
+    int p_start = job->block_p_start[b];
+    int p_end = job->block_p_end[b];
 
     int64_t total_rows = 0;
-    size_t max_uncomp = 0;
-    int32_t max_pvals = 0;
     size_t init_cap = 0;
-    for (int p = t->p_start; p < t->p_end; p++) {
-        const PqPageDesc *pg = &t->pages[p];
+    for (int p = p_start; p < p_end; p++) {
+        const PqPageDesc *pg = &job->pages[p];
         total_rows += pg->num_values;
-        if ((size_t)pg->uncomp_size > max_uncomp) max_uncomp = (size_t)pg->uncomp_size;
-        if (pg->num_values > max_pvals) max_pvals = pg->num_values;
         init_cap += (size_t)pg->uncomp_size;
     }
 
-    uint8_t *scratch = (uint8_t *)malloc(max_uncomp + 32u);
-    uint8_t *valid_buf = (t->max_def_level == 1 && max_pvals > 0) ? (uint8_t *)malloc((size_t)max_pvals) : NULL;
-    uint32_t *dict_idxs = NULL;
-    size_t dict_idxs_cap = 0;
-
-    int is_large = t->out_is_large;
+    int is_large = job->out_is_large;
     size_t data_cap = init_cap > 0 ? init_cap : 64u;
     uint8_t *data = (uint8_t *)malloc(data_cap);
     void *offsets = malloc((size_t)(total_rows + 1) * (is_large ? sizeof(int64_t) : sizeof(int32_t)));
     uint8_t *null_bm = NULL;
 
-    if (!scratch || !data || !offsets || (t->max_def_level == 1 && max_pvals > 0 && !valid_buf)) {
+    if (!data || !offsets) {
         out->err = 1;
-        goto cleanup;
+        free(data);
+        free(offsets);
+        return -1;
     }
 
     int32_t *off32 = (int32_t *)offsets;
@@ -562,9 +577,9 @@ static void *pq_chunk_worker(void *arg) {
     size_t cur = 0;
     int64_t n_nulls = 0;
 
-    for (int p = t->p_start; p < t->p_end; p++) {
-        const PqPageDesc *pg = &t->pages[p];
-        int comp = t->rg_comp[pg->rg_idx];
+    for (int p = p_start; p < p_end; p++) {
+        const PqPageDesc *pg = &job->pages[p];
+        int comp = job->rg_comp[pg->rg_idx];
         const uint8_t *def_ptr = NULL;
         size_t def_len = 0;
         const uint8_t *val_ptr = NULL;
@@ -575,22 +590,22 @@ static void *pq_chunk_worker(void *arg) {
             if (comp == 1) {
                 if (snappy_decompress_fast(pg->payload, (size_t)pg->comp_size, scratch, (size_t)pg->uncomp_size) != 0) {
                     out->err = 1;
-                    goto cleanup;
+                    goto fail_block;
                 }
                 buf = scratch;
             } else if (comp == 0) {
-                if (pg->comp_size != pg->uncomp_size) { out->err = 1; goto cleanup; }
+                if (pg->comp_size != pg->uncomp_size) { out->err = 1; goto fail_block; }
                 buf = pg->payload;
             } else {
                 out->err = 1;
-                goto cleanup;
+                goto fail_block;
             }
             const uint8_t *q = buf, *qend = buf + pg->uncomp_size;
-            if (t->max_def_level == 1) {
-                if (pg->def_encoding != 3 || (size_t)(qend - q) < 4u) { out->err = 1; goto cleanup; }
+            if (job->max_def_level == 1) {
+                if (pg->def_encoding != 3 || (size_t)(qend - q) < 4u) { out->err = 1; goto fail_block; }
                 def_len = (size_t)pq_read_le32(q);
                 q += 4;
-                if (def_len > (size_t)(qend - q)) { out->err = 1; goto cleanup; }
+                if (def_len > (size_t)(qend - q)) { out->err = 1; goto fail_block; }
                 def_ptr = q;
                 q += def_len;
             }
@@ -600,7 +615,7 @@ static void *pq_chunk_worker(void *arg) {
             if (pg->rep_len_v2 != 0 || pg->def_len_v2 < 0 ||
                 pg->def_len_v2 > pg->comp_size || pg->def_len_v2 > pg->uncomp_size) {
                 out->err = 1;
-                goto cleanup;
+                goto fail_block;
             }
             def_ptr = pg->payload;
             def_len = (size_t)pg->def_len_v2;
@@ -612,26 +627,26 @@ static void *pq_chunk_worker(void *arg) {
                     val_ptr = vsrc;
                     val_end = vsrc;
                 } else {
-                    if (snappy_decompress_fast(vsrc, vc_len, scratch, vu_len) != 0) { out->err = 1; goto cleanup; }
+                    if (snappy_decompress_fast(vsrc, vc_len, scratch, vu_len) != 0) { out->err = 1; goto fail_block; }
                     val_ptr = scratch;
                     val_end = scratch + vu_len;
                 }
             } else {
-                if (vc_len != vu_len) { out->err = 1; goto cleanup; }
+                if (vc_len != vu_len) { out->err = 1; goto fail_block; }
                 val_ptr = vsrc;
                 val_end = vsrc + vu_len;
             }
         } else {
             out->err = 1;
-            goto cleanup;
+            goto fail_block;
         }
 
         int32_t non_null = pg->num_values;
         int all_valid = 1;
-        if (t->max_def_level == 1) {
+        if (job->max_def_level == 1) {
             if (decode_rle_def1_buf(def_ptr, def_len, pg->num_values, valid_buf, &non_null, &all_valid) != 0) {
                 out->err = 1;
-                goto cleanup;
+                goto fail_block;
             }
         }
 
@@ -639,7 +654,7 @@ static void *pq_chunk_worker(void *arg) {
             if (!null_bm) {
                 size_t bm_bytes = (size_t)((total_rows + 7) >> 3);
                 null_bm = (uint8_t *)calloc(bm_bytes > 0 ? bm_bytes : 1u, 1);
-                if (!null_bm) { out->err = 1; goto cleanup; }
+                if (!null_bm) { out->err = 1; goto fail_block; }
                 /* All rows before ``row`` were valid. */
                 size_t full_bytes = (size_t)(row >> 3);
                 if (full_bytes) memset(null_bm, 0xFF, full_bytes);
@@ -664,14 +679,14 @@ static void *pq_chunk_worker(void *arg) {
         if (pg->encoding == 0) {
             const uint8_t *vp = val_ptr;
             size_t page_rem = (size_t)(val_end - val_ptr);
-            if (ensure_data_cap(&data, &data_cap, cur + page_rem) != 0) { out->err = 1; goto cleanup; }
+            if (ensure_data_cap(&data, &data_cap, cur + page_rem) != 0) { out->err = 1; goto fail_block; }
             if (all_valid) {
                 if (!is_large) {
                     for (int32_t i = 0; i < pg->num_values; i++) {
-                        if ((size_t)(val_end - vp) < 4u) { out->err = 1; goto cleanup; }
+                        if ((size_t)(val_end - vp) < 4u) { out->err = 1; goto fail_block; }
                         uint32_t slen = pq_read_le32(vp);
                         vp += 4;
-                        if ((size_t)slen > (size_t)(val_end - vp)) { out->err = 1; goto cleanup; }
+                        if ((size_t)slen > (size_t)(val_end - vp)) { out->err = 1; goto fail_block; }
                         off32[row + i] = (int32_t)cur;
                         if (slen) {
                             memcpy(data + cur, vp, slen);
@@ -681,10 +696,10 @@ static void *pq_chunk_worker(void *arg) {
                     }
                 } else {
                     for (int32_t i = 0; i < pg->num_values; i++) {
-                        if ((size_t)(val_end - vp) < 4u) { out->err = 1; goto cleanup; }
+                        if ((size_t)(val_end - vp) < 4u) { out->err = 1; goto fail_block; }
                         uint32_t slen = pq_read_le32(vp);
                         vp += 4;
-                        if ((size_t)slen > (size_t)(val_end - vp)) { out->err = 1; goto cleanup; }
+                        if ((size_t)slen > (size_t)(val_end - vp)) { out->err = 1; goto fail_block; }
                         off64[row + i] = (int64_t)cur;
                         if (slen) {
                             memcpy(data + cur, vp, slen);
@@ -698,10 +713,10 @@ static void *pq_chunk_worker(void *arg) {
                     if (is_large) off64[row + i] = (int64_t)cur;
                     else off32[row + i] = (int32_t)cur;
                     if (valid_buf[i]) {
-                        if ((size_t)(val_end - vp) < 4u) { out->err = 1; goto cleanup; }
+                        if ((size_t)(val_end - vp) < 4u) { out->err = 1; goto fail_block; }
                         uint32_t slen = pq_read_le32(vp);
                         vp += 4;
-                        if ((size_t)slen > (size_t)(val_end - vp)) { out->err = 1; goto cleanup; }
+                        if ((size_t)slen > (size_t)(val_end - vp)) { out->err = 1; goto fail_block; }
                         if (slen) {
                             memcpy(data + cur, vp, slen);
                             cur += slen;
@@ -717,27 +732,28 @@ static void *pq_chunk_worker(void *arg) {
                     else off32[row + i] = (int32_t)cur;
                 }
             } else {
-                const PqDict *dict = &t->dicts[pg->rg_idx];
-                if (!dict->entries || dict->count <= 0 || val_ptr >= val_end) { out->err = 1; goto cleanup; }
+                const PqDict *dict = &job->dicts[pg->rg_idx];
+                if (!dict->entries || dict->count <= 0 || val_ptr >= val_end) { out->err = 1; goto fail_block; }
                 int bw = (int)(*val_ptr++);
-                if ((size_t)non_null > dict_idxs_cap) {
-                    free(dict_idxs);
-                    dict_idxs = (uint32_t *)malloc((size_t)non_null * sizeof(uint32_t));
-                    if (!dict_idxs) { out->err = 1; goto cleanup; }
-                    dict_idxs_cap = (size_t)non_null;
+                if ((size_t)non_null > *dict_idxs_cap) {
+                    free(*dict_idxs_ptr);
+                    *dict_idxs_ptr = (uint32_t *)malloc((size_t)non_null * sizeof(uint32_t));
+                    if (!*dict_idxs_ptr) { *dict_idxs_cap = 0; out->err = 1; goto fail_block; }
+                    *dict_idxs_cap = (size_t)non_null;
                 }
+                uint32_t *dict_idxs = *dict_idxs_ptr;
                 if (decode_rle_u32(val_ptr, (size_t)(val_end - val_ptr), non_null, bw, dict_idxs) != 0) {
                     out->err = 1;
-                    goto cleanup;
+                    goto fail_block;
                 }
                 uint32_t dcnt = (uint32_t)dict->count;
                 const PqDictEntry *ents = dict->entries;
                 size_t need = 0;
                 for (int32_t i = 0; i < non_null; i++) {
-                    if (dict_idxs[i] >= dcnt) { out->err = 1; goto cleanup; }
+                    if (dict_idxs[i] >= dcnt) { out->err = 1; goto fail_block; }
                     need += ents[dict_idxs[i]].len;
                 }
-                if (ensure_data_cap(&data, &data_cap, cur + need) != 0) { out->err = 1; goto cleanup; }
+                if (ensure_data_cap(&data, &data_cap, cur + need) != 0) { out->err = 1; goto fail_block; }
                 int32_t di = 0;
                 if (all_valid) {
                     for (int32_t i = 0; i < pg->num_values; i++) {
@@ -765,12 +781,12 @@ static void *pq_chunk_worker(void *arg) {
             }
         } else {
             out->err = 1;
-            goto cleanup;
+            goto fail_block;
         }
 
         if (!is_large && cur > 0x7FFFFFFFu) {
             out->err = 1;
-            goto cleanup;
+            goto fail_block;
         }
         row += pg->num_values;
     }
@@ -784,17 +800,41 @@ static void *pq_chunk_worker(void *arg) {
     out->n_rows = total_rows;
     out->n_bytes = (int64_t)cur;
     out->n_nulls = n_nulls;
-    data = NULL;
-    offsets = NULL;
-    null_bm = NULL;
+    return 0;
 
-cleanup:
-    free(scratch);
-    free(valid_buf);
-    free(dict_idxs);
+fail_block:
     free(data);
     free(offsets);
     free(null_bm);
+    return -1;
+}
+
+static void *pq_chunk_worker(void *arg) {
+    PqJob *job = (PqJob *)arg;
+    uint8_t *scratch = (uint8_t *)malloc(job->max_uncomp + 32u);
+    uint8_t *valid_buf = (job->max_def_level == 1 && job->max_pvals > 0) ? (uint8_t *)malloc((size_t)job->max_pvals) : NULL;
+    uint32_t *dict_idxs = NULL;
+    size_t dict_idxs_cap = 0;
+    if (!scratch || (job->max_def_level == 1 && job->max_pvals > 0 && !valid_buf)) {
+        __atomic_store_n(&job->err, 1, __ATOMIC_RELAXED);
+        free(scratch);
+        free(valid_buf);
+        return NULL;
+    }
+
+    for (;;) {
+        if (__atomic_load_n(&job->err, __ATOMIC_RELAXED)) break;
+        int b = __sync_fetch_and_add(&job->next_block, 1);
+        if (b >= job->n_blocks) break;
+        if (pq_decode_block(job, b, scratch, valid_buf, &dict_idxs, &dict_idxs_cap, &job->outs[b]) != 0) {
+            __atomic_store_n(&job->err, 1, __ATOMIC_RELAXED);
+            break;
+        }
+    }
+
+    free(scratch);
+    free(valid_buf);
+    free(dict_idxs);
     return NULL;
 }
 
@@ -916,27 +956,43 @@ int pq_read_string_chunks(
     if (n_pages == 0) goto fail;
 
     int T = n_threads < 1 ? 1 : (n_threads > 64 ? 64 : n_threads);
-    if (T > max_chunks) T = max_chunks;
-    if (T > n_pages) T = n_pages;
+    int B = (T > 1 && n_pages >= T * 2) ? (T * 4) : T;
+    if (B > PQ_MAX_BLOCKS) B = PQ_MAX_BLOCKS;
+    if (B > max_chunks) B = max_chunks;
+    if (B > n_pages) B = n_pages;
+    if (T > B) T = B;
+
+    size_t max_uncomp = 0;
+    int32_t max_pvals = 0;
+    for (int p = 0; p < n_pages; p++) {
+        if ((size_t)pages[p].uncomp_size > max_uncomp) max_uncomp = (size_t)pages[p].uncomp_size;
+        if (pages[p].num_values > max_pvals) max_pvals = pages[p].num_values;
+    }
 
     int is_large = force_large ? 1 : 0;
-    PqChunkTask tasks[64];
-    PqChunkOut outs[64];
-    pthread_t pths[64];
-    int n_active = 0;
+    PqJob job;
+    memset(&job, 0, sizeof(job));
+    job.pages = pages;
+    job.max_uncomp = max_uncomp;
+    job.max_pvals = max_pvals;
+    job.dicts = dicts;
+    job.rg_comp = rg_comp;
+    job.max_def_level = max_def_level;
+    job.out_is_large = is_large;
 
+    int n_blocks = 0;
     int p_cur = 0;
     int64_t rem_bytes = total_uncomp;
-    for (int t = 0; t < T && p_cur < n_pages; t++) {
-        int rem_threads = T - t;
+    for (int b = 0; b < B && p_cur < n_pages; b++) {
+        int rem_blocks = B - b;
         int p_start = p_cur;
         int p_end;
-        if (rem_threads == 1) {
+        if (rem_blocks == 1) {
             p_end = n_pages;
         } else {
-            int64_t target = rem_bytes / rem_threads;
+            int64_t target = rem_bytes / rem_blocks;
             int64_t acc = 0;
-            int max_end = n_pages - (rem_threads - 1);
+            int max_end = n_pages - (rem_blocks - 1);
             p_end = p_start;
             while (p_end < max_end) {
                 acc += pages[p_end].uncomp_size;
@@ -945,25 +1001,22 @@ int pq_read_string_chunks(
             }
             rem_bytes -= acc;
         }
-        tasks[n_active].pages = pages;
-        tasks[n_active].p_start = p_start;
-        tasks[n_active].p_end = p_end;
-        tasks[n_active].dicts = dicts;
-        tasks[n_active].rg_comp = rg_comp;
-        tasks[n_active].max_def_level = max_def_level;
-        tasks[n_active].out_is_large = is_large;
-        tasks[n_active].out = &outs[n_active];
-        n_active++;
+        job.block_p_start[n_blocks] = p_start;
+        job.block_p_end[n_blocks] = p_end;
+        n_blocks++;
         p_cur = p_end;
     }
+    job.n_blocks = n_blocks;
+    if (T > n_blocks) T = n_blocks;
 
-    for (int t = 1; t < n_active; t++) pthread_create(&pths[t], NULL, pq_chunk_worker, &tasks[t]);
-    pq_chunk_worker(&tasks[0]);
-    for (int t = 1; t < n_active; t++) pthread_join(pths[t], NULL);
+    pthread_t pths[64];
+    for (int t = 1; t < T; t++) pthread_create(&pths[t], NULL, pq_chunk_worker, &job);
+    pq_chunk_worker(&job);
+    for (int t = 1; t < T; t++) pthread_join(pths[t], NULL);
 
-    int any_err = 0;
-    for (int t = 0; t < n_active; t++) {
-        if (outs[t].err) any_err = 1;
+    int any_err = job.err;
+    for (int b = 0; b < n_blocks; b++) {
+        if (job.outs[b].err) any_err = 1;
     }
     free(pages);
     for (int r = 0; r < n_row_groups; r++) {
@@ -974,23 +1027,23 @@ int pq_read_string_chunks(
     munmap((void *)file_buf, fsize);
 
     if (any_err) {
-        for (int t = 0; t < n_active; t++) {
-            free(outs[t].data);
-            free(outs[t].offsets);
-            free(outs[t].null_bm);
+        for (int b = 0; b < n_blocks; b++) {
+            free(job.outs[b].data);
+            free(job.outs[b].offsets);
+            free(job.outs[b].null_bm);
         }
         return -1;
     }
 
-    *out_n_chunks = n_active;
+    *out_n_chunks = n_blocks;
     *out_is_large = is_large;
-    for (int t = 0; t < n_active; t++) {
-        out_data_arr[t] = outs[t].data;
-        out_offsets_arr[t] = outs[t].offsets;
-        out_null_bm_arr[t] = outs[t].null_bm;
-        out_rows_arr[t] = outs[t].n_rows;
-        out_bytes_arr[t] = outs[t].n_bytes;
-        out_nulls_arr[t] = outs[t].n_nulls;
+    for (int b = 0; b < n_blocks; b++) {
+        out_data_arr[b] = job.outs[b].data;
+        out_offsets_arr[b] = job.outs[b].offsets;
+        out_null_bm_arr[b] = job.outs[b].null_bm;
+        out_rows_arr[b] = job.outs[b].n_rows;
+        out_bytes_arr[b] = job.outs[b].n_bytes;
+        out_nulls_arr[b] = job.outs[b].n_nulls;
     }
     return 0;
 
@@ -1009,7 +1062,7 @@ fail:
 """
 
 _COMPRESSION_CODES = {"UNCOMPRESSED": 0, "SNAPPY": 1}
-_MAX_CHUNKS = 64
+_MAX_CHUNKS = 128
 
 _pq_lib_lock = threading.Lock()
 _pq_lib: ctypes.CDLL | None = None

@@ -4,6 +4,7 @@ deterministic cache file and the others load it back. Set ``HF_DATASETS_CACHE`` 
 import contextlib
 import dataclasses
 import functools
+import hashlib
 import inspect
 import json
 import logging
@@ -700,7 +701,8 @@ def coordinated_pack(
                     for unit in range(unit_count)
                 ]
                 packed_table = pa.concat_tables(tables) if len(tables) > 1 else tables[0]
-            return Dataset(packed_table)
+            packed_fp = hashlib.md5(cache_file_name.encode()).hexdigest()[:16]
+            return Dataset(packed_table, fingerprint=packed_fp)
 
         packed = run_load_rank_first(pack_in_memory, operation_name)
         stamp_cache_key(packed, cache_file_name)

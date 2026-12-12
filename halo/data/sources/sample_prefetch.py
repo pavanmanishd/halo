@@ -40,13 +40,17 @@ class SampleRead:
         self._done = threading.Event()
         self._thread: threading.Thread | None = None
 
-    def start(self) -> bool:
-        """Whether this call started the read; a second call joins the first."""
+    def start(self, columns: list[str] | None = None, *, num_proc: int | None = None) -> bool:
+        """Whether this call started the read; a second call joins the first without mutating in-flight state."""
         with _arm_lock:
             if self._thread is not None:
                 return False
             if not os.path.isfile(self.path):
                 return False
+            if columns is not None:
+                self.columns = _readable_columns(self.path, columns)
+            if num_proc is not None:
+                self.num_proc = num_proc
             self._thread = threading.Thread(target=self._read, name="sample-read", daemon=True)
             self._thread.start()
         return True
@@ -106,11 +110,7 @@ def start_sample_read(columns: list[str] | None = None, *, num_proc: int | None 
     starts, leaves the input load to read the file itself."""
     if _armed is None:
         return
-    if columns is not None:
-        _armed.columns = _readable_columns(_armed.path, columns)
-    if num_proc is not None:
-        _armed.num_proc = num_proc
-    if _armed.start():
+    if _armed.start(columns, num_proc=num_proc):
         _armed.wait_entered()
 
 
