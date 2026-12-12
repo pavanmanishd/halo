@@ -3,8 +3,8 @@
 The candidate is never executed. ``compile()`` builds a code object, the target function is located among the
 module's code objects, and every field that survives compilation is compared recursively against the original:
 the (opcode, resolved argument) stream, the constant pool, names, locals, cell and free variables, the exception
-table and the semantic flags. Line numbers and position tables are ignored, since a decompiler cannot recover
-them and CPython rewrites them on every compile.
+table, the argument counts (positional, posonly, kwonly) and the semantic flags. Line numbers and position tables
+are ignored, since a decompiler cannot recover them and CPython rewrites them on every compile.
 """
 
 from __future__ import annotations
@@ -133,6 +133,10 @@ def _exception_table(code: CodeType) -> tuple[str, ...]:
     )
 
 
+def _args(code: CodeType) -> str:
+    return f"{code.co_argcount} positional, {code.co_posonlyargcount} posonly, {code.co_kwonlyargcount} kwonly"
+
+
 def _body_difference(original: CodeType, candidate: CodeType) -> Result | None:
     for kind, label, expected, actual in (
         ("freevars", "freevar", original.co_freevars, candidate.co_freevars),
@@ -172,6 +176,9 @@ def _body_difference(original: CodeType, candidate: CodeType) -> Result | None:
         difference = _first_difference(kind, label, expected_items, actual_items, str)
         if difference is not None:
             return difference
+    expected_args, actual_args = _args(original), _args(candidate)
+    if expected_args != actual_args:
+        return Result(False, "args", f"args: expected {expected_args}, got {actual_args}")
     return None
 
 
@@ -234,6 +241,7 @@ def bytecode_hash(code: CodeType) -> str:
         digest.update(repr(listing.instructions(current)).encode())
         digest.update(repr([listing.render_constant(value) for value in current.co_consts]).encode())
         digest.update(repr([current.co_names, current.co_varnames, current.co_freevars, current.co_cellvars]).encode())
+        digest.update(repr((current.co_argcount, current.co_posonlyargcount, current.co_kwonlyargcount)).encode())
         digest.update(current.co_exceptiontable)
         digest.update(repr(listing.flag_names(current)).encode())
         for child in listing.nested(current):

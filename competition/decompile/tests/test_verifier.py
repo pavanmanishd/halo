@@ -94,6 +94,44 @@ def test_a_nested_code_object_mismatch_names_the_nested_function():
     assert result.feedback.endswith("expected LOAD_CONST 2, got LOAD_CONST 3")
 
 
+def test_argument_count_mismatches_are_reported_including_nested():
+    pos = function_of("def f(a, b):\n    return a + b\n")
+    posonly_res = verifier.verify("def f(a, /, b):\n    return a + b\n", pos)
+    assert not posonly_res.ok
+    assert posonly_res.kind == "args"
+    assert (
+        posonly_res.feedback
+        == "args: expected 2 positional, 0 posonly, 0 kwonly, got 2 positional, 1 posonly, 0 kwonly"
+    )
+
+    kwonly = function_of("def f(a, *, b):\n    return a + b\n")
+    kwonly_res = verifier.verify("def f(a, b):\n    return a + b\n", kwonly)
+    assert not kwonly_res.ok
+    assert kwonly_res.kind == "args"
+    assert (
+        kwonly_res.feedback
+        == "args: expected 1 positional, 0 posonly, 1 kwonly, got 2 positional, 0 posonly, 0 kwonly"
+    )
+
+    local_vs_arg = function_of("def f(a):\n    b = 1\n    return a + b\n")
+    local_res = verifier.verify("def f(a, b):\n    b = 1\n    return a + b\n", local_vs_arg)
+    assert not local_res.ok
+    assert local_res.kind == "args"
+    assert (
+        local_res.feedback
+        == "args: expected 1 positional, 0 posonly, 0 kwonly, got 2 positional, 0 posonly, 0 kwonly"
+    )
+
+    nested = function_of("def f(x):\n    def g(a, /, b):\n        return a + b\n    return g(x, 1)\n")
+    nested_res = verifier.verify("def f(x):\n    def g(a, b):\n        return a + b\n    return g(x, 1)\n", nested)
+    assert not nested_res.ok
+    assert nested_res.kind == "args"
+    assert nested_res.feedback.startswith("in g: args: expected ")
+
+    assert verifier.bytecode_hash(pos) != verifier.bytecode_hash(function_of("def f(a, /, b):\n    return a + b\n"))
+    assert verifier.bytecode_hash(pos) != verifier.bytecode_hash(kwonly)
+
+
 def test_the_candidate_is_compiled_and_never_executed(tmp_path):
     marker = tmp_path / "ran"
     original = function_of("def f(x):\n    return x + 1\n")

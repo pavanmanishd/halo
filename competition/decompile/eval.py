@@ -65,6 +65,7 @@ def over_budget(seconds: float, budget_minutes: float) -> bool:
 
 
 def run_once(backend, entries: list[items.Item], seed: int, args: argparse.Namespace) -> dict:
+    backend.set_seed(seed)
     originals = [original_code(entry) for entry in entries]
     conversations = [prompt.render_prompt(entry.listing) for entry in entries]
     solved: dict[int, int] = {}
@@ -171,7 +172,15 @@ def _release_cuda_cache() -> None:
     torch.cuda.empty_cache()
 
 
-def evaluate(backend, entries: list[items.Item], seeds: list[int], args: argparse.Namespace, label: str) -> dict:
+def evaluate(
+    backend,
+    entries: list[items.Item],
+    seeds: list[int],
+    args: argparse.Namespace,
+    label: str,
+    *,
+    run_general_check: bool = True,
+) -> dict:
     runs = []
     for seed in seeds:
         run = run_once(backend, entries, seed, args)
@@ -205,7 +214,7 @@ def evaluate(backend, entries: list[items.Item], seeds: list[int], args: argpars
         "by_bucket": by_field([row for run in runs for row in run["rows"]], "bucket"),
         "failure_kinds": failure_kinds([row for run in runs for row in run["rows"]]),
     }
-    if args.general_check:
+    if args.general_check and run_general_check:
         print(f"[{label}] general check", flush=True)
         result["general_check"] = general_check.run(backend, general_check.load_items())
     return result
@@ -227,6 +236,7 @@ def main() -> None:
     parser.add_argument("--turns", type=int, default=1, help="attempts per item, each with verifier feedback")
     parser.add_argument("--seeds", nargs="+", default=["1"], help="a count (3 -> seeds 0,1,2) or explicit seeds")
     parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--concurrency", type=int, default=16, help="concurrent HTTP requests for the openai backend")
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--max-new-tokens", type=int, default=800)
     parser.add_argument("--general-check", action="store_true")
@@ -273,8 +283,12 @@ def main() -> None:
             api_key_env=args.api_key_env,
             batch_size=args.batch_size,
             revision=args.revision,
+            concurrency=args.concurrency,
         )
-        results.extend(evaluate(base, entries, seeds, args, f"base/{split}") for split, entries in splits.items())
+        results.extend(
+            evaluate(base, entries, seeds, args, f"base/{split}", run_general_check=(index == 0))
+            for index, (split, entries) in enumerate(splits.items())
+        )
         del base
         gc.collect()
         _release_cuda_cache()
@@ -287,10 +301,12 @@ def main() -> None:
         api_key_env=args.api_key_env,
         batch_size=args.batch_size,
         revision=args.revision,
+        concurrency=args.concurrency,
     )
     label_prefix = "" if not args.adapter else "tuned/"
     results.extend(
-        evaluate(backend, entries, seeds, args, f"{label_prefix}{split}") for split, entries in splits.items()
+        evaluate(backend, entries, seeds, args, f"{label_prefix}{split}", run_general_check=(index == 0))
+        for index, (split, entries) in enumerate(splits.items())
     )
 
     report = {

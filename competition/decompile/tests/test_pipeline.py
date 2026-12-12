@@ -210,7 +210,8 @@ def test_the_agent_loop_reports_turn_one_and_verified_at_k_separately():
     run = decompile_eval.run_once(broken, entries, 0, namespace(turns=2))
     assert run["metrics"][decompile_eval.ALL_TURNS] == 0.0
     assert all(
-        row["failure"].startswith(("instructions", "consts", "freevars", "flags", "cellvars")) for row in run["rows"]
+        row["failure"].startswith(("instructions", "consts", "freevars", "flags", "cellvars", "args"))
+        for row in run["rows"]
     )
 
 
@@ -291,6 +292,54 @@ def test_the_served_endpoint_is_the_primary_eval_path(monkeypatch):
     assert decompile_eval.backend_choice("auto", "mistralai/Ministral-3-8B-Instruct-2512-BF16") == "openai"
     assert decompile_eval.backend_choice("auto", "dummy:gold") == "dummy"
     assert decompile_eval.backend_choice("transformers", "any") == "transformers"
+
+
+def test_openai_backend_uses_adapter_name_and_passes_seed(monkeypatch):
+    base = backends.build_backend("base-model", [], backend="openai", base_url="http://localhost:8000/v1")
+    tuned = backends.build_backend(
+        "base-model",
+        [],
+        adapter="decompile-lora",
+        backend="openai",
+        base_url="http://localhost:8000/v1",
+        concurrency=32,
+    )
+    assert base.model == "base-model"
+    assert tuned.model == "decompile-lora"
+    assert tuned.concurrency == 32
+
+    seen = []
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode()
+
+    def _fake_urlopen(request, timeout=600):
+        seen.append(json.loads(request.data.decode()))
+        return _FakeResp()
+
+    monkeypatch.setattr(backends.urllib.request, "urlopen", _fake_urlopen)
+    tuned.set_seed(7)
+    assert tuned.complete([[{"role": "user", "content": "hi"}]], max_new_tokens=16, temperature=0.2) == ["ok"]
+    assert seen[0]["model"] == "decompile-lora"
+    assert seen[0]["seed"] == 7
+
+
+def test_evaluate_can_skip_duplicate_general_check_on_second_split():
+    entries = sample_items()
+    gold = backends.build_backend("dummy:gold", backends.examples_from_items(entries))
+    first = decompile_eval.evaluate(gold, entries, [0], namespace(general_check=True), "eval", run_general_check=True)
+    second = decompile_eval.evaluate(
+        gold, entries, [0], namespace(general_check=True), "fresh", run_general_check=False
+    )
+    assert "general_check" in first
+    assert "general_check" not in second
 
 
 def test_the_general_check_runs_through_a_backend():

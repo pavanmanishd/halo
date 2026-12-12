@@ -59,6 +59,9 @@ def served() -> bool:
 class Backend:
     name = "base"
 
+    def set_seed(self, seed: int | None) -> None:
+        return None
+
     def complete(self, conversations: list[list[dict]], max_new_tokens: int, temperature: float) -> list[str]:
         raise NotImplementedError
 
@@ -132,6 +135,7 @@ class TransformersBackend(Backend):
         self.name = model_name + (f" + {adapter}" if adapter else "")
         self.torch = torch
         self.batch_size = batch_size
+        self._seed: int | None = None
         try:
             self.processor = AutoProcessor.from_pretrained(model_name, revision=revision)
             self.tokenizer = getattr(self.processor, "tokenizer", None) or AutoTokenizer.from_pretrained(
@@ -165,7 +169,12 @@ class TransformersBackend(Backend):
     def _render(self, conversation: list[dict]) -> str:
         return self.tokenizer.apply_chat_template(conversation, tokenize=False, add_generation_prompt=True)
 
+    def set_seed(self, seed: int | None) -> None:
+        self._seed = seed
+
     def complete(self, conversations: list[list[dict]], max_new_tokens: int, temperature: float) -> list[str]:
+        if self._seed is not None:
+            self.torch.manual_seed(self._seed)
         outputs: list[str] = []
         for start in range(0, len(conversations), self.batch_size):
             batch = conversations[start : start + self.batch_size]
@@ -200,8 +209,12 @@ class OpenAICompatibleBackend(Backend):
         self.api_key = os.environ.get(api_key_env, "")
         self.concurrency = concurrency
         self.name = f"{model} @ {base_url}"
+        self._seed: int | None = None
         ledger = os.environ.get(LEDGER_VARIABLE)
         self.ledger = CostLedger(ledger, float(os.environ.get(BUDGET_VARIABLE) or 0)) if ledger else None
+
+    def set_seed(self, seed: int | None) -> None:
+        self._seed = seed
 
     def _one(self, conversation: list[dict], max_new_tokens: int, temperature: float) -> str:
         payload = {
@@ -211,6 +224,8 @@ class OpenAICompatibleBackend(Backend):
             "top_p": 0.95,
             "max_tokens": max_new_tokens,
         }
+        if self._seed is not None:
+            payload["seed"] = self._seed
         if self.ledger:
             self.ledger.check()
             payload["usage"] = {"include": True}
@@ -265,7 +280,7 @@ def build_backend(
                 "server's. Drop --revision, or score the checkpoint locally."
             )
         return OpenAICompatibleBackend(
-            model, base_url or default_base_url(), api_key_env=api_key_env, concurrency=concurrency
+            adapter or model, base_url or default_base_url(), api_key_env=api_key_env, concurrency=concurrency
         )
     if backend not in {"auto", "transformers"}:
         raise ValueError(f"unknown backend {backend!r}")
