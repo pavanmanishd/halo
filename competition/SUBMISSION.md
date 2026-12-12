@@ -6,7 +6,7 @@
 - Model: openai/gpt-oss-20b
 - Category (optimization tracks): data-processing
 - Reference row (optimization tracks): gpt-oss-20b-data-processing-cpu16
-- Best-use tracks: modal
+- Best-use tracks: modal, lovable
 - Team lead: @pavanmanishd
 - Branch of the public fork that holds the final code: opt-gptoss-final
 
@@ -35,6 +35,7 @@ CPU only, 16 CPUs, about 3 minutes for the pair of launches. Run it in a checkou
 |---|---|
 | Modal | The intermediate 16-CPU A/B launches while the change was built |
 | Hugging Face Jobs | The official measurement, on a cpu-xl node with 16 CPUs |
+| Lovable | Interactive writeup and benchmark showcase (synced GitHub repo: https://github.com/pavanmanishd/halo-writeups) |
 
 ## What it builds on
 
