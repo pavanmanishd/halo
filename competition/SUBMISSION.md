@@ -19,26 +19,42 @@ is in `competition/decompile/`.
 
 ## Result
 
-exact@1 on held-out packages: 9.1% for the base model, 65.7% with the adapter. Greedy decoding, one attempt, 2,048
-new tokens, one H200, training seed 42; 99 held-out items, 33 per listing-length bucket, and 88 fresh items, 33/33/22.
+exact@1 on held-out packages over 3 seeds: 9.1% (`0.0909`) for the base model, 70.7% (`0.7071`, std `0.0000`) with
+the adapter; on fresh packages released after 2026-09-01: 5.7% (`0.0568`) -> 65.5% (`0.6553`, std `0.0054`).
+Measured with vLLM 0.32.0 (`--max-model-len 32768`, `--enable-lora --max-lora-rank 64`) on one RTX 6000 PRO, greedy
+decoding (`temperature 0.0`), one attempt, 2,048 new tokens, 3 seeds (`0, 1, 2`), 99 held-out items (33 per
+listing-length bucket) and 88 fresh items (33/33/22), under the tightened verifier (which checks `co_argcount`,
+`co_posonlyargcount`, and `co_kwonlyargcount` recursively alongside instructions, constants, names, variables,
+exception tables, and semantic flags). Total eval wall time: 16.0 min (1.23–1.46 min/seed). Training seed 42.
 
-- held-out, all: 9.1 -> 65.7
-- held-out, <100 lines: 24.2 -> 97.0
-- held-out, 100-400 lines: 3.0 -> 66.7
-- held-out, >400 lines: 0.0 -> 33.3
-- fresh (released after 2026-09-01), all: 5.7 -> 64.8
-- fresh, <100 lines: 12.1 -> 87.9
-- fresh, 100-400 lines: 3.0 -> 69.7
-- fresh, >400 lines: 0.0 -> 22.7
-- general check, 30 prompts: 53.3 -> 60.0
+- held-out, all: 9.1 -> 70.7 (3 seeds, std 0.0)
+- held-out, <100 lines: 27.3 -> 97.0
+- held-out, 100-400 lines: 0.0 -> 75.8
+- held-out, >400 lines: 0.0 -> 39.4
+- fresh (released after 2026-09-01), all: 5.7 -> 65.5 (3 seeds, std 0.5)
+- fresh, <100 lines: 15.2 -> 93.9
+- fresh, 100-400 lines: 0.0 -> 68.7
+- fresh, >400 lines: 0.0 -> 18.2
+- general check, 30 prompts: 56.7 -> 63.3 (code 42.9 -> 57.1, tool 71.4 -> 85.7, instruction 85.7 -> 85.7, knowledge 42.9 -> 42.9, math 0.0 -> 0.0)
 
 ## How to reproduce
 
+Serve the base model and LoRA adapter with vLLM 0.32.0 (`VLLM_SERVER_URL=http://localhost:8000/v1`):
+
 ```bash
-hf download pavanmanishd/pybytecode-decompile --repo-type dataset --include 'items/items_eval.jsonl' 'items/items_fresh.jsonl' --local-dir competition/decompile/data && python competition/decompile/eval.py --model mistralai/Ministral-3-8B-Instruct-2512-BF16 --adapter pavanmanishd/Ministral-3-8B-pybytecode-decompile-lora --items competition/decompile/data/items --splits eval fresh --count 100 --seeds 3 --turns 1 --batch-size 16 --temperature 0.0 --max-new-tokens 2048 --general-check --compare-base
+vllm serve mistralai/Ministral-3-8B-Instruct-2512-BF16 --port 8000 --max-model-len 32768 \
+  --gpu-memory-utilization 0.9 --enable-lora --max-lora-rank 64 \
+  --lora-modules pavanmanishd/Ministral-3-8B-pybytecode-decompile-lora=/tmp/adapter
 ```
 
-One GPU; measured on an H200, about 35 minutes for both models. Training:
+Then run:
+
+```bash
+hf download pavanmanishd/pybytecode-decompile items/items_eval.jsonl items/items_fresh.jsonl --repo-type dataset --local-dir competition/decompile/data && python competition/decompile/eval.py --model mistralai/Ministral-3-8B-Instruct-2512-BF16 --adapter pavanmanishd/Ministral-3-8B-pybytecode-decompile-lora --items competition/decompile/data/items --splits eval fresh --count 100 --seeds 3 --turns 1 --concurrency 32 --temperature 0.0 --max-new-tokens 2048 --general-check --compare-base
+```
+
+One GPU; measured on one RTX 6000 PRO in 16.0 minutes for both models across 3 seeds and the general check (without
+`VLLM_SERVER_URL`, `eval.py` falls back to `transformers` generate). Training:
 `python scripts/training/sft.py competition/decompile/configs/sft-ministral3-8b-decompile-lora-8k.yaml` (453 steps,
 117 minutes on one H200).
 
@@ -49,13 +65,12 @@ Exchange questions (CC BY-SA, licence and URL on every row).
 
 ## Limits
 
-Python 3.12 only. Long functions stay hard: a third of the >400-line held-out items are solved. Targets are
-`ast.unparse` output, so comments and formatting are not recovered. An offline GRPO round with a White Circle
-penalty lowered held-out exact@1 to 56.6%, so the SFT adapter is the submission. Greedy decoding makes the three
-eval seeds identical. The exact-match check compares instructions, constants, names, variable names,
-flags and the exception table but not the argument counts, so a candidate that moves a parameter between
-positional, positional-only and keyword-only under the same name still scores as exact; we have not measured how
-many scored items that affects.
+Python 3.12 only. Long functions stay hard: 39.4% of >400-line held-out items and 18.2% of >400-line fresh items are
+solved. Targets are `ast.unparse` output, so comments and formatting are not recovered. An offline GRPO round with a
+White Circle penalty lowered held-out exact@1 to 56.6% (under the earlier transformers eval), so the SFT adapter is
+the submission. The verifier recursively checks argument counts (`co_argcount`, `co_posonlyargcount`,
+`co_kwonlyargcount`) in addition to instructions, constants, names, variable names, cell/free variables, exception
+tables, and semantic flags.
 
 ## Acknowledgment
 

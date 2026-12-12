@@ -51,6 +51,7 @@ Compared, recursively through nested code objects (comprehensions and nested fun
 | `co_consts` | order included, so an unreferenced constant (a docstring) still has to match |
 | `co_names`, `co_varnames`, `co_cellvars`, `co_freevars` | the compiler's own tables |
 | exception table | `try`/`except`/`finally` structure, entry by entry |
+| `co_argcount`, `co_posonlyargcount`, `co_kwonlyargcount` | positional, positional-only (`/`) and keyword-only (`*`) parameter counts |
 | semantic flags | generator, coroutine, async generator, `*args`, `**kwargs` |
 
 Ignored: line numbers, column positions, `co_qualname`, `CO_NESTED` and the other flags a recompile cannot
@@ -163,11 +164,16 @@ OpenAI-compatible endpoint and never loads weights itself; without it, HuggingFa
 The launch line for a served pair:
 
 ```bash
-# the release and the adapter as one model name, then point the eval at it
-vllm serve mistralai/Ministral-3-8B-Instruct-2512-BF16 --port 8000 --max-model-len 8192 \
-    --enable-lora --lora-modules decompile=<hf-user>/pybytecode-decompile-ministral3-8b-lora
+# serve the base release and the LoRA adapter together, then point the eval at it
+vllm serve mistralai/Ministral-3-8B-Instruct-2512-BF16 --port 8000 --max-model-len 32768 \
+    --gpu-memory-utilization 0.9 --enable-lora --max-lora-rank 64 \
+    --lora-modules pavanmanishd/Ministral-3-8B-pybytecode-decompile-lora=/tmp/adapter
 export VLLM_SERVER_URL=http://localhost:8000/v1
-python competition/decompile/eval.py --model decompile --splits eval fresh --turns 3 --count 100
+python competition/decompile/eval.py --model mistralai/Ministral-3-8B-Instruct-2512-BF16 \
+    --adapter pavanmanishd/Ministral-3-8B-pybytecode-decompile-lora \
+    --items competition/decompile/data/items --splits eval fresh --count 100 \
+    --seeds 3 --turns 1 --concurrency 32 --temperature 0.0 --max-new-tokens 2048 \
+    --general-check --compare-base
 ```
 
 Those two lines can be one script: the eval reads the endpoint from the environment just as happily after the
@@ -196,20 +202,24 @@ would sleep thirty seconds — both come back exact with neither side effect, wh
 
 ## Results
 
-Measured with the manifest's command: one seed, greedy, one turn, 2,048 new tokens. `exact@1` is the first answer
-compiling to the original's code object. The offline GRPO round was not run.
+Measured with the manifest's command against vLLM 0.32.0 (`--max-model-len 32768`) on one RTX 6000 PRO: three seeds
+(`0, 1, 2`), greedy, one turn, 2,048 new tokens, 16.0 minutes total for both models. `exact@1` is the first answer
+compiling to the original's code object (tightened verifier including `co_argcount`, `co_posonlyargcount`, and
+`co_kwonlyargcount`). An offline GRPO round with a White Circle policy penalty was also run and regressed to 56.6%
+held-out, so the SFT adapter is the submitted checkpoint.
 
 | Model | Split | Items | exact@1 | `<100` | `100-400` | `>400` |
 |---|---|---|---|---|---|---|
-| Ministral-3-8B-Instruct (base) | held-out | 99 | 9.1 | 24.2 | 3.0 | 0.0 |
-| + SFT LoRA | held-out | 99 | 65.7 | 97.0 | 66.7 | 33.3 |
-| Ministral-3-8B-Instruct (base) | fresh | 88 | 5.7 | 12.1 | 3.0 | 0.0 |
-| + SFT LoRA | fresh | 88 | 64.8 | 87.9 | 69.7 | 22.7 |
+| Ministral-3-8B-Instruct (base) | held-out | 99 | 9.1 | 27.3 | 0.0 | 0.0 |
+| + SFT LoRA | held-out | 99 | 70.7 | 97.0 | 75.8 | 39.4 |
+| Ministral-3-8B-Instruct (base) | fresh | 88 | 5.7 | 15.2 | 0.0 | 0.0 |
+| + SFT LoRA | fresh | 88 | 65.5 | 93.9 | 68.7 | 18.2 |
 | pybytecode-v3-1.5b (prior model, reported) | eval | — | 84.33 | — | — | 0 |
 
-Held-out buckets hold 33 items each; fresh holds 33, 33 and 22. The 30-prompt general check goes from 53.3 to 60.0.
-The last row is self-reported by that model's author, not measured on our items: 84.33 overall and 0 above
-400 lines is the reason this entry reports per bucket.
+Held-out buckets hold 33 items each (3-seed std 0.0); fresh holds 33, 33 and 22 (3-seed std 0.5). The 30-prompt
+general check goes from 56.7 to 63.3 (`code` 42.9 → 57.1, `tool` 71.4 → 85.7, `instruction` 85.7 → 85.7,
+`knowledge` 42.9 → 42.9, `math` 0.0 → 0.0). The last row is self-reported by that model's author, not measured on
+our items: 84.33 overall and 0 above 400 lines is the reason this entry reports per bucket.
 
 ## Verification
 

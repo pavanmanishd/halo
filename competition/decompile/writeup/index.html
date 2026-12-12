@@ -47,8 +47,11 @@
   number here is reported per length bucket and the eval always samples the <code>&gt;400</code> bucket.</p>
 
   <h2>Results</h2>
-  <p>One seed, greedy, one turn, 2,048 new tokens. <code>exact@1</code> is the first answer compiling to the
-  original's code object. The offline GRPO round was not run.</p>
+  <p>Three seeds (<code>0, 1, 2</code>), greedy, one turn, 2,048 new tokens, vLLM 0.32.0 (<code>--max-model-len 32768</code>)
+  on one RTX 6000 PRO (16.0 min total for both models). <code>exact@1</code> is the first answer compiling to the
+  original's code object under the tightened verifier (including <code>co_argcount</code>,
+  <code>co_posonlyargcount</code> and <code>co_kwonlyargcount</code>). An offline GRPO round with a White Circle
+  penalty regressed to 56.6% held-out, so the SFT adapter is the submitted checkpoint.</p>
   <div class="table-wrap">
     <table>
       <thead>
@@ -56,23 +59,27 @@
             <th>&lt;100</th><th>100–400</th><th>&gt;400</th></tr>
       </thead>
       <tbody>
-        <tr><td>Ministral-3-8B-Instruct (base)</td><td>held-out</td><td>99</td><td>9.1</td><td>24.2</td><td>3.0</td><td>0.0</td></tr>
-        <tr><td>+ SFT LoRA</td><td>held-out</td><td>99</td><td>65.7</td><td>97.0</td><td>66.7</td><td>33.3</td></tr>
-        <tr><td>Ministral-3-8B-Instruct (base)</td><td>fresh</td><td>88</td><td>5.7</td><td>12.1</td><td>3.0</td><td>0.0</td></tr>
-        <tr><td>+ SFT LoRA</td><td>fresh</td><td>88</td><td>64.8</td><td>87.9</td><td>69.7</td><td>22.7</td></tr>
+        <tr><td>Ministral-3-8B-Instruct (base)</td><td>held-out</td><td>99</td><td>9.1</td><td>27.3</td><td>0.0</td><td>0.0</td></tr>
+        <tr><td>+ SFT LoRA</td><td>held-out</td><td>99</td><td>70.7</td><td>97.0</td><td>75.8</td><td>39.4</td></tr>
+        <tr><td>Ministral-3-8B-Instruct (base)</td><td>fresh</td><td>88</td><td>5.7</td><td>15.2</td><td>0.0</td><td>0.0</td></tr>
+        <tr><td>+ SFT LoRA</td><td>fresh</td><td>88</td><td>65.5</td><td>93.9</td><td>68.7</td><td>18.2</td></tr>
         <tr><td>pybytecode-v3-1.5b (prior model, reported)</td><td>eval</td><td>—</td><td>84.33</td><td>—</td><td>—</td><td>0</td></tr>
       </tbody>
     </table>
   </div>
-  <p><code>eval</code> is held out by package; <code>fresh</code> is packages whose first PyPI release is after
-  the corpus snapshot, so their code did not exist when the corpus was frozen.</p>
+  <p><code>eval</code> is held out by package (3-seed std 0.0); <code>fresh</code> is packages whose first PyPI release
+  is after the corpus snapshot (3-seed std 0.5), so their code did not exist when the corpus was frozen. The 30-prompt
+  general check moves from 56.7% to 63.3%.</p>
 
   <h2>Run it yourself</h2>
-  <pre><code>python competition/decompile/eval.py \
+  <pre><code>hf download pavanmanishd/pybytecode-decompile items/items_eval.jsonl items/items_fresh.jsonl \
+    --repo-type dataset --local-dir competition/decompile/data
+python competition/decompile/eval.py \
     --model mistralai/Ministral-3-8B-Instruct-2512-BF16 \
     --adapter pavanmanishd/Ministral-3-8B-pybytecode-decompile-lora \
     --items competition/decompile/data/items --splits eval fresh --count 100 \
-    --turns 1 --temperature 0.0 --max-new-tokens 2048 --general-check --compare-base</code></pre>
+    --seeds 3 --turns 1 --concurrency 32 --temperature 0.0 --max-new-tokens 2048 \
+    --general-check --compare-base</code></pre>
   <p>The same checker runs on your own code:</p>
   <pre><code>python competition/decompile/make_items.py --src path/to/your/tree \
     --package mine --licence MIT --split eval --out /tmp/mine
@@ -80,10 +87,11 @@ python competition/decompile/eval.py --items /tmp/mine --splits eval --turns 1</
 
   <h2>What ships</h2>
   <ul>
-    <li>Adapter: <code>&lt;hf-user&gt;/pybytecode-decompile-ministral3-8b-lora</code></li>
+    <li>Adapter: <code>pavanmanishd/Ministral-3-8B-pybytecode-decompile-lora</code></li>
     <li>Training data and dataset card:
-      <code>&lt;hf-user&gt;/pybytecode-decompile-corpus</code>, every source and licence credited</li>
-    <li>Code: <code>competition/decompile/</code> in the training repo</li>
+      <code>pavanmanishd/pybytecode-decompile</code>, every source and licence credited</li>
+    <li>Code: <code>competition/decompile/</code> on branch <code>ft-decompile</code></li>
+    <li>Team lead: <code>@pavanmanishd</code></li>
   </ul>
 
   <footer>
