@@ -4,7 +4,7 @@
 
 - Track: ft-mistral
 - Model: mistralai/Ministral-3-8B-Instruct-2512-BF16
-- Best-use tracks: modal, firecrawl, openrouter, white-circle
+- Best-use tracks: modal, firecrawl, openrouter, white-circle, lovable
 - Team lead: @pavanmanishd
 - Branch of the public fork that holds the final code: ft-decompile
 
@@ -57,6 +57,17 @@ One GPU; measured on one RTX 6000 PRO in 16.0 minutes for both models across 3 s
 `VLLM_SERVER_URL`, `eval.py` falls back to `transformers` generate). Training:
 `python scripts/training/sft.py competition/decompile/configs/sft-ministral3-8b-decompile-lora-8k.yaml` (453 steps,
 117 minutes on one H200).
+
+## Platforms used
+
+| Platform | What we used it for |
+|---|---|
+| Modal | Corpus build, SFT, and development evaluation runs (H200, CPU) |
+| Hugging Face Jobs | Official 3-seed tightened-verifier vLLM 0.32.0 evaluation and 30-prompt general check on 1x RTX 6000 PRO |
+| Firecrawl Alexandria | GitHub repository search for fresh-split candidates and Stack Exchange replay question pool (~1,300 credits) |
+| OpenRouter | Frontier baselines on the same eval items (`deepseek-v4.1-flash`, `claude-haiku-5.5`, `qwen4-35b-a3b`, `gpt-6.2-sol`; $2.98) |
+| White Circle | Three policies scoring 2,712 offline-GRPO completions as a reward penalty (reported, not shipped) |
+| Lovable | Interactive writeup and benchmark showcase (synced GitHub repo: https://github.com/pavanmanishd/halo-writeups) |
 
 ## What it builds on
 
