@@ -1,10 +1,13 @@
 """Offline dataset preparation: tokenize, optionally pack, then save or shard the artifact beside its stamp."""
 
+import json
 import logging
 import os
 from dataclasses import asdict
 from typing import Any
 
+import pyarrow as pa
+import pyarrow.ipc as pa_ipc
 from datasets import Dataset, DatasetDict
 
 from halo.data.chat_render import resolve_final_turn_closers
@@ -160,6 +163,63 @@ def _has_pixel_values(tokenized: dict[str, Dataset], config: PreprocessingConfig
     return has_pixels
 
 
+def _is_plain_arrow_type(dtype: pa.DataType) -> bool:
+    """Whether ``dtype`` is a primitive integer/float/string or a list thereof, requiring no media embedding."""
+    if pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
+        dtype = dtype.value_type
+    return (
+        pa.types.is_integer(dtype)
+        or pa.types.is_floating(dtype)
+        or pa.types.is_boolean(dtype)
+        or pa.types.is_string(dtype)
+        or pa.types.is_large_string(dtype)
+    )
+
+
+def _save_unsharded_arrow_splits(splits: dict[str, Dataset], output_dir: str) -> bool:
+    """Writes unindexed plain Arrow splits directly via ``pa.ipc.new_stream`` in datasets' exact on-disk layout."""
+    if not splits:
+        return False
+    for split_data in splits.values():
+        table = getattr(split_data._data, "table", None)
+        if (
+            split_data._indices is not None
+            or split_data.list_indexes()
+            or not isinstance(table, pa.Table)
+            or split_data.info.features is None
+            or split_data._fingerprint is None
+            or not all(_is_plain_arrow_type(field.type) for field in table.schema)
+        ):
+            return False
+
+    with open(os.path.join(output_dir, "dataset_dict.json"), "w", encoding="utf-8") as handle:
+        json.dump({"splits": list(splits)}, handle)
+
+    for split_name, split_data in splits.items():
+        split_dir = os.path.join(output_dir, split_name)
+        os.makedirs(split_dir, exist_ok=True)
+        table = split_data._data.table
+        meta = dict(table.schema.metadata or {})
+        meta[b"huggingface"] = json.dumps({"info": {"features": split_data.features.to_dict()}}).encode("utf-8")
+        table = table.replace_schema_metadata(meta)
+        arrow_path = os.path.join(split_dir, "data-00000-of-00001.arrow")
+        with pa.OSFile(arrow_path, "wb") as sink, pa_ipc.new_stream(sink, table.schema) as writer:
+            writer.write_table(table)
+        split_data.info.write_to_directory(split_dir)
+        state = {
+            "_data_files": [{"filename": "data-00000-of-00001.arrow"}],
+            "_fingerprint": split_data._fingerprint,
+            "_format_columns": split_data._format_columns,
+            "_format_kwargs": split_data._format_kwargs,
+            "_format_type": split_data._format_type,
+            "_output_all_columns": split_data._output_all_columns,
+            "_split": str(split_data.split) if split_data.split is not None else None,
+        }
+        with open(os.path.join(split_dir, "state.json"), "w", encoding="utf-8") as handle:
+            json.dump(state, handle, indent=2, sort_keys=True)
+    return True
+
+
 def _write_artifact(
     splits: dict[str, Dataset], metadata: PreprocessedDatasetMetadata, config: PreprocessingConfig, output_dir: str
 ) -> dict[str, ShardIndex] | None:
@@ -174,7 +234,7 @@ def _write_artifact(
             shard_indices[split] = index
             write_stamped_sidecar(os.path.join(output_dir, split, SHARD_INDEX_FILE), index)
         _warn_on_shard_count_ceiling(shard_indices, config.num_shards)
-    else:
+    elif config.is_vlm or not _save_unsharded_arrow_splits(splits, output_dir):
         # No shard index: every rank loads the whole dataset and its DataLoader splits by DP rank, at any DP size.
         DatasetDict(splits).save_to_disk(output_dir)
 

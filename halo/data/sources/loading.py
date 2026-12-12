@@ -67,7 +67,7 @@ def _load_parquet_file(path: str) -> DatasetDict:
     already started for this file is adopted, so the two timed loads overlap."""
     table = take_sample_read(path)
     if table is None:
-        table = pq.read_table(path)
+        table = pq.read_table(path, use_threads=True, memory_map=True)
     stat = os.stat(path)
     fingerprint = hashlib.md5(f"{os.path.abspath(path)}:{stat.st_size}:{stat.st_mtime_ns}".encode()).hexdigest()
     return DatasetDict({"train": Dataset(table, split="train", fingerprint=fingerprint)})

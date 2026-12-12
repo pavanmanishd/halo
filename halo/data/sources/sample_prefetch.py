@@ -9,7 +9,14 @@ import threading
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from halo.data.pipeline.native_parquet import read_parquet_string_column
+
 logger = logging.getLogger(__name__)
+
+# The unmodified PyArrow reader; tests monkeypatching ``pq.read_table`` stay on the PyArrow path.
+_PYARROW_READ_TABLE = pq.read_table
+# Small files have a single page where PyArrow already finishes in sub-millisecond time.
+_NATIVE_PARQUET_MIN_BYTES = 65536
 
 # The input the parsed arguments named, and the one read of it the first load starts.
 _armed: "SampleRead | None" = None
@@ -22,9 +29,10 @@ _ENTERED_TIMEOUT_S = 30.0
 class SampleRead:
     """One local parquet input's read: started once, then either adopted by the load that wants the rows or dropped."""
 
-    def __init__(self, path: str, columns: list[str] | None) -> None:
+    def __init__(self, path: str, columns: list[str] | None, num_proc: int | None = None) -> None:
         self.path = os.path.abspath(path)
         self.columns = columns
+        self.num_proc = num_proc
         self._stat: os.stat_result | None = None
         self._table: pa.Table | None = None
         self._error: BaseException | None = None
@@ -47,7 +55,17 @@ class SampleRead:
         try:
             self._stat = os.stat(self.path)
             self._entered.set()
-            self._table = pq.read_table(self.path, columns=self.columns)
+            if (
+                pq.read_table is _PYARROW_READ_TABLE
+                and self.columns is not None
+                and len(self.columns) == 1
+                and self._stat.st_size >= _NATIVE_PARQUET_MIN_BYTES
+            ):
+                fast = read_parquet_string_column(self.path, self.columns[0], num_proc=self.num_proc)
+                if fast is not None:
+                    self._table = fast
+                    return
+            self._table = pq.read_table(self.path, columns=self.columns, use_threads=True, memory_map=True)
         except BaseException as exc:
             self._error = exc
         finally:
@@ -82,7 +100,7 @@ def arm_sample_read(input_path: str) -> None:
         _armed = SampleRead(input_path, None)
 
 
-def start_sample_read(columns: list[str] | None = None) -> None:
+def start_sample_read(columns: list[str] | None = None, *, num_proc: int | None = None) -> None:
     """Starts the armed read over the columns a bake consumes and waits until it is inside Arrow, so the load that calls
     this overlaps it. ``columns`` narrows the read to what the bake reads; a column the file lacks, or a read that never
     starts, leaves the input load to read the file itself."""
@@ -90,6 +108,8 @@ def start_sample_read(columns: list[str] | None = None) -> None:
         return
     if columns is not None:
         _armed.columns = _readable_columns(_armed.path, columns)
+    if num_proc is not None:
+        _armed.num_proc = num_proc
     if _armed.start():
         _armed.wait_entered()
 

@@ -2,6 +2,7 @@
 
 import functools
 import logging
+import os
 from typing import Any
 
 import torch
@@ -20,11 +21,19 @@ from halo.data.completion_spans import (
     resolve_span_bounds,
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
-from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
+from halo.data.pipeline.coordinated_map import (
+    coordinated_filter,
+    coordinated_map,
+    is_scratch_map_mode,
+    resolve_map_num_proc,
+    run_load_rank_first,
+)
+from halo.data.pipeline.native_bpe import NativeBpeModel, load_native_bpe_model
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_encode import coordinated_text_encode
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_batch_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
+from halo.data.preprocessed.fast_text_tokenizer import FastTextTokenizerProxy
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
 from halo.data.vlm_render import (
@@ -38,6 +47,7 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.gigatoken_text import text_tokenizer_builder
 from halo.model_loading.model_preparation import find_generation_config
 from halo.model_loading.tokenizer_backend import (
+    GigatokenTokenizerProxy,
     install_processor_backend,
     resolve_tokenizer_backend,
     verify_text_batch_encoding,
@@ -64,6 +74,8 @@ _VLM_ROW_DATA_ERRORS = (
 
 # Rows the fully-masked-labels refusal probes at each end of a baked split.
 _LABEL_PROBE_ROWS = 64
+
+_native_bpe_cache: dict[tuple[str, int, int], NativeBpeModel | None] = {}
 
 
 def _completion_only_labels(
@@ -163,29 +175,91 @@ def _reject_fully_masked_labels(tokenized: Dataset, split_name: str) -> None:
         )
 
 
+def _find_native_bpe(tokenizer: Any, num_proc: int) -> NativeBpeModel | None:
+    """The C11 BPE model for ``tokenizer`` when its live backend matches a local ``tokenizer.json``, else None."""
+    if type(tokenizer) is FastTextTokenizerProxy:
+        return tokenizer.native_bpe
+    if type(tokenizer) is GigatokenTokenizerProxy:
+        return None
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if (
+        backend is None
+        or backend.truncation is not None
+        or backend.padding is not None
+        or backend.encode_special_tokens
+    ):
+        return None
+    model_dir = getattr(tokenizer, "name_or_path", "")
+    if not isinstance(model_dir, str) or not model_dir:
+        return None
+    path = os.path.join(model_dir, "tokenizer.json")
+    if not os.path.isfile(path):
+        return None
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    cache_key = (os.path.abspath(path), stat.st_size, stat.st_mtime_ns)
+    if cache_key not in _native_bpe_cache:
+        _native_bpe_cache[cache_key] = load_native_bpe_model(path, num_proc)
+    native = _native_bpe_cache[cache_key]
+    if native is None or native.vocab_size != len(tokenizer) or not native.matches_backend(backend):
+        return None
+    return native
+
+
 def _tokenize_text(
     dataset: Dataset, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig, split_name: str
 ) -> Dataset:
-    """The raw-text pass: forked span workers encode documents in batches and drop the blank or non-string ones, and
-    the load rank maps their Arrow files back in order. Packed rows carry no attention_mask, which packing would
-    have dropped from a second full copy."""
-    builder = text_tokenizer_builder(tokenizer)
-    verify_text_batch_encoding(tokenizer)
-    tokenizer = builder.resolve()
-    tokenized = coordinated_text_encode(
-        dataset,
-        build_text_batch_processor(
-            tokenizer=tokenizer,
-            max_length=config.max_length,
-            text_field=config.text_field,
-            append_eos=config.append_eos,
-            truncate=not config.pack_sequences,
-            keep_attention_mask=not config.pack_sequences,
-        ),
-        config.text_field,
-        desc=f"tokenizing {split_name}",
-        num_proc=resolve_map_num_proc(config.num_proc),
-    )
+    """The raw-text pass: inside an offline scratch bake, encodes Arrow UTF-8 buffers in memory across native C11
+    threads with no fork or scratch files; outside scratch mode (shared multi-rank caches) or on unsupported pipelines,
+    runs forked span workers writing one Arrow file per span."""
+    num_proc = resolve_map_num_proc(config.num_proc)
+    native = _find_native_bpe(tokenizer, num_proc) if is_scratch_map_mode() else None
+    if native is not None:
+        if not len(dataset) or config.text_field not in dataset.column_names:
+            tokenized = Dataset.from_dict({})
+        else:
+            eos_id = tokenizer.eos_token_id
+
+            def encode_in_memory() -> Dataset:
+                texts = (
+                    dataset.data.column(config.text_field)
+                    if dataset._indices is None
+                    else dataset.with_format("arrow", columns=[config.text_field])[:][config.text_field]
+                )
+                table = native.encode_arrow_column(
+                    texts,
+                    max_length=config.max_length,
+                    append_eos=config.append_eos,
+                    eos_id=eos_id,
+                    truncate=not config.pack_sequences,
+                    keep_attention_mask=not config.pack_sequences,
+                    num_proc=num_proc,
+                )
+                return Dataset(table)
+
+            tokenized = run_load_rank_first(encode_in_memory, f"tokenizing {split_name}")
+    else:
+        if type(tokenizer) is FastTextTokenizerProxy:
+            tokenizer = tokenizer.materialize()
+        builder = text_tokenizer_builder(tokenizer)
+        verify_text_batch_encoding(tokenizer)
+        tokenizer = builder.resolve()
+        tokenized = coordinated_text_encode(
+            dataset,
+            build_text_batch_processor(
+                tokenizer=tokenizer,
+                max_length=config.max_length,
+                text_field=config.text_field,
+                append_eos=config.append_eos,
+                truncate=not config.pack_sequences,
+                keep_attention_mask=not config.pack_sequences,
+            ),
+            config.text_field,
+            desc=f"tokenizing {split_name}",
+            num_proc=num_proc,
+        )
     cause = f"a wrong field name (check text_field={config.text_field!r}) or a dataset of blank documents"
     _reject_empty_split(len(dataset), len(tokenized), split_name, config, stage="tokenization", cause=cause)
     report_rejected_rows(len(dataset), len(tokenized), f"tokenization of '{split_name}' (blank documents)")
@@ -245,6 +319,8 @@ def tokenize_dataset(
     Refuses ``reasoning_effort_field`` under a template that renders no level, as run setup does, since a run training
     the baked rows renders none of them."""
     reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
+    if config.tokenizer_backend != "hf" and type(tokenizer) is FastTextTokenizerProxy:
+        tokenizer = tokenizer.materialize()
     tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
     if config.mode != "text" and eos_token_ids is None:
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)

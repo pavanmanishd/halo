@@ -1,0 +1,1168 @@
+"""Parallel single-pass C11 Parquet string-column page decoder: scans Thrift page headers once over an ``mmap``'d file,
+then each POSIX thread Snappy-decompresses its contiguous page slice into an L2-resident scratch buffer and writes a
+zero-copy PyArrow ``StringArray``/``LargeStringArray`` chunk directly with no intermediate full-column copy."""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import threading
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from halo.data.pipeline.native_compile import compile_c_shared_lib, wrap_foreign_buffer
+from halo.hardware import available_cpu_count
+
+PARQUET_C_SOURCE = r"""
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static inline uint32_t pq_read_le32(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return v;
+}
+
+static inline int pq_read_uvarint(const uint8_t **pp, const uint8_t *end, uint64_t *out) {
+    const uint8_t *p = *pp;
+    uint64_t v = 0;
+    unsigned shift = 0;
+    for (;;) {
+        if (p >= end || shift >= 64) return -1;
+        uint8_t b = *p++;
+        v |= (uint64_t)(b & 0x7Fu) << shift;
+        if (!(b & 0x80u)) {
+            *pp = p;
+            *out = v;
+            return 0;
+        }
+        shift += 7;
+    }
+}
+
+static inline int pq_read_zigzag_i32(const uint8_t **pp, const uint8_t *end, int32_t *out) {
+    uint64_t u = 0;
+    if (pq_read_uvarint(pp, end, &u) != 0) return -1;
+    *out = (int32_t)((u >> 1) ^ (uint64_t)(-(int64_t)(u & 1u)));
+    return 0;
+}
+
+static int thrift_skip_val(const uint8_t **pp, const uint8_t *end, uint8_t ttype, int in_container, int depth);
+
+static int thrift_skip_struct(const uint8_t **pp, const uint8_t *end, int depth) {
+    if (depth > 16) return -1;
+    const uint8_t *p = *pp;
+    while (p < end) {
+        uint8_t h = *p++;
+        if (h == 0) { *pp = p; return 0; }
+        uint8_t delta = h >> 4, ftype = h & 0x0Fu;
+        if (delta == 0) {
+            uint64_t dummy;
+            if (pq_read_uvarint(&p, end, &dummy) != 0) return -1;
+        }
+        if (thrift_skip_val(&p, end, ftype, 0, depth + 1) != 0) return -1;
+    }
+    return -1;
+}
+
+static int thrift_skip_val(const uint8_t **pp, const uint8_t *end, uint8_t ttype, int in_container, int depth) {
+    if (depth > 16) return -1;
+    const uint8_t *p = *pp;
+    uint64_t u = 0;
+    switch (ttype) {
+        case 1:
+        case 2:
+            if (in_container) {
+                if (p >= end) return -1;
+                p += 1;
+            }
+            *pp = p;
+            return 0;
+        case 3:
+            if (p >= end) return -1;
+            *pp = p + 1;
+            return 0;
+        case 4:
+        case 5:
+        case 6:
+            return pq_read_uvarint(pp, end, &u);
+        case 7:
+            if ((size_t)(end - p) < 8) return -1;
+            *pp = p + 8;
+            return 0;
+        case 8:
+            if (pq_read_uvarint(&p, end, &u) != 0) return -1;
+            if (u > (uint64_t)(end - p)) return -1;
+            *pp = p + u;
+            return 0;
+        case 9:
+        case 10: {
+            if (p >= end) return -1;
+            uint8_t lh = *p++;
+            uint64_t sz = lh >> 4;
+            uint8_t etype = lh & 0x0Fu;
+            if (sz == 15) {
+                if (pq_read_uvarint(&p, end, &sz) != 0) return -1;
+            }
+            for (uint64_t i = 0; i < sz; i++) {
+                if (thrift_skip_val(&p, end, etype, 1, depth + 1) != 0) return -1;
+            }
+            *pp = p;
+            return 0;
+        }
+        case 11: {
+            uint64_t sz = 0;
+            if (pq_read_uvarint(&p, end, &sz) != 0) return -1;
+            if (sz > 0) {
+                if (p >= end) return -1;
+                uint8_t kv = *p++;
+                uint8_t kt = kv >> 4, vt = kv & 0x0Fu;
+                for (uint64_t i = 0; i < sz; i++) {
+                    if (thrift_skip_val(&p, end, kt, 1, depth + 1) != 0) return -1;
+                    if (thrift_skip_val(&p, end, vt, 1, depth + 1) != 0) return -1;
+                }
+            }
+            *pp = p;
+            return 0;
+        }
+        case 12:
+            return thrift_skip_struct(pp, end, depth + 1);
+        case 13:
+            if ((size_t)(end - p) < 16) return -1;
+            *pp = p + 16;
+            return 0;
+        default:
+            return -1;
+    }
+}
+
+typedef struct {
+    int32_t page_type;
+    int32_t uncomp_size;
+    int32_t comp_size;
+    int32_t num_values;
+    int32_t encoding;
+    int32_t def_encoding;
+    int32_t rep_encoding;
+    int32_t def_len_v2;
+    int32_t rep_len_v2;
+    int is_compressed_v2;
+} PqPageHeader;
+
+static int parse_data_page_v1_hdr(const uint8_t **pp, const uint8_t *end, PqPageHeader *ph) {
+    const uint8_t *p = *pp;
+    int16_t fid = 0;
+    while (p < end) {
+        uint8_t h = *p++;
+        if (h == 0) { *pp = p; return 0; }
+        uint8_t delta = h >> 4, ftype = h & 0x0Fu;
+        if (delta) fid += (int16_t)delta;
+        else {
+            int32_t v = 0;
+            if (pq_read_zigzag_i32(&p, end, &v) != 0) return -1;
+            fid = (int16_t)v;
+        }
+        if (fid == 1 && ftype == 5) {
+            if (pq_read_zigzag_i32(&p, end, &ph->num_values) != 0) return -1;
+        } else if (fid == 2 && ftype == 5) {
+            if (pq_read_zigzag_i32(&p, end, &ph->encoding) != 0) return -1;
+        } else if (fid == 3 && ftype == 5) {
+            if (pq_read_zigzag_i32(&p, end, &ph->def_encoding) != 0) return -1;
+        } else if (fid == 4 && ftype == 5) {
+            if (pq_read_zigzag_i32(&p, end, &ph->rep_encoding) != 0) return -1;
+        } else {
+            if (thrift_skip_val(&p, end, ftype, 0, 1) != 0) return -1;
+        }
+    }
+    return -1;
+}
+
+static int parse_dict_page_hdr(const uint8_t **pp, const uint8_t *end, PqPageHeader *ph) {
+    const uint8_t *p = *pp;
+    int16_t fid = 0;
+    while (p < end) {
+        uint8_t h = *p++;
+        if (h == 0) { *pp = p; return 0; }
+        uint8_t delta = h >> 4, ftype = h & 0x0Fu;
+        if (delta) fid += (int16_t)delta;
+        else {
+            int32_t v = 0;
+            if (pq_read_zigzag_i32(&p, end, &v) != 0) return -1;
+            fid = (int16_t)v;
+        }
+        if (fid == 1 && ftype == 5) {
+            if (pq_read_zigzag_i32(&p, end, &ph->num_values) != 0) return -1;
+        } else if (fid == 2 && ftype == 5) {
+            if (pq_read_zigzag_i32(&p, end, &ph->encoding) != 0) return -1;
+        } else {
+            if (thrift_skip_val(&p, end, ftype, 0, 1) != 0) return -1;
+        }
+    }
+    return -1;
+}
+
+static int parse_data_page_v2_hdr(const uint8_t **pp, const uint8_t *end, PqPageHeader *ph) {
+    const uint8_t *p = *pp;
+    int16_t fid = 0;
+    ph->is_compressed_v2 = 1;
+    while (p < end) {
+        uint8_t h = *p++;
+        if (h == 0) { *pp = p; return 0; }
+        uint8_t delta = h >> 4, ftype = h & 0x0Fu;
+        if (delta) fid += (int16_t)delta;
+        else {
+            int32_t v = 0;
+            if (pq_read_zigzag_i32(&p, end, &v) != 0) return -1;
+            fid = (int16_t)v;
+        }
+        if (fid == 1 && ftype == 5) {
+            if (pq_read_zigzag_i32(&p, end, &ph->num_values) != 0) return -1;
+        } else if (fid == 4 && ftype == 5) {
+            if (pq_read_zigzag_i32(&p, end, &ph->encoding) != 0) return -1;
+        } else if (fid == 5 && ftype == 5) {
+            if (pq_read_zigzag_i32(&p, end, &ph->def_len_v2) != 0) return -1;
+        } else if (fid == 6 && ftype == 5) {
+            if (pq_read_zigzag_i32(&p, end, &ph->rep_len_v2) != 0) return -1;
+        } else if (fid == 7 && (ftype == 1 || ftype == 2)) {
+            ph->is_compressed_v2 = (ftype == 1) ? 1 : 0;
+        } else {
+            if (thrift_skip_val(&p, end, ftype, 0, 1) != 0) return -1;
+        }
+    }
+    return -1;
+}
+
+static int parse_page_header(const uint8_t **pp, const uint8_t *end, PqPageHeader *ph) {
+    memset(ph, 0, sizeof(*ph));
+    ph->page_type = -1;
+    ph->is_compressed_v2 = 1;
+    const uint8_t *p = *pp;
+    int16_t fid = 0;
+    while (p < end) {
+        uint8_t h = *p++;
+        if (h == 0) { *pp = p; return 0; }
+        uint8_t delta = h >> 4, ftype = h & 0x0Fu;
+        if (delta) fid += (int16_t)delta;
+        else {
+            int32_t v = 0;
+            if (pq_read_zigzag_i32(&p, end, &v) != 0) return -1;
+            fid = (int16_t)v;
+        }
+        if (fid == 1 && ftype == 5) {
+            if (pq_read_zigzag_i32(&p, end, &ph->page_type) != 0) return -1;
+        } else if (fid == 2 && ftype == 5) {
+            if (pq_read_zigzag_i32(&p, end, &ph->uncomp_size) != 0) return -1;
+        } else if (fid == 3 && ftype == 5) {
+            if (pq_read_zigzag_i32(&p, end, &ph->comp_size) != 0) return -1;
+        } else if (fid == 5 && ftype == 12) {
+            if (parse_data_page_v1_hdr(&p, end, ph) != 0) return -1;
+        } else if (fid == 7 && ftype == 12) {
+            if (parse_dict_page_hdr(&p, end, ph) != 0) return -1;
+        } else if (fid == 8 && ftype == 12) {
+            if (parse_data_page_v2_hdr(&p, end, ph) != 0) return -1;
+        } else {
+            if (thrift_skip_val(&p, end, ftype, 0, 1) != 0) return -1;
+        }
+    }
+    return -1;
+}
+
+/* Expects dst to have at least 16 bytes of writable slop past expected_dst_len for fast wide copies. */
+static int snappy_decompress_fast(const uint8_t *src, size_t src_len, uint8_t *dst, size_t expected_dst_len) {
+    const uint8_t *s = src, *send = src + src_len;
+    size_t ulen = 0;
+    unsigned shift = 0;
+    for (;;) {
+        if (s >= send || shift >= 35) return -1;
+        uint8_t b = *s++;
+        ulen |= (size_t)(b & 0x7Fu) << shift;
+        if (!(b & 0x80u)) break;
+        shift += 7;
+    }
+    if (ulen != expected_dst_len) return -1;
+
+    uint8_t *d = dst, *dend = dst + expected_dst_len;
+    while (s < send) {
+        uint8_t tag = *s++;
+        uint8_t kind = tag & 3u;
+        if (kind == 0u) {
+            size_t len = (size_t)(tag >> 2);
+            if (len < 60u) {
+                len += 1u;
+                if (len <= 16u && (size_t)(send - s) >= 16u && (size_t)(dend - d) >= len) {
+                    memcpy(d, s, 8);
+                    if (len > 8u) memcpy(d + 8, s + 8, 8);
+                    s += len;
+                    d += len;
+                    continue;
+                }
+            } else {
+                size_t nb = len - 59u;
+                if ((size_t)(send - s) < nb) return -1;
+                len = 0;
+                for (size_t i = 0; i < nb; i++) len |= (size_t)s[i] << (8u * i);
+                s += nb;
+                len += 1u;
+            }
+            if ((size_t)(send - s) < len || (size_t)(dend - d) < len) return -1;
+            memcpy(d, s, len);
+            s += len;
+            d += len;
+        } else {
+            size_t len, off;
+            if (kind == 1u) {
+                if (s >= send) return -1;
+                len = (size_t)((tag >> 2) & 7u) + 4u;
+                off = ((size_t)(tag & 0xE0u) << 3) | (size_t)(*s++);
+                if (off >= 8u && off <= (size_t)(d - dst) && (size_t)(dend - d) >= len) {
+                    const uint8_t *csrc = d - off;
+                    memcpy(d, csrc, 8);
+                    if (len > 8u) memcpy(d + 8, csrc + 8, 8);
+                    d += len;
+                    continue;
+                }
+            } else if (kind == 2u) {
+                if ((size_t)(send - s) < 2u) return -1;
+                len = (size_t)(tag >> 2) + 1u;
+                off = (size_t)s[0] | ((size_t)s[1] << 8);
+                s += 2;
+            } else {
+                if ((size_t)(send - s) < 4u) return -1;
+                len = (size_t)(tag >> 2) + 1u;
+                off = (size_t)s[0] | ((size_t)s[1] << 8) | ((size_t)s[2] << 16) | ((size_t)s[3] << 24);
+                s += 4;
+            }
+            if (off == 0 || off > (size_t)(d - dst) || (size_t)(dend - d) < len) return -1;
+            if (off >= len) {
+                memcpy(d, d - off, len);
+                d += len;
+            } else if (off >= 8u) {
+                const uint8_t *csrc = d - off;
+                size_t rem = len;
+                while (rem >= 8u) {
+                    memcpy(d, csrc, 8);
+                    d += 8;
+                    csrc += 8;
+                    rem -= 8;
+                }
+                if (rem) memcpy(d, csrc, rem);
+                d += rem;
+            } else {
+                const uint8_t *csrc = d - off;
+                for (size_t i = 0; i < len; i++) d[i] = csrc[i];
+                d += len;
+            }
+        }
+    }
+    return (d == dend) ? 0 : -1;
+}
+
+static int decode_rle_def1_buf(
+    const uint8_t *src, size_t len, int32_t num_values,
+    uint8_t *valid_buf, int32_t *out_non_null, int *out_all_valid
+) {
+    const uint8_t *s = src, *end = src + len;
+    if (num_values == 0) {
+        *out_non_null = 0;
+        *out_all_valid = 1;
+        return 0;
+    }
+    uint64_t first_hdr = 0;
+    if (pq_read_uvarint(&s, end, &first_hdr) != 0) return -1;
+    if ((first_hdr & 1u) == 0u && (first_hdr >> 1) >= (uint64_t)num_values) {
+        if (s >= end) return -1;
+        if (*s == 1u) {
+            *out_non_null = num_values;
+            *out_all_valid = 1;
+            return 0;
+        }
+    }
+
+    s = src;
+    int32_t idx = 0, nn = 0;
+    while (idx < num_values) {
+        uint64_t hdr = 0;
+        if (pq_read_uvarint(&s, end, &hdr) != 0) return -1;
+        if ((hdr & 1u) == 0u) {
+            uint64_t cnt = hdr >> 1;
+            if (s >= end) return -1;
+            uint8_t v = *s++ & 1u;
+            int32_t take = (cnt > (uint64_t)(num_values - idx)) ? (num_values - idx) : (int32_t)cnt;
+            memset(valid_buf + idx, v, (size_t)take);
+            if (v) nn += take;
+            idx += take;
+        } else {
+            uint64_t groups = hdr >> 1;
+            if (groups > (uint64_t)(end - s)) return -1;
+            for (uint64_t g = 0; g < groups; g++) {
+                uint8_t b = *s++;
+                for (int k = 0; k < 8 && idx < num_values; k++) {
+                    uint8_t v = (b >> k) & 1u;
+                    valid_buf[idx++] = v;
+                    nn += (int32_t)v;
+                }
+            }
+        }
+    }
+    *out_non_null = nn;
+    *out_all_valid = (nn == num_values) ? 1 : 0;
+    return 0;
+}
+
+static int decode_rle_u32(
+    const uint8_t *src, size_t len, int32_t count, int bit_width, uint32_t *out
+) {
+    if (count == 0) return 0;
+    if (bit_width < 0 || bit_width > 32) return -1;
+    const uint8_t *s = src, *end = src + len;
+    int byte_width = (bit_width + 7) >> 3;
+    uint32_t mask = (bit_width == 32) ? 0xFFFFFFFFu : ((1u << bit_width) - 1u);
+    int32_t idx = 0;
+    while (idx < count) {
+        uint64_t hdr = 0;
+        if (pq_read_uvarint(&s, end, &hdr) != 0) return -1;
+        if ((hdr & 1u) == 0u) {
+            uint64_t run = hdr >> 1;
+            if ((size_t)(end - s) < (size_t)byte_width) return -1;
+            uint32_t val = 0;
+            for (int b = 0; b < byte_width; b++) val |= (uint32_t)s[b] << (8 * b);
+            s += byte_width;
+            int32_t take = (run > (uint64_t)(count - idx)) ? (count - idx) : (int32_t)run;
+            for (int32_t i = 0; i < take; i++) out[idx++] = val;
+        } else {
+            uint64_t groups = hdr >> 1;
+            uint64_t total_bytes = groups * (uint64_t)bit_width;
+            if (total_bytes > (uint64_t)(end - s)) return -1;
+            const uint8_t *run_end = s + total_bytes;
+            int32_t rem_vals = count - idx;
+            int32_t take = (groups * 8u > (uint64_t)rem_vals) ? rem_vals : (int32_t)(groups * 8u);
+            if (bit_width == 0) {
+                memset(out + idx, 0, (size_t)take * sizeof(uint32_t));
+                idx += take;
+            } else {
+                uint64_t acc = 0;
+                int bits = 0;
+                for (int32_t i = 0; i < take; i++) {
+                    while (bits < bit_width) {
+                        acc |= (uint64_t)(*s++) << bits;
+                        bits += 8;
+                    }
+                    out[idx++] = (uint32_t)(acc & mask);
+                    acc >>= bit_width;
+                    bits -= bit_width;
+                }
+            }
+            s = run_end;
+        }
+    }
+    return 0;
+}
+
+typedef struct {
+    const uint8_t *ptr;
+    uint32_t len;
+} PqDictEntry;
+
+typedef struct {
+    uint8_t *raw_buf;
+    PqDictEntry *entries;
+    int32_t count;
+} PqDict;
+
+typedef struct {
+    int rg_idx;
+    int32_t page_type;
+    const uint8_t *payload;
+    int32_t comp_size;
+    int32_t uncomp_size;
+    int32_t num_values;
+    int32_t encoding;
+    int32_t def_encoding;
+    int32_t def_len_v2;
+    int32_t rep_len_v2;
+    int is_compressed_v2;
+} PqPageDesc;
+
+typedef struct {
+    uint8_t *data;
+    void *offsets;
+    uint8_t *null_bm;
+    int64_t n_rows;
+    int64_t n_bytes;
+    int64_t n_nulls;
+    int err;
+} PqChunkOut;
+
+typedef struct {
+    const PqPageDesc *pages;
+    int p_start;
+    int p_end;
+    const PqDict *dicts;
+    const int32_t *rg_comp;
+    int max_def_level;
+    int out_is_large;
+    PqChunkOut *out;
+} PqChunkTask;
+
+static int ensure_data_cap(uint8_t **buf, size_t *cap, size_t need) {
+    if (need <= *cap) return 0;
+    size_t ncap = *cap ? *cap * 2u : 4096u;
+    while (ncap < need) ncap *= 2u;
+    uint8_t *nb = (uint8_t *)realloc(*buf, ncap);
+    if (!nb) return -1;
+    *buf = nb;
+    *cap = ncap;
+    return 0;
+}
+
+static void *pq_chunk_worker(void *arg) {
+    PqChunkTask *t = (PqChunkTask *)arg;
+    PqChunkOut *out = t->out;
+    memset(out, 0, sizeof(*out));
+
+    int64_t total_rows = 0;
+    size_t max_uncomp = 0;
+    int32_t max_pvals = 0;
+    size_t init_cap = 0;
+    for (int p = t->p_start; p < t->p_end; p++) {
+        const PqPageDesc *pg = &t->pages[p];
+        total_rows += pg->num_values;
+        if ((size_t)pg->uncomp_size > max_uncomp) max_uncomp = (size_t)pg->uncomp_size;
+        if (pg->num_values > max_pvals) max_pvals = pg->num_values;
+        init_cap += (size_t)pg->uncomp_size;
+    }
+
+    uint8_t *scratch = (uint8_t *)malloc(max_uncomp + 32u);
+    uint8_t *valid_buf = (t->max_def_level == 1 && max_pvals > 0) ? (uint8_t *)malloc((size_t)max_pvals) : NULL;
+    uint32_t *dict_idxs = NULL;
+    size_t dict_idxs_cap = 0;
+
+    int is_large = t->out_is_large;
+    size_t data_cap = init_cap > 0 ? init_cap : 64u;
+    uint8_t *data = (uint8_t *)malloc(data_cap);
+    void *offsets = malloc((size_t)(total_rows + 1) * (is_large ? sizeof(int64_t) : sizeof(int32_t)));
+    uint8_t *null_bm = NULL;
+
+    if (!scratch || !data || !offsets || (t->max_def_level == 1 && max_pvals > 0 && !valid_buf)) {
+        out->err = 1;
+        goto cleanup;
+    }
+
+    int32_t *off32 = (int32_t *)offsets;
+    int64_t *off64 = (int64_t *)offsets;
+    int64_t row = 0;
+    size_t cur = 0;
+    int64_t n_nulls = 0;
+
+    for (int p = t->p_start; p < t->p_end; p++) {
+        const PqPageDesc *pg = &t->pages[p];
+        int comp = t->rg_comp[pg->rg_idx];
+        const uint8_t *def_ptr = NULL;
+        size_t def_len = 0;
+        const uint8_t *val_ptr = NULL;
+        const uint8_t *val_end = NULL;
+
+        if (pg->page_type == 0) {
+            const uint8_t *buf = NULL;
+            if (comp == 1) {
+                if (snappy_decompress_fast(pg->payload, (size_t)pg->comp_size, scratch, (size_t)pg->uncomp_size) != 0) {
+                    out->err = 1;
+                    goto cleanup;
+                }
+                buf = scratch;
+            } else if (comp == 0) {
+                if (pg->comp_size != pg->uncomp_size) { out->err = 1; goto cleanup; }
+                buf = pg->payload;
+            } else {
+                out->err = 1;
+                goto cleanup;
+            }
+            const uint8_t *q = buf, *qend = buf + pg->uncomp_size;
+            if (t->max_def_level == 1) {
+                if (pg->def_encoding != 3 || (size_t)(qend - q) < 4u) { out->err = 1; goto cleanup; }
+                def_len = (size_t)pq_read_le32(q);
+                q += 4;
+                if (def_len > (size_t)(qend - q)) { out->err = 1; goto cleanup; }
+                def_ptr = q;
+                q += def_len;
+            }
+            val_ptr = q;
+            val_end = qend;
+        } else if (pg->page_type == 3) {
+            if (pg->rep_len_v2 != 0 || pg->def_len_v2 < 0 ||
+                pg->def_len_v2 > pg->comp_size || pg->def_len_v2 > pg->uncomp_size) {
+                out->err = 1;
+                goto cleanup;
+            }
+            def_ptr = pg->payload;
+            def_len = (size_t)pg->def_len_v2;
+            const uint8_t *vsrc = pg->payload + def_len;
+            size_t vc_len = (size_t)(pg->comp_size - pg->def_len_v2);
+            size_t vu_len = (size_t)(pg->uncomp_size - pg->def_len_v2);
+            if (comp == 1 && pg->is_compressed_v2) {
+                if (vu_len == 0 && vc_len == 0) {
+                    val_ptr = vsrc;
+                    val_end = vsrc;
+                } else {
+                    if (snappy_decompress_fast(vsrc, vc_len, scratch, vu_len) != 0) { out->err = 1; goto cleanup; }
+                    val_ptr = scratch;
+                    val_end = scratch + vu_len;
+                }
+            } else {
+                if (vc_len != vu_len) { out->err = 1; goto cleanup; }
+                val_ptr = vsrc;
+                val_end = vsrc + vu_len;
+            }
+        } else {
+            out->err = 1;
+            goto cleanup;
+        }
+
+        int32_t non_null = pg->num_values;
+        int all_valid = 1;
+        if (t->max_def_level == 1) {
+            if (decode_rle_def1_buf(def_ptr, def_len, pg->num_values, valid_buf, &non_null, &all_valid) != 0) {
+                out->err = 1;
+                goto cleanup;
+            }
+        }
+
+        if (!all_valid) {
+            if (!null_bm) {
+                size_t bm_bytes = (size_t)((total_rows + 7) >> 3);
+                null_bm = (uint8_t *)calloc(bm_bytes > 0 ? bm_bytes : 1u, 1);
+                if (!null_bm) { out->err = 1; goto cleanup; }
+                /* All rows before ``row`` were valid. */
+                size_t full_bytes = (size_t)(row >> 3);
+                if (full_bytes) memset(null_bm, 0xFF, full_bytes);
+                for (int64_t r = (int64_t)(full_bytes << 3); r < row; r++) {
+                    null_bm[r >> 3] |= (uint8_t)(1u << (r & 7));
+                }
+            }
+            for (int32_t i = 0; i < pg->num_values; i++) {
+                if (valid_buf[i]) {
+                    int64_t r = row + i;
+                    null_bm[r >> 3] |= (uint8_t)(1u << (r & 7));
+                }
+            }
+            n_nulls += (int64_t)(pg->num_values - non_null);
+        } else if (null_bm) {
+            for (int32_t i = 0; i < pg->num_values; i++) {
+                int64_t r = row + i;
+                null_bm[r >> 3] |= (uint8_t)(1u << (r & 7));
+            }
+        }
+
+        if (pg->encoding == 0) {
+            const uint8_t *vp = val_ptr;
+            size_t page_rem = (size_t)(val_end - val_ptr);
+            if (ensure_data_cap(&data, &data_cap, cur + page_rem) != 0) { out->err = 1; goto cleanup; }
+            if (all_valid) {
+                if (!is_large) {
+                    for (int32_t i = 0; i < pg->num_values; i++) {
+                        if ((size_t)(val_end - vp) < 4u) { out->err = 1; goto cleanup; }
+                        uint32_t slen = pq_read_le32(vp);
+                        vp += 4;
+                        if ((size_t)slen > (size_t)(val_end - vp)) { out->err = 1; goto cleanup; }
+                        off32[row + i] = (int32_t)cur;
+                        if (slen) {
+                            memcpy(data + cur, vp, slen);
+                            cur += slen;
+                            vp += slen;
+                        }
+                    }
+                } else {
+                    for (int32_t i = 0; i < pg->num_values; i++) {
+                        if ((size_t)(val_end - vp) < 4u) { out->err = 1; goto cleanup; }
+                        uint32_t slen = pq_read_le32(vp);
+                        vp += 4;
+                        if ((size_t)slen > (size_t)(val_end - vp)) { out->err = 1; goto cleanup; }
+                        off64[row + i] = (int64_t)cur;
+                        if (slen) {
+                            memcpy(data + cur, vp, slen);
+                            cur += slen;
+                            vp += slen;
+                        }
+                    }
+                }
+            } else {
+                for (int32_t i = 0; i < pg->num_values; i++) {
+                    if (is_large) off64[row + i] = (int64_t)cur;
+                    else off32[row + i] = (int32_t)cur;
+                    if (valid_buf[i]) {
+                        if ((size_t)(val_end - vp) < 4u) { out->err = 1; goto cleanup; }
+                        uint32_t slen = pq_read_le32(vp);
+                        vp += 4;
+                        if ((size_t)slen > (size_t)(val_end - vp)) { out->err = 1; goto cleanup; }
+                        if (slen) {
+                            memcpy(data + cur, vp, slen);
+                            cur += slen;
+                            vp += slen;
+                        }
+                    }
+                }
+            }
+        } else if (pg->encoding == 8 || pg->encoding == 2) {
+            if (non_null == 0) {
+                for (int32_t i = 0; i < pg->num_values; i++) {
+                    if (is_large) off64[row + i] = (int64_t)cur;
+                    else off32[row + i] = (int32_t)cur;
+                }
+            } else {
+                const PqDict *dict = &t->dicts[pg->rg_idx];
+                if (!dict->entries || dict->count <= 0 || val_ptr >= val_end) { out->err = 1; goto cleanup; }
+                int bw = (int)(*val_ptr++);
+                if ((size_t)non_null > dict_idxs_cap) {
+                    free(dict_idxs);
+                    dict_idxs = (uint32_t *)malloc((size_t)non_null * sizeof(uint32_t));
+                    if (!dict_idxs) { out->err = 1; goto cleanup; }
+                    dict_idxs_cap = (size_t)non_null;
+                }
+                if (decode_rle_u32(val_ptr, (size_t)(val_end - val_ptr), non_null, bw, dict_idxs) != 0) {
+                    out->err = 1;
+                    goto cleanup;
+                }
+                uint32_t dcnt = (uint32_t)dict->count;
+                const PqDictEntry *ents = dict->entries;
+                size_t need = 0;
+                for (int32_t i = 0; i < non_null; i++) {
+                    if (dict_idxs[i] >= dcnt) { out->err = 1; goto cleanup; }
+                    need += ents[dict_idxs[i]].len;
+                }
+                if (ensure_data_cap(&data, &data_cap, cur + need) != 0) { out->err = 1; goto cleanup; }
+                int32_t di = 0;
+                if (all_valid) {
+                    for (int32_t i = 0; i < pg->num_values; i++) {
+                        if (is_large) off64[row + i] = (int64_t)cur;
+                        else off32[row + i] = (int32_t)cur;
+                        PqDictEntry de = ents[dict_idxs[i]];
+                        if (de.len) {
+                            memcpy(data + cur, de.ptr, de.len);
+                            cur += de.len;
+                        }
+                    }
+                } else {
+                    for (int32_t i = 0; i < pg->num_values; i++) {
+                        if (is_large) off64[row + i] = (int64_t)cur;
+                        else off32[row + i] = (int32_t)cur;
+                        if (valid_buf[i]) {
+                            PqDictEntry de = ents[dict_idxs[di++]];
+                            if (de.len) {
+                                memcpy(data + cur, de.ptr, de.len);
+                                cur += de.len;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            out->err = 1;
+            goto cleanup;
+        }
+
+        if (!is_large && cur > 0x7FFFFFFFu) {
+            out->err = 1;
+            goto cleanup;
+        }
+        row += pg->num_values;
+    }
+
+    if (is_large) off64[total_rows] = (int64_t)cur;
+    else off32[total_rows] = (int32_t)cur;
+
+    out->data = data;
+    out->offsets = offsets;
+    out->null_bm = null_bm;
+    out->n_rows = total_rows;
+    out->n_bytes = (int64_t)cur;
+    out->n_nulls = n_nulls;
+    data = NULL;
+    offsets = NULL;
+    null_bm = NULL;
+
+cleanup:
+    free(scratch);
+    free(valid_buf);
+    free(dict_idxs);
+    free(data);
+    free(offsets);
+    free(null_bm);
+    return NULL;
+}
+
+void pq_free_buffer(void *p) {
+    free(p);
+}
+
+int pq_read_string_chunks(
+    const char *path,
+    int n_row_groups,
+    const int64_t *rg_starts,
+    const int64_t *rg_nvals,
+    const int32_t *rg_comp,
+    int max_def_level,
+    int force_large,
+    int n_threads,
+    int max_chunks,
+    int *out_n_chunks,
+    int *out_is_large,
+    void **out_data_arr,
+    void **out_offsets_arr,
+    void **out_null_bm_arr,
+    int64_t *out_rows_arr,
+    int64_t *out_bytes_arr,
+    int64_t *out_nulls_arr
+) {
+    *out_n_chunks = 0;
+    *out_is_large = force_large ? 1 : 0;
+    if (n_row_groups <= 0 || max_chunks <= 0 || (max_def_level != 0 && max_def_level != 1)) return -1;
+
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 12) { close(fd); return -1; }
+    size_t fsize = (size_t)st.st_size;
+    const uint8_t *file_buf = (const uint8_t *)mmap(NULL, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (file_buf == MAP_FAILED) return -1;
+
+    const uint8_t *file_end = file_buf + fsize;
+    PqDict *dicts = (PqDict *)calloc((size_t)n_row_groups, sizeof(PqDict));
+    int page_cap = 256, n_pages = 0;
+    PqPageDesc *pages = (PqPageDesc *)malloc((size_t)page_cap * sizeof(PqPageDesc));
+    if (!dicts || !pages) goto fail;
+
+    int64_t total_uncomp = 0;
+    for (int r = 0; r < n_row_groups; r++) {
+        if (rg_starts[r] < 0 || (size_t)rg_starts[r] >= fsize || rg_nvals[r] < 0) goto fail;
+        const uint8_t *p = file_buf + rg_starts[r];
+        int64_t seen = 0, target = rg_nvals[r];
+        while (seen < target) {
+            PqPageHeader ph;
+            if (parse_page_header(&p, file_end, &ph) != 0) goto fail;
+            if (ph.comp_size < 0 || ph.uncomp_size < 0 || (size_t)ph.comp_size > (size_t)(file_end - p)) goto fail;
+            const uint8_t *payload = p;
+            p += ph.comp_size;
+
+            if (ph.page_type == 1) {
+                continue;
+            } else if (ph.page_type == 2) {
+                if (dicts[r].entries != NULL || (ph.encoding != 0 && ph.encoding != 2) || ph.num_values < 0) goto fail;
+                const uint8_t *dbuf = NULL;
+                if (rg_comp[r] == 1) {
+                    dicts[r].raw_buf = (uint8_t *)malloc((size_t)ph.uncomp_size + 32u);
+                    if (!dicts[r].raw_buf) goto fail;
+                    if (snappy_decompress_fast(payload, (size_t)ph.comp_size, dicts[r].raw_buf, (size_t)ph.uncomp_size) != 0) {
+                        goto fail;
+                    }
+                    dbuf = dicts[r].raw_buf;
+                } else if (rg_comp[r] == 0) {
+                    if (ph.comp_size != ph.uncomp_size) goto fail;
+                    dbuf = payload;
+                } else {
+                    goto fail;
+                }
+                PqDictEntry *ents = (PqDictEntry *)malloc((ph.num_values > 0 ? (size_t)ph.num_values : 1u) * sizeof(PqDictEntry));
+                if (!ents) goto fail;
+                const uint8_t *dp = dbuf, *dend = dbuf + ph.uncomp_size;
+                for (int32_t i = 0; i < ph.num_values; i++) {
+                    if ((size_t)(dend - dp) < 4u) { free(ents); goto fail; }
+                    uint32_t slen = pq_read_le32(dp);
+                    dp += 4;
+                    if ((size_t)slen > (size_t)(dend - dp)) { free(ents); goto fail; }
+                    ents[i].ptr = dp;
+                    ents[i].len = slen;
+                    dp += slen;
+                }
+                dicts[r].entries = ents;
+                dicts[r].count = ph.num_values;
+            } else if (ph.page_type == 0 || ph.page_type == 3) {
+                if (ph.num_values < 0 || (ph.encoding != 0 && ph.encoding != 2 && ph.encoding != 8)) goto fail;
+                if (n_pages == page_cap) {
+                    page_cap *= 2;
+                    PqPageDesc *np = (PqPageDesc *)realloc(pages, (size_t)page_cap * sizeof(PqPageDesc));
+                    if (!np) goto fail;
+                    pages = np;
+                }
+                PqPageDesc *pg = &pages[n_pages++];
+                pg->rg_idx = r;
+                pg->page_type = ph.page_type;
+                pg->payload = payload;
+                pg->comp_size = ph.comp_size;
+                pg->uncomp_size = ph.uncomp_size;
+                pg->num_values = ph.num_values;
+                pg->encoding = ph.encoding;
+                pg->def_encoding = ph.def_encoding;
+                pg->def_len_v2 = ph.def_len_v2;
+                pg->rep_len_v2 = ph.rep_len_v2;
+                pg->is_compressed_v2 = ph.is_compressed_v2;
+                seen += ph.num_values;
+                total_uncomp += ph.uncomp_size;
+            } else {
+                goto fail;
+            }
+        }
+        if (seen != target) goto fail;
+    }
+
+    if (n_pages == 0) goto fail;
+
+    int T = n_threads < 1 ? 1 : (n_threads > 64 ? 64 : n_threads);
+    if (T > max_chunks) T = max_chunks;
+    if (T > n_pages) T = n_pages;
+
+    int is_large = force_large ? 1 : 0;
+    PqChunkTask tasks[64];
+    PqChunkOut outs[64];
+    pthread_t pths[64];
+    int n_active = 0;
+
+    int p_cur = 0;
+    int64_t rem_bytes = total_uncomp;
+    for (int t = 0; t < T && p_cur < n_pages; t++) {
+        int rem_threads = T - t;
+        int p_start = p_cur;
+        int p_end;
+        if (rem_threads == 1) {
+            p_end = n_pages;
+        } else {
+            int64_t target = rem_bytes / rem_threads;
+            int64_t acc = 0;
+            int max_end = n_pages - (rem_threads - 1);
+            p_end = p_start;
+            while (p_end < max_end) {
+                acc += pages[p_end].uncomp_size;
+                p_end++;
+                if (acc >= target) break;
+            }
+            rem_bytes -= acc;
+        }
+        tasks[n_active].pages = pages;
+        tasks[n_active].p_start = p_start;
+        tasks[n_active].p_end = p_end;
+        tasks[n_active].dicts = dicts;
+        tasks[n_active].rg_comp = rg_comp;
+        tasks[n_active].max_def_level = max_def_level;
+        tasks[n_active].out_is_large = is_large;
+        tasks[n_active].out = &outs[n_active];
+        n_active++;
+        p_cur = p_end;
+    }
+
+    for (int t = 1; t < n_active; t++) pthread_create(&pths[t], NULL, pq_chunk_worker, &tasks[t]);
+    pq_chunk_worker(&tasks[0]);
+    for (int t = 1; t < n_active; t++) pthread_join(pths[t], NULL);
+
+    int any_err = 0;
+    for (int t = 0; t < n_active; t++) {
+        if (outs[t].err) any_err = 1;
+    }
+    free(pages);
+    for (int r = 0; r < n_row_groups; r++) {
+        free(dicts[r].raw_buf);
+        free(dicts[r].entries);
+    }
+    free(dicts);
+    munmap((void *)file_buf, fsize);
+
+    if (any_err) {
+        for (int t = 0; t < n_active; t++) {
+            free(outs[t].data);
+            free(outs[t].offsets);
+            free(outs[t].null_bm);
+        }
+        return -1;
+    }
+
+    *out_n_chunks = n_active;
+    *out_is_large = is_large;
+    for (int t = 0; t < n_active; t++) {
+        out_data_arr[t] = outs[t].data;
+        out_offsets_arr[t] = outs[t].offsets;
+        out_null_bm_arr[t] = outs[t].null_bm;
+        out_rows_arr[t] = outs[t].n_rows;
+        out_bytes_arr[t] = outs[t].n_bytes;
+        out_nulls_arr[t] = outs[t].n_nulls;
+    }
+    return 0;
+
+fail:
+    free(pages);
+    if (dicts) {
+        for (int r = 0; r < n_row_groups; r++) {
+            free(dicts[r].raw_buf);
+            free(dicts[r].entries);
+        }
+        free(dicts);
+    }
+    munmap((void *)file_buf, fsize);
+    return -1;
+}
+"""
+
+_COMPRESSION_CODES = {"UNCOMPRESSED": 0, "SNAPPY": 1}
+_MAX_CHUNKS = 64
+
+_pq_lib_lock = threading.Lock()
+_pq_lib: ctypes.CDLL | None = None
+_pq_lib_attempted = False
+
+
+def _configure_parquet_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
+    lib.pq_free_buffer.argtypes = [ctypes.c_void_p]
+    lib.pq_free_buffer.restype = None
+    lib.pq_read_string_chunks.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int64),
+    ]
+    lib.pq_read_string_chunks.restype = ctypes.c_int
+    return lib
+
+
+def bind_parquet_lib(lib: ctypes.CDLL | None) -> None:
+    """Attach an already-compiled shared library carrying the ``pq_*`` entrypoints."""
+    global _pq_lib, _pq_lib_attempted
+    if lib is None:
+        return
+    with _pq_lib_lock:
+        _pq_lib = _configure_parquet_lib(lib)
+        _pq_lib_attempted = True
+
+
+def _get_parquet_lib() -> ctypes.CDLL | None:
+    global _pq_lib, _pq_lib_attempted
+    if _pq_lib_attempted:
+        return _pq_lib
+    with _pq_lib_lock:
+        if _pq_lib_attempted:
+            return _pq_lib
+        lib = compile_c_shared_lib({"parquet.c": PARQUET_C_SOURCE}, prefix="halo-pq-")
+        if lib is not None:
+            _configure_parquet_lib(lib)
+        _pq_lib = lib
+        _pq_lib_attempted = True
+        return _pq_lib
+
+
+def read_parquet_string_column(path: str, column: str, num_proc: int | None = None) -> pa.Table | None:
+    """Read one top-level string column of a local Parquet file across ``num_proc`` C11 threads, or None to fall back."""
+    lib = _get_parquet_lib()
+    if lib is None or not os.path.isfile(path):
+        return None
+    try:
+        pf = pq.ParquetFile(path)
+    except OSError:
+        return None
+    meta = pf.metadata
+    if meta is None or meta.num_rows == 0 or meta.num_row_groups == 0:
+        return None
+    arrow_schema = pf.schema_arrow
+    col_idx = arrow_schema.get_field_index(column)
+    if col_idx < 0:
+        return None
+    field = arrow_schema.field(col_idx)
+    is_arrow_large = pa.types.is_large_string(field.type)
+    if not (pa.types.is_string(field.type) or is_arrow_large):
+        return None
+
+    pq_schema = pf.schema
+    leaf_idx = -1
+    for i in range(len(pq_schema)):
+        if pq_schema.column(i).path == column:
+            leaf_idx = i
+            break
+    if leaf_idx < 0:
+        return None
+    col_desc = pq_schema.column(leaf_idx)
+    if col_desc.physical_type != "BYTE_ARRAY" or col_desc.max_repetition_level != 0:
+        return None
+    max_def = col_desc.max_definition_level
+    if max_def not in (0, 1):
+        return None
+
+    n_rg = meta.num_row_groups
+    rg_starts = (ctypes.c_int64 * n_rg)()
+    rg_nvals = (ctypes.c_int64 * n_rg)()
+    rg_comp = (ctypes.c_int32 * n_rg)()
+    for rg in range(n_rg):
+        cc = meta.row_group(rg).column(leaf_idx)
+        comp_code = _COMPRESSION_CODES.get(cc.compression)
+        if comp_code is None:
+            return None
+        data_off = cc.data_page_offset
+        dict_off = cc.dictionary_page_offset if cc.has_dictionary_page else None
+        start = dict_off if (dict_off is not None and dict_off < data_off) else data_off
+        rg_starts[rg] = start
+        rg_nvals[rg] = cc.num_values
+        rg_comp[rg] = comp_code
+
+    threads = num_proc if (num_proc is not None and num_proc >= 1) else max(1, min(available_cpu_count(), _MAX_CHUNKS))
+    n_chunks = ctypes.c_int()
+    out_is_large = ctypes.c_int()
+    data_arr = (ctypes.c_void_p * _MAX_CHUNKS)()
+    off_arr = (ctypes.c_void_p * _MAX_CHUNKS)()
+    null_arr = (ctypes.c_void_p * _MAX_CHUNKS)()
+    rows_arr = (ctypes.c_int64 * _MAX_CHUNKS)()
+    bytes_arr = (ctypes.c_int64 * _MAX_CHUNKS)()
+    nulls_arr = (ctypes.c_int64 * _MAX_CHUNKS)()
+
+    rc = lib.pq_read_string_chunks(
+        os.fsencode(path),
+        n_rg,
+        rg_starts,
+        rg_nvals,
+        rg_comp,
+        max_def,
+        1 if is_arrow_large else 0,
+        threads,
+        _MAX_CHUNKS,
+        ctypes.byref(n_chunks),
+        ctypes.byref(out_is_large),
+        data_arr,
+        off_arr,
+        null_arr,
+        rows_arr,
+        bytes_arr,
+        nulls_arr,
+    )
+    if rc != 0 or n_chunks.value <= 0:
+        return None
+
+    large = bool(out_is_large.value)
+    arr_type = pa.large_string() if large else pa.string()
+    free_fn = lib.pq_free_buffer
+    chunks = []
+    for i in range(n_chunks.value):
+        n_rows = int(rows_arr[i])
+        n_bytes = int(bytes_arr[i])
+        n_nulls = int(nulls_arr[i])
+        off_buf = wrap_foreign_buffer(off_arr[i], (n_rows + 1) * (8 if large else 4), free_fn)
+        data_buf = wrap_foreign_buffer(data_arr[i], n_bytes, free_fn)
+        null_buf = wrap_foreign_buffer(null_arr[i], (n_rows + 7) // 8, free_fn) if null_arr[i] else None
+        chunks.append(pa.Array.from_buffers(arr_type, n_rows, [null_buf, off_buf, data_buf], null_count=n_nulls))
+
+    out_field = pa.field(column, arr_type, nullable=field.nullable, metadata=field.metadata)
+    return pa.Table.from_arrays([pa.chunked_array(chunks, type=arr_type)], schema=pa.schema([out_field]))

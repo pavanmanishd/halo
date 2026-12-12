@@ -21,7 +21,13 @@ from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTok
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
-from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
+from halo.data.pipeline.coordinated_map import (
+    dataset_num_proc_override,
+    ensure_cache_dir,
+    resolve_map_num_proc,
+    scratch_dataset_maps,
+)
+from halo.data.preprocessed.fast_text_tokenizer import try_load_fast_text_tokenizer
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
@@ -95,10 +101,10 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     """The tokenizer of one load and one override set, kept for the process: loading the same one twice pays for the
-    file twice, and each override mutates the instance, so a different set loads its own. A text bake's Rust encoder
-    starts loading here too, so the input load and the bake's own start overlap it, and so does a local parquet input's
-    read, which this load starts over the columns the bake consumes."""
+    file twice, and each override mutates the instance, so a different set loads its own. A text bake's native encoder
+    and a local parquet input's read both start here so they overlap on separate cores."""
     global _loaded_tokenizer
+    is_text_bake = config.mode == "text" and not config.is_vlm
     key = (
         config.model_name_or_path,
         config.trust_remote_code,
@@ -106,18 +112,36 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
         config.eos_token,
         config.bos_token,
         config.chat_template,
+        is_text_bake,
+        config.tokenizer_backend,
     )
     if _loaded_tokenizer is None or _loaded_tokenizer[0] != key:
         logger.info(f"Loading tokenizer from {config.model_name_or_path}")
-        start_sample_read([config.text_field] if config.mode == "text" and not config.is_vlm else None)
-        tokenizer = AutoTokenizer.from_pretrained(
-            config.model_name_or_path,
-            trust_remote_code=config.trust_remote_code,
-            **added_tokens_kwargs(config.model_name_or_path),
-        )
-        apply_tokenizer_overrides(tokenizer, config)
-        if config.mode == "text" and not config.is_vlm:
-            text_tokenizer_builder(tokenizer)
+        num_proc = resolve_map_num_proc(config.num_proc)
+        start_sample_read([config.text_field] if is_text_bake else None, num_proc=num_proc)
+        tokenizer = None
+        if is_text_bake and config.tokenizer_backend == "hf":
+            tokenizer = try_load_fast_text_tokenizer(
+                config.model_name_or_path,
+                trust_remote_code=config.trust_remote_code,
+                pad_token=config.pad_token,
+                eos_token=config.eos_token,
+                bos_token=config.bos_token,
+                chat_template=config.chat_template,
+                tokenizer_backend=config.tokenizer_backend,
+                num_proc=num_proc,
+            )
+        if tokenizer is not None:
+            apply_tokenizer_overrides(tokenizer, config)
+        else:
+            tokenizer = AutoTokenizer.from_pretrained(
+                config.model_name_or_path,
+                trust_remote_code=config.trust_remote_code,
+                **added_tokens_kwargs(config.model_name_or_path),
+            )
+            apply_tokenizer_overrides(tokenizer, config)
+            if is_text_bake:
+                text_tokenizer_builder(tokenizer)
         _loaded_tokenizer = (key, tokenizer)
 
     tokenizer = _loaded_tokenizer[1]
@@ -191,9 +215,15 @@ def require_declared_columns(dataset: DatasetDict, config: PreprocessingConfig, 
 
 
 def load_bake_inputs(args: PrepareDatasetArguments, config: PreprocessingConfig) -> tuple[Any, DatasetDict]:
-    """The tokenizer, or a VLM's processor, and the input dataset, each read on its own thread. Neither load needs the
-    other or more than one CPU, so reading them together costs the bake the longer one instead of their sum; a load that
-    fails is re-raised here, after both threads have finished."""
+    """The tokenizer, or a VLM's processor, and the input dataset, each read on its own thread. Starting any armed
+    local parquet prefetch before launching the pool prevents the dataset thread from racing ``load_tokenizer`` and
+    reading the file twice; a load that fails is re-raised here, after both threads have finished."""
+    is_text_bake = getattr(config, "mode", None) == "text" and not config.is_vlm
+    text_field = getattr(config, "text_field", None)
+    start_sample_read(
+        [text_field] if is_text_bake and text_field else None,
+        num_proc=resolve_map_num_proc(getattr(config, "num_proc", None)),
+    )
     tokenizer_loader = load_vlm_processor if config.is_vlm else load_tokenizer
     with ThreadPoolExecutor(max_workers=2) as pool:
         tokenizer_future = pool.submit(tokenizer_loader, config)

@@ -41,6 +41,7 @@ from halo.data.pipeline.map_column_types import (
     has_json_leaves,
     merge_retyped_columns,
 )
+from halo.data.pipeline.native_pack import pack_arrow_bfd
 from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_example, report_rejected_rows
 from halo.data.sources.dataset_cache import publish_cached_download
 from halo.env import env_int
@@ -120,6 +121,11 @@ def _maps_in_workers(num_proc: int | None) -> bool:
 
 def datasets_cache_dir() -> str:
     return os.environ.get("HF_DATASETS_CACHE") or str(datasets.config.HF_DATASETS_CACHE)
+
+
+def is_scratch_map_mode() -> bool:
+    """Whether the caller is inside :func:`scratch_dataset_maps` (single-process offline bake with no shared cache)."""
+    return _scratch_cache_dir is not None
 
 
 def cache_dir_path() -> str:
@@ -672,7 +678,34 @@ def coordinated_pack(
             if sink is not None:
                 sink.close()
 
-    packed = run_coordinated_spans(dataset, spans, operation_name, num_proc, cache_file_name, write, check=check)
+    if is_scratch_map_mode():
+
+        def pack_in_memory() -> Dataset:
+            check()
+            arrow_table = (
+                documents.data.table
+                if documents._indices is None and isinstance(getattr(documents.data, "table", None), pa.Table)
+                else rows[:]
+            )
+            packed_table = pack_arrow_bfd(
+                arrow_table,
+                seq_length,
+                strategy=strategy,
+                batch_rows=_PACK_BATCH_ROWS,
+                num_proc=num_proc,
+            )
+            if packed_table is None:
+                tables = [
+                    packer(rows[unit * _PACK_BATCH_ROWS : (unit + 1) * _PACK_BATCH_ROWS], seq_length)
+                    for unit in range(unit_count)
+                ]
+                packed_table = pa.concat_tables(tables) if len(tables) > 1 else tables[0]
+            return Dataset(packed_table)
+
+        packed = run_load_rank_first(pack_in_memory, operation_name)
+        stamp_cache_key(packed, cache_file_name)
+    else:
+        packed = run_coordinated_spans(dataset, spans, operation_name, num_proc, cache_file_name, write, check=check)
     # TRL's own restore: the input's format, its format columns joined by the ones the packer added.
     source_format = documents.format
     added = [name for name in packed.column_names if name not in documents.column_names]

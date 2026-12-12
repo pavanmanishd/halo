@@ -19,17 +19,23 @@ row into `HF_DATASETS_CACHE` first; the file's size and mtime key the fingerprin
 same path re-keys them. The tokenizer is loaded once per process, so a bake that loads it again reuses that instance.
 
 A lone local parquet input is also read on a thread the tokenizer load starts (`halo/data/sources/sample_prefetch.py`),
-over the one column a text bake tokenizes: the two loads need neither each other nor more than one CPU, so the bake
-waits for the longer one instead of their sum. The read is armed when the tool's arguments are parsed, so it starts
-inside whatever loads first, and the input load adopts the table when the file's size and mtime still match. Any other
-input source, and a bake that renders conversations, reads every column through its own loader.
+over the one column a text bake tokenizes: the two loads overlap so the bake waits for the longer one instead of their
+sum. For single string columns of `>= 64 KiB` using Snappy or uncompressed `PLAIN`/`RLE_DICTIONARY` pages, the reader
+decodes pages in parallel across POSIX threads straight into zero-copy PyArrow `StringArray`/`LargeStringArray` chunks
+(`halo/data/pipeline/native_parquet.py`), falling back to `pyarrow.parquet.read_table` on any other codec, encoding, or
+schema. The read is armed when the tool's arguments are parsed, so it starts inside whatever loads first, and the input
+load adopts the table when the file's size and mtime still match. Any other input source, and a bake that renders
+conversations, reads every column through its own loader.
 
-A local tokenizer directory whose `tokenizer_config.json` omits `added_tokens_decoder` — Mistral Small 4's lists its
-1,000 specials in `extra_special_tokens` and no table — is loaded with that table handed to `AutoTokenizer`
-(`halo/model_loading/tokenizer_added_tokens.py`), read from a prefix of `tokenizer.json`. transformers otherwise rebuilds
-it by parsing the whole file in Python, which a 17 MB `tokenizer.json` pays twice over the Rust parse. The table is the
-file's own entries, so the tokenizer keeps the ids, the specials and the serialized backend. Any other release,
-directory, or file layout takes today's call.
+For a `--mode text` bake against a local directory holding `tokenizer.json` and `tokenizer_config.json` with a
+supported BPE pipeline (Tekken, o200k, Qwen/cl100k with NFC, or space-replaced SentencePiece BPE with byte fallback),
+`load_tokenizer` constructs `FastTextTokenizerProxy` (`halo/data/preprocessed/fast_text_tokenizer.py`) instead of
+blocking on `AutoTokenizer.from_pretrained`: a parallel C11 parser (`halo/data/pipeline/native_bpe.py`, compiled once
+together with the packer and parquet decoder via `halo/data/pipeline/native_compile.py`) loads `vocab`, `merges`, and
+added tokens directly from the `mmap`'d file, and lazily materializes `AutoTokenizer` only when a caller reads an
+HF-only attribute such as `backend_tokenizer`. Any other directory, slow tokenizer, `auto_map`, or unsupported pipeline
+falls back directly to `AutoTokenizer`, still passing the `added_tokens_decoder` table extracted by
+`halo/model_loading/tokenizer_added_tokens.py` when `tokenizer_config.json` omits it.
 
 > [!WARNING]
 > **`--max_length` must equal the training config's `max_length` exactly**
@@ -121,8 +127,15 @@ that holds or strips whitespace, or a failed probe keeps the plain call. GPT-OSS
 Nemotron 3.5, Qwen3 and Gemma 4 all take the dictionary.
 
 Packed text rows carry `input_ids` and `seq_lengths` alone: no
-`attention_mask` is built for a column the packing step would remove. The worker drops each rejected document from
-its span's file, so no filter pass reads the ids; the parent logs the count and raises if every row was dropped.
+`attention_mask` is built for a column the packing step would remove. Inside single-process offline bakes
+(`scratch_dataset_maps`), supported BPE tokenizers bypass process forks and scratch span files:
+`halo/data/pipeline/native_bpe.py` encodes multi-chunk PyArrow UTF-8 buffers across POSIX threads straight into
+zero-copy `list<int32>` Arrow chunks, `halo/data/pipeline/native_pack.py` runs best-fit-decreasing (`bfd` and
+`bfd_split`) across per-1000-row units in parallel directly over those chunks, and unsharded plain Arrow artifacts write
+their single `.arrow` stream directly via `pyarrow.ipc.new_stream` (`halo/data/preprocessed/preparation.py`) in
+`datasets`'s exact on-disk layout. Outside scratch mode (shared multi-rank caches) or on unsupported pipelines, the
+worker drops each rejected document from its span's file, so no filter pass reads the ids; the parent logs the count and
+raises if every row was dropped.
 
 If dropping empties a split the script raises and names the usual cause: a wrong
 `--conversation_field`, or an `--assistant_message_template` that does not match the rendered
