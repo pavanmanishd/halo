@@ -60,6 +60,7 @@ from halo.models.gradient_checkpointing_plan import (
 from halo.models.introspection.context_window import is_bounded_length
 from halo.models.introspection.module_tree import hidden_state_backbone
 from halo.models.moe.balancing import iter_balancing_routers
+from halo.models.segment_markers import segment_markers_for
 from halo.runtime.collectives import all_gather_cat, barrier
 from halo.runtime.ranks import get_global_world_size, is_global_main_process
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns, uses_evaluation
@@ -74,6 +75,7 @@ from halo.trainers.grpo.objective.offline_loss import (
     offline_loss,
     offline_loss_normalizer,
     offline_token_objective,
+    resolve_loss_divisor,
 )
 from halo.trainers.grpo.offline.checkpoint_plan import (
     OPTIMIZER_STATE_BYTES_PER_PARAMETER,
@@ -93,6 +95,15 @@ from halo.trainers.grpo.offline.offline_rules import (
     require_tokenizer,
     resolve_pp_max_length,
 )
+from halo.trainers.grpo.offline.packed_graphs import (
+    PACKED_DIRECT_HEAD_MAX_BYTES,
+    PackedStepGraphs,
+    PackedStepInputs,
+    packed_buckets,
+    packed_step_direct_head_enabled,
+    resolve_packed_step_graphs,
+    split_micro_batch_layouts,
+)
 from halo.trainers.grpo.offline.packed_rows import resolve_packed_train_rows
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
@@ -109,6 +120,29 @@ from halo.trainers.grpo.offline.row_graphs import (
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
+
+
+def _record_sign_totals(
+    metrics: WorldMetrics,
+    sign_metric_keys: dict[str, tuple[str, ...]],
+    keys: tuple[str, ...],
+    totals: torch.Tensor,
+    advantages: torch.Tensor,
+    rows: torch.Tensor | None = None,
+) -> None:
+    counts = totals[0].clamp(min=1)
+    positive = advantages.detach() >= 0
+    signs = (
+        {"positive": positive, "negative": ~positive}
+        if rows is None
+        else {"positive": rows & positive, "negative": rows & ~positive}
+    )
+    per_key = totals[1:] / counts
+    for sign, sign_mask in signs.items():
+        recorded = [index for index, key in enumerate(keys) if sign in sign_metric_keys[key]]
+        if recorded:
+            values = per_key if len(recorded) == len(keys) else per_key[recorded]
+            metrics.moments_many([f"{sign}/{keys[index]}" for index in recorded], values, sign_mask)
 
 
 class OfflineGRPOTrainer(
@@ -321,6 +355,7 @@ class OfflineGRPOTrainer(
         self._configure_distributed_modes()
         self._configure_packed_train_rows()
         self._configure_row_step_graphs(train_dataset)
+        self._configure_packed_step_graphs(train_dataset)
         self._reject_unreproducible_chunked_head()
         self._verify_full_logits_fit(self._loss_logits_width())
         if self._packs_microbatches:
@@ -379,13 +414,45 @@ class OfflineGRPOTrainer(
             else:
                 if hidden_state_backbone(unwrapped) is not None:
                     row_shapes = dataset_row_shapes(train_dataset)
-        self._row_step_graphs = RowStepGraphs(
+        self._captured_step_graphs = RowStepGraphs(
             dataset_row_lengths(train_dataset),
             self.padding_value,
             self._live_min_log_prob is not None,
             flash=is_flash_attn_implementation(effective_attn_implementation(unwrapped.config)),
             row_shapes=row_shapes,
         )
+        self._captured_step = self._row_step
+
+    def _configure_packed_step_graphs(self, train_dataset) -> None:
+        """Replay each packed multi-row training step from a CUDA graph captured at the first step, when possible."""
+        if not self._packs_microbatches:
+            return
+        refusal = resolve_packed_step_graphs(self.args, self.model, self.beta, self._packs_microbatches)
+        if refusal is None and not isinstance(train_dataset, datasets.Dataset):
+            refusal = "the training split is not a map-style datasets.Dataset"
+        if refusal is not None:
+            if is_global_main_process():
+                logger.info(f"Keeping the eager packed training step: {refusal}")
+            return
+        model = self.accelerator.unwrap_model(self.model)
+        layouts = split_micro_batch_layouts(
+            self.args, self._cached_train_group_ids, train_dataset, self.args.per_device_train_batch_size
+        )
+        if not layouts:
+            if is_global_main_process():
+                logger.info(
+                    "Keeping the eager packed training step: the training split holds no full training micro-batch"
+                )
+            return
+        self._captured_step_graphs = PackedStepGraphs(
+            packed_buckets(layouts),
+            self.padding_value,
+            self.args.per_device_train_batch_size,
+            self._live_min_log_prob is not None,
+            segment_index=segment_markers_for(model.config).seq_idx,
+            loss_type=self.loss_type,
+        )
+        self._captured_step = self._packed_step
 
     def _plan_offline_checkpointing(self, train_dataset) -> None:
         """Leave only the decoder layers the device cannot afford plain, from the split's worst micro-batch: the
@@ -419,6 +486,8 @@ class OfflineGRPOTrainer(
             ROW_LENGTH_BUCKET if self._row_step_graphs is not None else None,
             padded=not self._packs_microbatches,
         )
+        if isinstance(self._captured_step_graphs, PackedStepGraphs):
+            worst_tokens = max(worst_tokens, max(bucket.tokens for bucket in self._captured_step_graphs.buckets))
         trainable = [parameter for parameter in self.model.parameters() if parameter.requires_grad]
         static_bytes = torch.cuda.memory_allocated() + sum(
             parameter.numel() * (parameter.element_size() + OPTIMIZER_STATE_BYTES_PER_PARAMETER)
@@ -517,6 +586,47 @@ class OfflineGRPOTrainer(
                 inputs.advantages,
                 inputs.group_sizes,
                 None,
+                inputs.normalizer,
+                inputs.min_log_prob,
+            )
+        self.accelerator.backward(loss)
+        return loss.detach(), {key: value.detach() for key, value in sample_values.items()}
+
+    def _flat_policy_loss(
+        self,
+        logps: torch.Tensor,
+        token_advantages: torch.Tensor,
+        token_weights: torch.Tensor,
+        normalizer: torch.Tensor,
+        min_log_prob: float | torch.Tensor | None,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Offline policy loss over flat packed completion tokens ``[comp_tokens]`` with precomputed per-token
+        weights."""
+        logps_2d = logps.unsqueeze(1)
+        per_token_loss, sample_values = self._token_objective(logps_2d, token_advantages, None, min_log_prob)
+        numerator = (per_token_loss.squeeze(1) * token_weights).sum(dtype=torch.float32)
+        loss = numerator / resolve_loss_divisor(normalizer)
+        return loss, {key: value.squeeze(1) for key, value in sample_values.items()}
+
+    def _packed_step(self, model, inputs: PackedStepInputs) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """The graphed step's forward and backward over a static flat-packed layout: one varlen call over every row's
+        real tokens, scoring only packed completion tokens in the output head."""
+        direct_head = packed_step_direct_head_enabled() and not self._use_chunked_grpo_logprobs
+        with (
+            self.compute_loss_context_manager(),
+            peft_bf16_autocast(self._peft_has_been_casted_to_bf16, self.accelerator.device),
+        ):
+            logps = self._packed_graph_flat_logps(
+                model,
+                inputs.rows,
+                inputs.targets,
+                direct_head=direct_head,
+                direct_head_max_bytes=PACKED_DIRECT_HEAD_MAX_BYTES,
+            )
+            loss, sample_values = self._flat_policy_loss(
+                logps,
+                inputs.token_advantages,
+                inputs.token_weights,
                 inputs.normalizer,
                 inputs.min_log_prob,
             )
@@ -738,20 +848,25 @@ class OfflineGRPOTrainer(
             ]
         )
         totals = cp_sum_rows(totals, self.cp_config if self.parallelism_config.is_cp_mode else None)
-        counts = totals[0].clamp(min=1)
         metrics = self._sign_metrics["train" if self.model.training else "eval"]
-        positive = advantages.detach() >= 0
-        signs = (
-            {"positive": positive, "negative": ~positive}
-            if rows is None
-            else {"positive": rows & positive, "negative": rows & ~positive}
-        )
-        per_key = totals[1:] / counts
-        for sign, sign_mask in signs.items():
-            recorded = [index for index, key in enumerate(keys) if sign in self._SIGN_METRIC_KEYS[key]]
-            if recorded:
-                values = per_key if len(recorded) == len(keys) else per_key[recorded]
-                metrics.moments_many([f"{sign}/{keys[index]}" for index in recorded], values, sign_mask)
+        _record_sign_totals(metrics, self._SIGN_METRIC_KEYS, keys, totals, advantages, rows)
+
+    def _record_flat_sign_metrics(
+        self,
+        sample_values: dict[str, torch.Tensor],
+        advantages: torch.Tensor,
+        mask: torch.Tensor,
+        token_row: torch.Tensor,
+    ) -> None:
+        """Per-row sign metrics reduced from a flat packed completion buffer with one on-device ``index_add_``."""
+        keys = tuple(sample_values)
+        mask_f = mask.to(torch.float32)
+        per_token = torch.stack([sample_values[key].detach().to(torch.float32) * mask_f for key in keys])
+        packed = torch.cat([mask_f.unsqueeze(0), per_token], dim=0)
+        totals = torch.zeros((len(keys) + 1, advantages.size(0)), dtype=torch.float32, device=packed.device)
+        totals.index_add_(1, token_row, packed)
+        metrics = self._sign_metrics["train" if self.model.training else "eval"]
+        _record_sign_totals(metrics, self._SIGN_METRIC_KEYS, keys, totals, advantages)
 
     def _score_reference_batch(self, batch) -> list[torch.Tensor]:
         if self.parallelism_config.is_cp_mode:

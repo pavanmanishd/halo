@@ -1,12 +1,14 @@
-"""Process-wide attention backend fixes (flash varlen seqlens and unpad memo, FA4's varlen softcap refusal,
-wide-head SDPA, Hopper's cuDNN SDPA backward, flex compile) and the FA4 warm-up."""
+"""Process-wide attention backend fixes (flash varlen seqlens, the packed mask's host read and unpad memo, FA4's varlen
+softcap refusal, wide-head SDPA, Hopper's cuDNN SDPA backward, flex compile) and the FA4 warm-up."""
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import inspect
 import logging
 import os
+from collections.abc import Iterator
 
 import torch
 from transformers import PreTrainedModel, masking_utils
@@ -25,6 +27,7 @@ from halo.models.attention.selection import (
     flash_attention_deterministic,
     flash_kernel,
 )
+from halo.models.segment_markers import document_ids
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -72,6 +75,29 @@ def patch_transformers_flash_varlen_int_seqlen() -> None:
 
     wrapped._halo_int_seqlen = True
     flash_utils._process_flash_attention_kwargs = wrapped
+
+
+@contextlib.contextmanager
+def packed_mask_without_host_read() -> Iterator[None]:
+    """Derive a packed row's document indices without transformers' host read of them, which a CUDA graph capture
+    cannot run. The read only decides whether the row holds more than one document, which every packed micro-batch
+    does, so the mask built is the one it guards; the device operations this derivation records replay as they would
+    have run."""
+    if (
+        "find_packed_sequence_indices"
+        not in inspect.unwrap(masking_utils._preprocess_mask_arguments).__code__.co_names
+    ):
+        raise RuntimeError(
+            "transformers' packed mask no longer derives its document indices through the module-level "
+            "find_packed_sequence_indices, so packed_mask_without_host_read cannot reach it; point the read at the "
+            "function _preprocess_mask_arguments calls."
+        )
+    derive = masking_utils.find_packed_sequence_indices
+    masking_utils.find_packed_sequence_indices = document_ids
+    try:
+        yield
+    finally:
+        masking_utils.find_packed_sequence_indices = derive
 
 
 def patch_transformers_flash_unpad_memo() -> None:

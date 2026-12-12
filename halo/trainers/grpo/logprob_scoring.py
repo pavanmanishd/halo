@@ -15,6 +15,7 @@ import torch.nn.functional as F
 from torch import nn
 from trl import GRPOTrainer
 from trl.extras.profiling import profiling_decorator
+from trl.trainer.utils import selective_log_softmax
 
 from halo.distributed.context_parallel.sequence_chunks import cp_shift_against_full_labels
 from halo.distributed.context_parallel.ulysses_model import find_ulysses_model
@@ -413,6 +414,38 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             _completion_window(entropies.split(widths), logits_to_keep) if compute_entropy else None,
         )
 
+    def _packed_graph_flat_logps(
+        self, model, rows, targets, *, direct_head: bool = False, direct_head_max_bytes: int = 0
+    ):
+        """Flat ``[comp_tokens]`` log-probs for a captured packed step, redirected through the model wrapper. Uses
+        direct ``head.project`` + ``selective_log_softmax`` when ``direct_head`` is enabled and the logits plane fits
+        ``direct_head_max_bytes``, else the vocab-chunked head sweep."""
+        unwrapped = self.accelerator.unwrap_model(model)
+        return self._chunked_forward_redirection(
+            model,
+            unwrapped,
+            self._packed_graph_flat_logps_impl,
+            unwrapped,
+            rows,
+            targets,
+            direct_head,
+            direct_head_max_bytes,
+        )
+
+    def _packed_graph_flat_logps_impl(self, unwrapped_model, rows, targets, direct_head, direct_head_max_bytes):
+        if self._armed_completion_term is not None or self._armed_candidate_ids is not None:
+            raise RuntimeError(
+                "Packed micro-batches score no completion term and no candidate ids, which this loss forward needs."
+            )
+        head = self._head_projector(unwrapped_model)
+        hidden = self._packed_hidden_state(unwrapped_model, rows)
+        head_inputs = head.head_inputs(hidden)
+        if direct_head and targets.numel() * head.width * self._full_logits_bytes_per_logit <= direct_head_max_bytes:
+            logits = head.project(*(t.unsqueeze(0) for t in head_inputs))
+            return selective_log_softmax(logits, targets.unsqueeze(0), temperature=self.temperature).squeeze(0)
+        logps, _ = head.logprobs(head_inputs, targets, self.temperature, False)
+        return logps
+
     def _packed_hidden_state(self, unwrapped_model, rows):
         """Hidden states at the rows' scored positions, from one backbone call under one EP capacity scope. A flash
         backend's varlen backward accumulates dq with atomics unless asked for its deterministic mode, so the call takes
@@ -436,7 +469,7 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             **rows.kwargs,
             **flash_kwargs,
         ).last_hidden_state
-        return hidden[0, rows.hidden_index]
+        return hidden[0].index_select(0, rows.hidden_index)
 
     def _row_spans_for(self, attention_mask, logits_to_keep) -> tuple[list[tuple[int, int]], list[int]]:
         """:func:`dense_row_spans` of the whole batch, the spans a caller gave (:meth:`_scoring_with_row_spans`), or the

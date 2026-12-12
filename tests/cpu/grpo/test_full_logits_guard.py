@@ -206,6 +206,7 @@ def _offline_host(*, pp: bool = False, max_completion_length: int | None = 256):
     return types.SimpleNamespace(
         _pp_runner=object() if pp else None,
         max_completion_length=max_completion_length,
+        _packs_microbatches=False,
     )
 
 
