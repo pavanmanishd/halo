@@ -47,6 +47,7 @@ from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, c
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.kernels.fused_decoder import apply_fused_decoder, fused_decoder_enabled
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
+from halo.kernels.lowp.full_fp8_linear import fp8_weight_cache_disabled
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
@@ -544,7 +545,7 @@ class OfflineGRPOTrainer(
         held = None
         logps = None
         try:
-            with peft_bf16_autocast(self._peft_has_been_casted_to_bf16, device):
+            with peft_bf16_autocast(self._peft_has_been_casted_to_bf16, device), fp8_weight_cache_disabled(model):
                 before = torch.cuda.memory_allocated()
                 logps = self._get_per_token_logps(model, input_ids, torch.ones_like(input_ids), width - 1)
                 held = torch.cuda.memory_allocated() - before

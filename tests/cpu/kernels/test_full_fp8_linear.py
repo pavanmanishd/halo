@@ -8,12 +8,16 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from halo.kernels.direct_grad_linear import direct_grad_linear_writes
 from halo.kernels.lowp import full_fp8_linear as fp8_mod
 from halo.kernels.lowp.full_fp8_linear import (
     FULL_FP8_PROJECTIONS,
     FullFP8Linear,
+    FusedFP8MultiLinear,
     apply_full_fp8_linear,
     clear_fp8_weight_caches,
+    fp8_weight_cache_disabled,
+    full_fp8_fast_accum_flags,
     full_fp8_linear,
     rowwise_quant_e4m3,
     transpose_rowwise_quant_e4m3,
@@ -178,6 +182,63 @@ def test_apply_full_fp8_linear_converts_only_eligible_decoder_projections():
     assert type(model.vision.q_proj) is nn.Linear
     # State dict stays identical to plain nn.Linear.
     assert "decoder.layer.q_proj.weight" in model.state_dict()
+
+
+@pytest.mark.parametrize("m", [32, 37], ids=["aligned", "unaligned"])
+def test_fused_fp8_multi_linear_matches_bf16_and_supports_direct_grad_overwrite(m):
+    gen = torch.Generator().manual_seed(29)
+    k = 64
+    sizes = (64, 32, 32)
+    ref_linears = [nn.Linear(k, n, bias=False, dtype=torch.bfloat16) for n in sizes]
+    for lin in ref_linears:
+        with torch.no_grad():
+            lin.weight.copy_((torch.randn(lin.weight.shape, generator=gen) * 0.2).bfloat16())
+
+    fp8_projs = [
+        FullFP8Linear.from_linear(
+            nn.Linear(k, n, bias=False, dtype=torch.bfloat16),
+            min_tokens=16,
+        )
+        for n in sizes
+    ]
+    for fp8_p, ref_p in zip(fp8_projs, ref_linears, strict=True):
+        with torch.no_grad():
+            fp8_p.weight.copy_(ref_p.weight)
+    fused = FusedFP8MultiLinear(fp8_projs)
+
+    x_ref = (torch.randn(1, m, k, generator=gen) * 0.5).bfloat16().requires_grad_(True)
+    x_fp8 = x_ref.detach().clone().requires_grad_(True)
+    ys_ref = [lin(x_ref) for lin in ref_linears]
+    dys = [torch.randn_like(y) for y in ys_ref]
+    sum((y * dy).sum() for y, dy in zip(ys_ref, dys, strict=True)).backward()
+
+    # Bind stale direct grad buffers and verify overwrite + call counts.
+    grad_bufs = {p: torch.full_like(p.weight, 42.0) for p in fp8_projs}
+    counts: dict[nn.Module, int] = {}
+    with direct_grad_linear_writes(grad_bufs, call_counts=counts):
+        ys_fp8 = fused(x_fp8)
+        sum((y * dy).sum() for y, dy in zip(ys_fp8, dys, strict=True)).backward()
+
+    assert counts == dict.fromkeys(fp8_projs, 1)
+    for y_got, y_want in zip(ys_fp8, ys_ref, strict=True):
+        assert _rel_error(y_got, y_want) < 0.05
+    assert _rel_error(x_fp8.grad, x_ref.grad) < 0.06
+    for fp8_p, ref_p in zip(fp8_projs, ref_linears, strict=True):
+        assert _rel_error(grad_bufs[fp8_p], ref_p.weight.grad) < 0.06
+
+
+def test_fp8_weight_cache_disabled_and_fast_accum_env(monkeypatch):
+    lin = FullFP8Linear.from_linear(nn.Linear(64, 48, bias=False, dtype=torch.bfloat16), min_tokens=16)
+    x = torch.randn(1, 32, 64, dtype=torch.bfloat16)
+    with fp8_weight_cache_disabled(lin):
+        _ = lin(x)
+        assert lin.cache._fwd is None
+
+    assert full_fp8_fast_accum_flags() == (True, True, False)
+    monkeypatch.setenv("HALO_FULL_FP8_FAST_ACCUM", "all")
+    assert full_fp8_fast_accum_flags() == (True, True, True)
+    monkeypatch.setenv("HALO_FULL_FP8_FAST_ACCUM", "none")
+    assert full_fp8_fast_accum_flags() == (False, False, False)
 
 
 if __name__ == "__main__":

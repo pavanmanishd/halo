@@ -7,11 +7,13 @@ import sys
 import types
 
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 from torch import Tensor, nn
 
 from halo.env import env_flag
+from halo.kernels.lowp.full_fp8_linear import FullFP8Linear, FusedFP8MultiLinear
 
 _QK_BLOCK_T = 16
 _QK_BWD_MAX_PARTS = 16
@@ -610,6 +612,33 @@ def _fused_final_norm_forward(self, hidden_states: Tensor) -> Tensor:
     return fast_rms_norm(hidden_states, self.weight, _norm_eps(self))
 
 
+def _make_fused_fp8_mlp_forward(silu_mul_fn):
+    def _fused_fp8_mlp_forward(self, x: Tensor) -> Tensor:
+        gate, up = self._halo_fused_gate_up(x)
+        return self.down_proj(silu_mul_fn(gate, up))
+
+    return _fused_fp8_mlp_forward
+
+
+def _wire_fused_fp8_projections(layer: nn.Module) -> None:
+    """Attach horizontal FP8 QKV and Gate+Up callers when sibling projections are bias-free ``FullFP8Linear``s."""
+    attn = getattr(layer, "self_attn", None)
+    if attn is not None and getattr(attn, "_halo_fused_qkv", None) is None:
+        qkv = (getattr(attn, "q_proj", None), getattr(attn, "k_proj", None), getattr(attn, "v_proj", None))
+        if all(isinstance(p, FullFP8Linear) and p.bias is None for p in qkv):
+            attn._halo_fused_qkv = FusedFP8MultiLinear(qkv)
+    mlp = getattr(layer, "mlp", None)
+    if mlp is not None and getattr(mlp, "_halo_fused_gate_up", None) is None:
+        gate_up = (getattr(mlp, "gate_proj", None), getattr(mlp, "up_proj", None))
+        down = getattr(mlp, "down_proj", None)
+        if down is not None and all(isinstance(p, FullFP8Linear) and p.bias is None for p in gate_up):
+            mlp._halo_fused_gate_up = FusedFP8MultiLinear(gate_up)
+            mlp_mod = sys.modules.get(type(mlp).__module__)
+            liger_fn = getattr(mlp_mod, "LigerSiLUMulFunction", None)
+            silu_mul = liger_fn.apply if liger_fn is not None else (lambda g, u: F.silu(g) * u)
+            mlp.forward = types.MethodType(_make_fused_fp8_mlp_forward(silu_mul), mlp)
+
+
 def _is_eligible_qwen3_layer(layer: nn.Module) -> bool:
     attn = getattr(layer, "self_attn", None)
     in_norm = getattr(layer, "input_layernorm", None)
@@ -656,7 +685,10 @@ def apply_fused_decoder(model: nn.Module) -> int:
     attn_fwd = _make_fused_qwen3_attn_forward(all_attn_fns, eager_attn_fn)
     patched = 0
     for layer in layers:
-        if getattr(layer, "_halo_fused_decoder", False) or not _is_eligible_qwen3_layer(layer):
+        if not _is_eligible_qwen3_layer(layer):
+            continue
+        _wire_fused_fp8_projections(layer)
+        if getattr(layer, "_halo_fused_decoder", False):
             continue
         layer.self_attn.forward = types.MethodType(attn_fwd, layer.self_attn)
         layer.forward = types.MethodType(_fused_qwen3_layer_forward, layer)
