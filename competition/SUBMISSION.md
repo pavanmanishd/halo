@@ -65,7 +65,7 @@ for the full 3-repeat interleaved A/B). Run against base `f08583f65e4bb927f0f3d6
 |---|---|
 | Modal | Earlier 16-CPU A/B development iterations on this branch |
 | Hugging Face Jobs (`cpu-xl`) | Final official 3-repeat interleaved A/B measurements (`35.434x`, `36.879x`, `44.468x`) |
-| Lovable | Public submission writeup site |
+| Lovable | Interactive writeup and benchmark showcase (synced GitHub repo: https://github.com/pavanmanishd/halo-writeups) |
 
 ## What it builds on
 
