@@ -58,6 +58,7 @@ from halo.models.gradient_checkpointing_plan import (
     plan_layers,
 )
 from halo.models.introspection.context_window import is_bounded_length
+from halo.models.introspection.module_tree import hidden_state_backbone
 from halo.models.moe.balancing import iter_balancing_routers
 from halo.runtime.collectives import all_gather_cat, barrier
 from halo.runtime.ranks import get_global_world_size, is_global_main_process
@@ -101,7 +102,9 @@ from halo.trainers.grpo.offline.row_graphs import (
     RowStepGraphs,
     RowStepInputs,
     dataset_row_lengths,
+    dataset_row_shapes,
     resolve_row_step_graphs,
+    row_step_completion_head_enabled,
 )
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
@@ -366,12 +369,22 @@ class OfflineGRPOTrainer(
             if is_global_main_process():
                 logger.info(f"Keeping the eager one-row training step: {refusal}")
             return
-        config = self.accelerator.unwrap_model(self.model).config
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        row_shapes = None
+        if row_step_completion_head_enabled():
+            try:
+                self._resolve_output_embedding(unwrapped)
+            except ValueError:
+                row_shapes = None
+            else:
+                if hidden_state_backbone(unwrapped) is not None:
+                    row_shapes = dataset_row_shapes(train_dataset)
         self._row_step_graphs = RowStepGraphs(
             dataset_row_lengths(train_dataset),
             self.padding_value,
             self._live_min_log_prob is not None,
-            flash=is_flash_attn_implementation(effective_attn_implementation(config)),
+            flash=is_flash_attn_implementation(effective_attn_implementation(unwrapped.config)),
+            row_shapes=row_shapes,
         )
 
     def _plan_offline_checkpointing(self, train_dataset) -> None:
@@ -469,6 +482,22 @@ class OfflineGRPOTrainer(
                 torch.cuda.empty_cache()
         return None if held is None else -(-held // (rows * width))
 
+    def _completion_only_row_logps(self, model, inputs: RowStepInputs) -> torch.Tensor:
+        """Score only ``inputs.completion_indices`` through the output embedding and ``selective_log_softmax``,
+        leaving prompt and right-pad tokens out of the vocabulary projection with zero host sync."""
+        unwrapped = self.accelerator.unwrap_model(model)
+        backbone = hidden_state_backbone(unwrapped)
+        hidden = backbone(
+            input_ids=inputs.input_ids,
+            attention_mask=None,
+            use_cache=False,
+            **inputs.varlen_kwargs,
+        ).last_hidden_state
+        comp_hidden = hidden[0].index_select(0, inputs.completion_indices).unsqueeze(0)
+        head = self._head_projector(unwrapped)
+        logits = head.project(*head.head_inputs(comp_hidden))
+        return selective_log_softmax(logits, inputs.completion_targets)
+
     def _row_step(self, model, inputs: RowStepInputs) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """The graphed step's forward and backward over a right-padded row: causal attention keeps every real token's
         score, and the mask leaves the prompt and padding out of the loss."""
@@ -476,9 +505,12 @@ class OfflineGRPOTrainer(
             self.compute_loss_context_manager(),
             peft_bf16_autocast(self._peft_has_been_casted_to_bf16, self.accelerator.device),
         ):
-            logps = self._get_per_token_logps(
-                model, inputs.input_ids, None, inputs.input_ids.size(1) - 1, varlen_kwargs=inputs.varlen_kwargs
-            )
+            if inputs.completion_indices is not None:
+                logps = self._completion_only_row_logps(model, inputs)
+            else:
+                logps = self._get_per_token_logps(
+                    model, inputs.input_ids, None, inputs.input_ids.size(1) - 1, varlen_kwargs=inputs.varlen_kwargs
+                )
             loss, sample_values = self._policy_loss(
                 logps,
                 inputs.loss_mask,

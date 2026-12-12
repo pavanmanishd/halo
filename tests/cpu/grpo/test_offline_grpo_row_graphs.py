@@ -13,16 +13,20 @@ from transformers import modeling_flash_attention_utils as flash_utils
 from halo.data.collators.offline_grpo import OfflineGRPODataCollatorWithPadding
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.model_loading.model_preparation import apply_family_patches
+from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.trainers.grpo.offline import row_graphs
 from halo.trainers.grpo.offline.row_graphs import (
     RowStepGraphMixin,
     RowStepGraphs,
     build_row_inputs,
     dataset_row_lengths,
+    dataset_row_shapes,
     load_row,
     resolve_row_step_config,
     resolve_row_step_graphs,
     row_length_buckets,
+    row_shape_buckets,
+    row_step_completion_head_enabled,
 )
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from halo.trainers.metrics.world_metrics import WorldMetrics
@@ -321,6 +325,117 @@ def test_the_config_alone_names_the_refusals_the_model_load_reads(monkeypatch):
     assert "kl_beta" in resolve_row_step_config(_args(), 0.1, False)
     assert "more than one row" in resolve_row_step_config(_args(per_device_train_batch_size=2), 0.0, False)
     assert "more than one row" in resolve_row_step_config(_args(), 0.0, True)
+
+
+@pytest.mark.parametrize("advantage", [1.0, -1.0], ids=["positive", "negative"])
+@pytest.mark.parametrize("min_log_prob", [None, -4.15], ids=["unclamped", "clamped"])
+def test_completion_only_row_head_matches_eager_and_projects_only_completion_width(
+    monkeypatch, advantage, min_log_prob
+):
+    """The completion-only head gathers only ``completion_width`` hidden states into ``lm_head``, matching the eager
+    step's loss, parameter gradients and completion log-probs while skipping prompt and right-pad projections."""
+    host = _host(min_log_prob)
+    batch = _row(advantage, completion=6)
+    normalizer = torch.tensor(9.0)
+
+    eager = host.compute_loss(host.model, batch, num_items_in_batch=normalizer)
+    eager.backward()
+    eager_grads = _grads(host.model)
+    eager_logps = host._get_per_token_logps(host.model, *host._joined_rows(batch)).detach()
+
+    projected_widths: list[int] = []
+    head_proj = host._head_projector(host.model)
+    orig_project = type(head_proj).project
+
+    def spy_project(self, scaled, *dropped):
+        projected_widths.append(scaled.size(1))
+        return orig_project(self, scaled, *dropped)
+
+    monkeypatch.setattr(type(head_proj), "project", spy_project)
+
+    inputs = build_row_inputs(24, _PAD, batch, normalizer, scheduled=min_log_prob is not None, completion_width=8)
+    load_row(inputs, _PAD, batch, normalizer, min_log_prob)
+    loss, sample_values = host._row_step(host.model, inputs)
+
+    assert projected_widths == [8], f"expected head to project only 8 completion slots, got {projected_widths}"
+    torch.testing.assert_close(loss, eager.detach(), **_TOL)
+    for got, want in zip(_grads(host.model), eager_grads, strict=True):
+        torch.testing.assert_close(got, want, **_TOL)
+    scored = sample_values["logps_unclamped"][inputs.loss_mask.bool()]
+    torch.testing.assert_close(scored, eager_logps.flatten(), **_TOL)
+
+
+def test_completion_only_flash_row_step_reads_no_device_state(flash_model):
+    host = _host(None, model=flash_model)
+    batch = _row(1.0, completion=6)
+    normalizer = torch.tensor(9.0)
+    inputs = build_row_inputs(_BUCKET, _PAD, batch, normalizer, scheduled=False, flash=True, completion_width=8)
+    load_row(inputs, _PAD, batch, normalizer, None)
+    flash_model.zero_grad(set_to_none=True)
+    _, counts = install_reference_flash(attn_implementation=_FLASH)
+    reads = AttentionHostReads()
+    reads.attending(_FLASH)
+    hide_kernels(reads)
+    with reads:
+        loss, _ = host._row_step(flash_model, inputs)
+
+    full_loss, _, _, _ = _flash_row_step(host, flash_model, flash=True)
+    assert reads.reads == []
+    assert counts["_is_packed_sequence"] == 0
+    torch.testing.assert_close(loss, full_loss, **_TOL)
+
+
+def test_row_shape_buckets_and_env_switch(monkeypatch):
+    split = Dataset.from_dict(
+        {"prompt_input_ids": [[1] * 200, [1] * 100, [1] * 50], "completion_input_ids": [[2] * 50, [2] * 300, []]}
+    )
+    shapes = dataset_row_shapes(split)
+    assert shapes == [(51, 1), (250, 50), (400, 300)]
+    assert row_shape_buckets(shapes, length_bucket=128, completion_bucket=256) == [
+        (128, 127),
+        (256, 255),
+        (512, 511),
+    ]
+    assert row_shape_buckets([(700, 200)], length_bucket=128, completion_bucket=256) == [(768, 256)]
+    assert row_step_completion_head_enabled() is True
+    monkeypatch.setenv("HALO_ROW_STEP_COMPLETION_HEAD", "0")
+    assert row_step_completion_head_enabled() is False
+
+
+def test_row_graphs_skip_foreach_zero_when_adamw_bf16_zeroed_grads_in_step(monkeypatch):
+    model = tiny_llama(_VOCAB, seed=0).to(torch.bfloat16)
+    opt = AdamWBF16(model.named_parameters(), lr=1e-2)
+    batch = _row(1.0, completion=3)
+    graphs, _ = _captured(batch)
+    grads = [torch.ones_like(p) for p in model.parameters()]
+    graphs._grads = list(zip(model.parameters(), grads, strict=True))
+    host = _GraphsHost(graphs)
+    host.optimizer = opt
+
+    # Step 1: replay attaches & zeroes grads, arms defer_zero_grad; optimizer.step() zeros them in step.
+    host.training_step(model, batch, torch.tensor(1.0))
+    for g in grads:
+        g.fill_(2.0)
+    opt.step()
+    model.zero_grad(set_to_none=True)
+
+    foreach_calls = []
+    orig_foreach_zero = torch._foreach_zero_
+
+    def spy_foreach_zero(tensors):
+        foreach_calls.append(len(tensors))
+        return orig_foreach_zero(tensors)
+
+    monkeypatch.setattr(torch, "_foreach_zero_", spy_foreach_zero)
+    # Step 2: grads were zeroed in AdamWBF16.step -> _attach_grads must NOT call _foreach_zero_.
+    host.training_step(model, batch, torch.tensor(1.0))
+    assert foreach_calls == []
+    assert all(p.grad is g for p, g in graphs._grads)
+
+    # Without an intervening fused zero-grad step, detaching grads forces _foreach_zero_ on replay.
+    model.zero_grad(set_to_none=True)
+    host.training_step(model, batch, torch.tensor(1.0))
+    assert foreach_calls == [len(grads)]
 
 
 if __name__ == "__main__":
