@@ -20,6 +20,8 @@ The apply step is `apply_lowp_compute(model, lowp, *, expert_weight_cacheable)` 
 
 The dense conversion is in place, not a rebuild. `LowPrecisionLinear.convert_` (`halo/kernels/lowp/linear.py`) retypes the existing `nn.Linear` (`linear.__class__ = cls`) and attaches one attribute, so the module keeps the DTensor parameters and the `_is_hooked` marker tensor parallelism attached to it.
 
+For Hopper and Blackwell dense full fine-tuning, `HALO_FULL_FP8_LINEAR=1` opts into `FullFP8Linear` (`halo/kernels/lowp/full_fp8_linear.py`), which retypes trainable bf16 text-decoder projections (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`, dims ≥ 512 and divisible by 16) in place at load and runs row-wise `float8_e4m3fn` `torch._scaled_mm` for forward, `dx` and `dW` whenever `M >= HALO_FULL_FP8_MIN_TOKENS` (default `1024`), zero-padding unaligned `M` to 16 inside its Triton casts and bypassing its per-step weight cache during CUDA graph capture.
+
 Under TP a projection also carries an instance-level `forward`: the [local-shard forward](../parallelism/tensor-parallelism.md#local-shard-linears) that runs Colwise's and Rowwise's collectives as explicit c10d calls. It would shadow the retyped class's `forward` and keep the module computing in bf16, so `convert_` refuses a module that still carries one, and `apply_lowp_compute` strips it, retypes, and re-installs it around the low-precision matmul (transformers' own forward for a style the local-shard path does not cover). An instance-level `forward` that is not a TP-plan style raises.
 
 ## Why bf16 is the default

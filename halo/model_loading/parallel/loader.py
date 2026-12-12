@@ -15,6 +15,13 @@ from halo.checkpoint.weights_source import LOADED_WEIGHTS_FROM_ATTR, LOADED_WEIG
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
+from halo.hardware import supports_grouped_mm
+from halo.kernels.lowp.full_fp8_linear import (
+    apply_full_fp8_linear,
+    full_fp8_linear_enabled,
+    full_fp8_min_tokens,
+    warm_full_fp8_linear,
+)
 from halo.model_loading.dtype import configure_float32_matmul_precision
 from halo.model_loading.liger.dispatch import apply_liger_kernel
 from halo.model_loading.model_preparation import (
@@ -459,5 +466,20 @@ def load_distributed_model(
         apply_lowp_compute(
             model, parallelism_config.lowp, expert_weight_cacheable=not parallelism_config.experts_fsdp_managed
         )
+    elif (
+        full_fp8_linear_enabled()
+        and torch.cuda.is_available()
+        and supports_grouped_mm()
+        and not parallelism_config.is_tp_mode
+        and not parallelism_config.is_pp_mode
+    ):
+        converted = apply_full_fp8_linear(model)
+        if converted:
+            warm_full_fp8_linear(model)
+            if is_global_main_process():
+                logger.info(
+                    f"Applied FullFP8Linear (row-wise e4m3) to {converted} projections "
+                    f"(min_tokens={full_fp8_min_tokens()})"
+                )
     warm_attention_kernels(model, dtype=dtype)
     return model, tokenizer
