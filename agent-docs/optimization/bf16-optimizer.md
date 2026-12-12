@@ -49,6 +49,8 @@ The compiled FMA association of an element depends on its register, so a launch 
 
 The host bookkeeping (`state["step"]` and first-step state) still moves until `settle_step(skipped)` rolls it back, and `settle_step` drops the copy of the old state either way. With the flag unset, the step writes what a step without the flag does, bit for bit. The [non-finite step guard](../reference/trainer-architecture.md#non-finite-steps) skips this way, so it never waits for its verdict.
 
+`defer_zero_grad()` (or `zero_grad_in_step=True`) zeros every stepped gradient inside `_adam_bf16_sr_kernel` (including on a skipped non-finite step) and records each zeroed buffer's `(id, _version)` so persistent CUDA-graph buffers (`consume_zeroed_grads`) and `zero_grad(set_to_none=False)` skip `_foreach_zero_`. `HALO_ADAMW_FUSED_ZERO_GRAD=0` disables it. Gradient clipping computes `local_grad_norm_sq` through `halo/kernels/multi_tensor_norm.py`, which fuses up to 512 contiguous CUDA gradient shards into one Triton launch plus a small fp32 sum (`HALO_FUSED_GRAD_NORM=0` restores `torch._foreach_norm`).
+
 ## Benchmarks
 
 Measured on Halo 1.1.0 or earlier, except the fused launch.

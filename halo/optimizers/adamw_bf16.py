@@ -14,6 +14,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from halo.env import env_flag
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -125,6 +126,7 @@ def _adam_bf16_sr_kernel(
     TABLE_SIZE: tl.constexpr,
     BLOCKS_PER_PROGRAM: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    ZERO_GRAD: tl.constexpr = False,
 ):
     """Fused Adam step for a group of bf16 params: reads bf16, computes fp32, stochastically rounds the writes.
     A block's index within its tensor keys the noise exactly as a launch over that tensor alone would. The clip scale
@@ -139,7 +141,10 @@ def _adam_bf16_sr_kernel(
         index_table, num_tensors, NUMEL_DIVISIBLE, TABLE_SIZE, BLOCKS_PER_PROGRAM, BLOCK_SIZE
     )
     if HAS_SKIP:
-        end_block = tl.where(tl.load(skip_ptr), first_block, end_block)
+        skip_step = tl.load(skip_ptr)
+        update_end = tl.where(skip_step, first_block, end_block)
+    else:
+        update_end = end_block
     seed = tl.load(index_table + _ROW_SEED * num_tensors + tensor)
     p_off = tl.load(index_table + _ROW_P * num_tensors + tensor)
     grad_off = tl.load(index_table + _ROW_GRAD * num_tensors + tensor)
@@ -160,13 +165,32 @@ def _adam_bf16_sr_kernel(
     if EASQ_ALIGNED:
         easq_off = tl.multiple_of(easq_off, _DIVISIBILITY // easq_base.dtype.element_ty.itemsize)
 
-    for block in range(first_block, end_block):
+    if HAS_SKIP and ZERO_GRAD:
+        # On a skipped (non-finite) step, clear the gradients without touching weights or moments.
+        zero_end = tl.where(skip_step, end_block, first_block)
+        for block in range(first_block, zero_end):
+            lane = tl.arange(0, QUARTER)
+            offsets = block * BLOCK_SIZE + (lane[:, None] * 4 + tl.arange(0, 4)[None, :])
+            mask = offsets < n_elements
+            tl.store(
+                grad_base + grad_off + offsets,
+                tl.zeros((QUARTER, 4), dtype=grad_base.dtype.element_ty),
+                mask=mask,
+            )
+
+    for block in range(first_block, update_end):
         lane = tl.arange(0, QUARTER)
         offsets = block * BLOCK_SIZE + (lane[:, None] * 4 + tl.arange(0, 4)[None, :])
         mask = offsets < n_elements
 
         p = tl.load(p_base + p_off + offsets, mask=mask).to(tl.float32)
         grad_raw = tl.load(grad_base + grad_off + offsets, mask=mask)
+        if ZERO_GRAD:
+            tl.store(
+                grad_base + grad_off + offsets,
+                tl.zeros((QUARTER, 4), dtype=grad_base.dtype.element_ty),
+                mask=mask,
+            )
         grad = grad_raw.to(tl.float32)
         if HAS_GRAD_SCALE:
             scale = tl.load(grad_scale_ptr).to(grad_raw.dtype).to(tl.float32)
@@ -337,6 +361,8 @@ def _launch_fused(
     grad_scale: Tensor | None,
     skip: Tensor | None,
     table_size: int,
+    *,
+    zero_grad: bool = False,
 ) -> None:
     if len(updates) > table_size or table_size & (table_size - 1):
         raise ValueError(
@@ -359,6 +385,7 @@ def _launch_fused(
         TABLE_SIZE=table_size,
         BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
         BLOCK_SIZE=SR_BLOCK_SIZE,
+        ZERO_GRAD=zero_grad,
         num_warps=_ADAM_NUM_WARPS,
         maxnreg=_ADAM_MAX_REGISTERS,
         **_specialization(update.divisible for update in updates),
@@ -373,12 +400,23 @@ def _tensors_per_launch(device: torch.device) -> int:
 
 
 def _fused_adam_bf16_step(
-    updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None, plans: dict[tuple, _LaunchPlan]
+    updates: Sequence[_FusedUpdate],
+    grad_scale: Tensor | None,
+    skip: Tensor | None,
+    plans: dict[tuple, _LaunchPlan],
+    *,
+    zero_grad: bool = False,
 ) -> None:
     """Step non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one kernel launch."""
     plan = _launch_plan(updates, plans)
     device = plan.index.device
-    _launch_fused(updates, plan.index, plan.hparams, plan.num_programs, grad_scale, skip, _tensors_per_launch(device))
+    table_size = _tensors_per_launch(device)
+    if zero_grad:
+        _launch_fused(
+            updates, plan.index, plan.hparams, plan.num_programs, grad_scale, skip, table_size, zero_grad=True
+        )
+    else:
+        _launch_fused(updates, plan.index, plan.hparams, plan.num_programs, grad_scale, skip, table_size)
 
 
 def _scaled_grad(grad: Tensor, grad_scale: Tensor | None) -> Tensor:
@@ -439,6 +477,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         eps: float = 1e-8,
         weight_decay: float = 0.01,
         use_triton: bool = True,
+        zero_grad_in_step: bool = False,
     ):
         if lr < 0.0:
             raise ValueError(f"Invalid learning rate: {lr}")
@@ -452,6 +491,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         super().__init__(params, {"lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay})
         require_param_names(self.param_groups, type(self).__name__)
         self._use_triton = use_triton
+        self._zero_grad_in_step = zero_grad_in_step
+        self._deferred_zero_grad = False
+        self._zeroed_grad_versions: dict[int, int] = {}
         self._grad_scale: Tensor | None = None
         self._launch_plans: dict[tuple, _LaunchPlan] = {}
 
@@ -461,10 +503,43 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         bit for bit and bf16 rounding absorbs the coefficient's last-bit run-to-run noise as the in-place clip does."""
         self._grad_scale = scale.detach().to(dtype=torch.float32).reshape(())
 
+    def defer_zero_grad(self) -> None:
+        """Zero every stepped gradient in place inside the next :meth:`step` (even when a device skip flag suppresses
+        the weight update), sparing a separate ``_foreach_zero_`` pass for persistent gradient buffers."""
+        self._deferred_zero_grad = True
+
+    def consume_zeroed_grads(self, grads: Sequence[Tensor]) -> bool:
+        """True when every tensor in ``grads`` was zeroed in place by the most recent :meth:`step` and has not been
+        modified since; consumes those marks so a second call without another step returns False."""
+        if not grads or not all(self._zeroed_grad_versions.get(id(grad)) == grad._version for grad in grads):
+            return False
+        for grad in grads:
+            self._zeroed_grad_versions.pop(id(grad), None)
+        return True
+
     def zero_grad(self, set_to_none: bool = True) -> None:
-        # A scale deferred for gradients that are being discarded must not reach the next step's.
+        # A scale or fused zero-grad deferred for gradients that are being discarded must not reach the next step's.
         self._grad_scale = None
-        super().zero_grad(set_to_none=set_to_none)
+        self._deferred_zero_grad = False
+        if set_to_none or not self._zeroed_grad_versions:
+            super().zero_grad(set_to_none=set_to_none)
+            return
+        to_zero: list[Tensor] = []
+        for group in self.param_groups:
+            for p in group["params"]:
+                grad = p.grad
+                if grad is None:
+                    continue
+                if self._zeroed_grad_versions.pop(id(grad), None) == grad._version:
+                    continue
+                if grad.grad_fn is not None:
+                    grad.detach_()
+                else:
+                    grad.requires_grad_(False)
+                to_zero.append(grad)
+        self._zeroed_grad_versions.clear()
+        for grad in to_zero:
+            grad.zero_()
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -474,6 +549,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 loss = closure()
 
         grad_scale, self._grad_scale = self._grad_scale, None
+        deferred_zero_grad, self._deferred_zero_grad = self._deferred_zero_grad, False
+        zero_grad = (self._zero_grad_in_step or deferred_zero_grad) and env_flag("HALO_ADAMW_FUSED_ZERO_GRAD", True)
+        self._zeroed_grad_versions.clear()
         skip = self._take_step_skip(self.param_groups)
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
@@ -496,12 +574,16 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     fused_params.append(p)
                     update = _fused_update(p, name, state, group)
                     if not update.tensors[0].numel():
+                        if zero_grad:
+                            self._zeroed_grad_versions[id(p.grad)] = p.grad._version
                         continue
                     launch = pending[update.group_key]
                     launch.append(update)
                     if len(launch) == _tensors_per_launch(update.tensors[0].device):
-                        _fused_adam_bf16_step(launch, grad_scale, skip, self._launch_plans)
+                        _fused_adam_bf16_step(launch, grad_scale, skip, self._launch_plans, zero_grad=zero_grad)
                         launch.clear()
+                    if zero_grad:
+                        self._zeroed_grad_versions[id(p.grad)] = p.grad._version
                     continue
                 beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
                 if p.dtype == torch.bfloat16:
@@ -520,6 +602,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         grad_scale,
                         skip,
                     )
+                    if zero_grad:
+                        to_local(p.grad).zero_()
+                        self._zeroed_grad_versions[id(p.grad)] = p.grad._version
                     continue
 
                 # _foreach_* cannot mix FSDP2 DTensor params with plain tensors. All four tensors share one sharding,
@@ -543,10 +628,13 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     p_data.mul_(p_decay)
                 denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
                 p_data.addcdiv_(exp_avg, denom, value=-step_size)
+                if zero_grad:
+                    to_local(p.grad).zero_()
+                    self._zeroed_grad_versions[id(p.grad)] = p.grad._version
 
         for launch in pending.values():
             if launch:
-                _fused_adam_bf16_step(launch, grad_scale, skip, self._launch_plans)
+                _fused_adam_bf16_step(launch, grad_scale, skip, self._launch_plans, zero_grad=zero_grad)
         if fused_params:
             torch.autograd.graph.increment_version(fused_params)
         return loss
