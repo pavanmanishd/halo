@@ -6,7 +6,7 @@
 - Model: meta-models/Muse-Glimmer-30B
 - Category (optimization tracks): sft-step-time
 - Reference row (optimization tracks): muse-glimmer-30b-sft-lora-1gpu
-- Best-use tracks: modal
+- Best-use tracks: modal, lovable
 - Team lead: @pavanmanishd
 - Branch of the public fork that holds the final code: opt-meta-stack
 
@@ -65,7 +65,7 @@ Phases of one launch, base/head medians in the same job:
 |---|---:|---:|---:|
 | Start-up, launch to the end of step 1 | 48-57 s | 46-53 s | 1.08x (geometric mean) |
 | Training steps | | | 1.930x (row gain) |
-| Whole launch, start-up plus steps | 66-253 s | 57-163 s | 1.43x (geometric mean; 1.17x at 1k batch 1, 1.57x at 2k batch 8) |
+| Whole launch, start-up plus steps | 66-253 s | 57-163 s | 1.43x (geometric mean; 1.17x at 1k batch 1, 1.56x at 2k batch 8) |
 | Tokenization, data processing | | | not changed on this row |
 
 Imports fell from 26.8 s to 20.0 s in that job. Modal reads the weights from a network volume, where the streamed load
@@ -105,6 +105,7 @@ All six variables have to reach every launch: without them the head trains in bf
 |---|---|
 | Modal | The profiler run that ranked the step's kernels, the three-point check of the full stack, and the official full row above, each on one H200; earlier two-point A/B runs and the 16-CPU preparation rows |
 | Hugging Face Jobs | Two-point A/B runs of each change on one H200, the in-image import-time profiles and CPU tests, and the earlier full rows |
+| Lovable | Interactive writeup and benchmark showcase (synced GitHub repo: https://github.com/pavanmanishd/halo-writeups) |
 
 ## What it builds on
 
