@@ -1,5 +1,5 @@
 """CUDA-graph capture and replay shared by offline GRPO's one-row and packed multi-row training steps: side-stream
-warm-up, one shared memory pool, persistent gradient reattachment with fused zero-grad awareness, and fallthrough."""
+warm-up, one shared memory pool, direct linear dW overwrite, persistent gradient reattachment, and fallthrough."""
 
 import logging
 from collections.abc import Callable, Iterable
@@ -9,6 +9,11 @@ from typing import Any
 import torch
 from torch import nn
 
+from halo.kernels.direct_grad_linear import (
+    collect_direct_grad_linears,
+    direct_grad_linear_writes,
+    graph_direct_grad_write_enabled,
+)
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -49,15 +54,22 @@ class CapturedStepGraphs:
             raise ValueError(f"{type(self).__name__} needs at least one bucket to capture")
         self._steps: dict[Any, _CapturedStep] = {}
         self._grads: list[tuple[nn.Parameter, torch.Tensor]] = []
+        self._grads_to_zero: list[torch.Tensor] = []
+        self._direct_grad_count: int = 0
         self._uncovered: set[Any] = set()
 
     @property
     def captured(self) -> bool:
         return bool(self._steps)
 
+    @property
+    def direct_grad_count(self) -> int:
+        return self._direct_grad_count
+
     def capture(self, step: CapturedStep, model: nn.Module, batch, normalizer) -> None:
-        """Warm every bucket eagerly on a side stream, then capture each in turn. The warm-up's first backward allocates
-        the gradients every graph accumulates into; they are zeroed once all buckets are captured."""
+        """Warm every bucket eagerly on a side stream, then capture each in turn. When ``HALO_GRAPH_DIRECT_GRAD_WRITE``
+        is enabled, verified single-use untied linear layers overwrite their persistent gradient buffers directly in
+        the GEMM epilogue, eliminating ``AccumulateGrad`` adds and gradient zeroing for those weights."""
         buffers = {bucket: self._bucket_inputs(bucket, batch, normalizer) for bucket in self.buckets}
         device = batch["completion_input_ids"].device
         side = torch.cuda.Stream(device)
@@ -67,18 +79,40 @@ class CapturedStepGraphs:
                 step(model, inputs)
         torch.cuda.current_stream(device).wait_stream(side)
         self._grads = [(param, param.grad) for param in model.parameters() if param.grad is not None]
+
+        direct_targets: dict[nn.Module, torch.Tensor] = {}
+        if graph_direct_grad_write_enabled() and self._grads:
+            grad_by_id = {id(param): grad for param, grad in self._grads}
+            candidates = collect_direct_grad_linears(model, grad_by_id)
+            if candidates:
+                call_counts: dict[nn.Module, int] = {}
+                first_inputs = next(iter(buffers.values()))
+                side.wait_stream(torch.cuda.current_stream(device))
+                with torch.cuda.stream(side), direct_grad_linear_writes(candidates, call_counts=call_counts):
+                    step(model, first_inputs)
+                torch.cuda.current_stream(device).wait_stream(side)
+                direct_targets = {mod: buf for mod, buf in candidates.items() if call_counts.get(mod) == 1}
+
+        direct_grad_ids = {id(buf) for buf in direct_targets.values()}
+        self._direct_grad_count = len(direct_targets)
+        self._grads_to_zero = [grad for _, grad in self._grads if id(grad) not in direct_grad_ids]
+
         pool = None
-        for bucket, inputs in buffers.items():
-            graph = torch.cuda.CUDAGraph()
-            # The loader's pin-memory thread allocates host memory while a capture runs.
-            with torch.cuda.graph(graph, pool=pool, capture_error_mode="thread_local"):
-                loss, sample_values = step(model, inputs)
-            pool = graph.pool()
-            self._steps[bucket] = _CapturedStep(graph, inputs, loss, sample_values)
+        with direct_grad_linear_writes(direct_targets):
+            for bucket, inputs in buffers.items():
+                graph = torch.cuda.CUDAGraph()
+                # The loader's pin-memory thread allocates host memory while a capture runs.
+                with torch.cuda.graph(graph, pool=pool, capture_error_mode="thread_local"):
+                    loss, sample_values = step(model, inputs)
+                pool = graph.pool()
+                self._steps[bucket] = _CapturedStep(graph, inputs, loss, sample_values)
         torch._foreach_zero_([grad for _, grad in self._grads])
         torch.cuda.synchronize(device)
         if is_global_main_process():
-            logger.info(f"Captured {self._what} at {len(self.buckets)} {self._unit}: {self.buckets}")
+            direct_note = (
+                f" (direct dW overwrite on {self._direct_grad_count} linears)" if self._direct_grad_count else ""
+            )
+            logger.info(f"Captured {self._what} at {len(self.buckets)} {self._unit}: {self.buckets}{direct_note}")
 
     def _bucket_inputs(self, bucket, batch, normalizer) -> Any:
         """The static inputs of ``bucket``, typed and placed like ``batch``."""
@@ -96,12 +130,14 @@ class CapturedStepGraphs:
             return
         for param, grad in self._grads:
             param.grad = grad
+        to_zero = self._grads_to_zero if self._direct_grad_count else [grad for _, grad in self._grads]
+        if not to_zero:
+            return
         stepped = getattr(optimizer, "optimizer", optimizer)
         consume = getattr(stepped, "consume_zeroed_grads", None)
-        grads = [grad for _, grad in self._grads]
-        if callable(consume) and consume(grads):
+        if callable(consume) and consume(to_zero):
             return
-        torch._foreach_zero_(grads)
+        torch._foreach_zero_(to_zero)
 
     def _warn_uncovered(self, key: Any, message: str) -> None:
         """Log ``message`` once for ``key``, which names a micro-batch the buckets do not cover."""
@@ -136,10 +172,11 @@ class CapturedStepGraphMixin:
         replayed = graphs.replay(replay_inputs, num_items_in_batch, self._live_min_log_prob, optimizer=self.optimizer)
         if replayed is None:
             return super().training_step(model, inputs, num_items_in_batch)
-        stepped = getattr(self.optimizer, "optimizer", self.optimizer)
-        defer_zero = getattr(stepped, "defer_zero_grad", None)
-        if callable(defer_zero):
-            defer_zero()
+        if graphs.direct_grad_count == 0:
+            stepped = getattr(self.optimizer, "optimizer", self.optimizer)
+            defer_zero = getattr(stepped, "defer_zero_grad", None)
+            if callable(defer_zero):
+                defer_zero()
         if replayed.token_row is not None:
             self._record_flat_sign_metrics(
                 replayed.sample_values, replayed.advantages, replayed.loss_mask, replayed.token_row
