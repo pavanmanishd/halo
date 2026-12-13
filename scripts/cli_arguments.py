@@ -4,8 +4,7 @@ served model accept one spelling and one set of defaults."""
 import argparse
 from collections.abc import Sequence
 
-from halo.checkpoint.format import DEFAULT_MAX_SHARD_SIZE
-from halo.checkpoint.tools.offline_export import TASK_MODEL_CLASSES
+from halo.checkpoint.format import CHECKPOINT_TASKS, DEFAULT_MAX_SHARD_SIZE
 from halo.inference.endpoints import DEFAULT_LOCAL_BASE_URL, resolve_local_api_key
 from halo.model_loading.dtype import DTYPE_BY_NAME
 
@@ -106,7 +105,7 @@ def add_dtype_arg(
 
 
 def add_task_arg(
-    parser: argparse.ArgumentParser, *, tasks: Sequence[str] = tuple(TASK_MODEL_CLASSES)
+    parser: argparse.ArgumentParser, *, tasks: Sequence[str] = CHECKPOINT_TASKS
 ) -> argparse.ArgumentParser:
     """The head a checkpoint tool loads a checkpoint with, over ``tasks``."""
     parser.add_argument(

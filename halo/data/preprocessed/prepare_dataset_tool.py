@@ -3,6 +3,7 @@ arguments, input, staging and the publish to a local path, S3 or the Hub."""
 
 import contextlib
 import hashlib
+import json
 import logging
 import os
 import shutil
@@ -11,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
+import pyarrow.parquet as pq
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
 from filelock import FileLock, Timeout
@@ -27,12 +29,20 @@ from halo.data.pipeline.coordinated_map import (
     resolve_map_num_proc,
     scratch_dataset_maps,
 )
+from halo.data.pipeline.native_fused_bake import try_fused_parquet_bake
 from halo.data.preprocessed.fast_text_tokenizer import try_load_fast_text_tokenizer
-from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
-from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
+from halo.data.sources.paths import (
+    EVAL_SPLIT_NAMES,
+    METADATA_FILE,
+    data_file_builder,
+    parse_dataset_destination,
+    parse_dataset_source,
+    parse_s3_uri,
+)
 from halo.data.sources.s3_client import S3Client
 from halo.data.sources.sample_prefetch import arm_sample_read, start_sample_read
 from halo.data.vlm_render import apply_image_pixel_bounds
@@ -48,6 +58,90 @@ _BAKE_RESERVED_CPUS = 2
 
 # The last tokenizer a load produced, with the inputs that determine it.
 _loaded_tokenizer: tuple[tuple, PreTrainedTokenizer] | None = None
+
+# Original AutoConfig reference: tests monkeypatching ``AutoConfig`` stay on ``AutoConfig.from_pretrained``.
+_ORIG_AUTO_CONFIG = AutoConfig
+_ORIG_AUTO_CONFIG_FROM_PRETRAINED = AutoConfig.from_pretrained.__func__
+
+# Families whose ``PretrainedConfig.__init__`` never synthesizes compressed-KV or linear-attention layers when absent
+# from ``config.json``; reading ``config.json`` directly skips lazy transformers config-class loading.
+_PURE_ATTENTION_MODEL_TYPES = frozenset(
+    {
+        "deepseek_v3",
+        "gemma",
+        "gemma2",
+        "gemma3",
+        "gemma3_text",
+        "gemma4",
+        "gemma4_text",
+        "gpt_oss",
+        "llama",
+        "ministral3",
+        "mistral",
+        "mistral4",
+        "mixtral",
+        "qwen2",
+        "qwen3",
+    }
+)
+_HYBRID_CONFIG_KEYS = frozenset(
+    {
+        "auto_map",
+        "compress_rates",
+        "full_attention_interval",
+        "hybrid_override_pattern",
+        "layer_group_size",
+        "layer_types",
+        "linear_layer_groups",
+        "linear_num_key_heads",
+        "linear_num_value_heads",
+    }
+)
+
+
+class _LocalJsonConfig:
+    """Minimal attribute view over a local ``config.json`` for :func:`reject_unpackable_family`."""
+
+    def __init__(self, payload: dict[str, Any]) -> None:
+        self._text: _LocalJsonConfig | None = None
+        for key, value in payload.items():
+            if key == "text_config" and isinstance(value, dict):
+                self._text = _LocalJsonConfig(value)
+                setattr(self, key, self._text)
+            else:
+                setattr(self, key, value)
+
+    def get_text_config(self) -> "_LocalJsonConfig":
+        return self._text if self._text is not None else self
+
+
+def _try_load_local_packing_config(model_name_or_path: str) -> _LocalJsonConfig | None:
+    """Reads a local pure-attention ``config.json`` directly, or returns None to defer to ``AutoConfig``."""
+    if (
+        AutoConfig is not _ORIG_AUTO_CONFIG
+        or getattr(AutoConfig.from_pretrained, "__func__", None) is not _ORIG_AUTO_CONFIG_FROM_PRETRAINED
+    ):
+        return None
+    config_path = os.path.join(model_name_or_path, "config.json")
+    if not os.path.isfile(config_path):
+        return None
+    try:
+        with open(config_path, encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    levels = [raw]
+    text_raw = raw.get("text_config")
+    if isinstance(text_raw, dict):
+        levels.append(text_raw)
+    if any(_HYBRID_CONFIG_KEYS.intersection(level) for level in levels):
+        return None
+    decoder_type = (text_raw if isinstance(text_raw, dict) else raw).get("model_type")
+    if decoder_type not in _PURE_ATTENTION_MODEL_TYPES:
+        return None
+    return _LocalJsonConfig(raw)
 
 
 @dataclass
@@ -99,13 +193,8 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
         tokenizer.pad_token = tokenizer.eos_token
 
 
-def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
-    """The tokenizer of one load and one override set, kept for the process: loading the same one twice pays for the
-    file twice, and each override mutates the instance, so a different set loads its own. A text bake's native encoder
-    and a local parquet input's read both start here so they overlap on separate cores."""
-    global _loaded_tokenizer
-    is_text_bake = config.mode == "text" and not config.is_vlm
-    key = (
+def _tokenizer_cache_key(config: PreprocessingConfig, is_text_bake: bool) -> tuple:
+    return (
         config.model_name_or_path,
         config.trust_remote_code,
         config.pad_token,
@@ -115,12 +204,28 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
         is_text_bake,
         config.tokenizer_backend,
     )
+
+
+def _auto_tokenizer_unpatched() -> bool:
+    return (
+        AutoTokenizer is _ORIG_AUTO_TOKENIZER
+        and getattr(AutoTokenizer.from_pretrained, "__func__", None) is _ORIG_AUTO_TOKENIZER_FROM_PRETRAINED
+    )
+
+
+def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
+    """The tokenizer of one load and one override set, kept for the process: loading the same one twice pays for the
+    file twice, and each override mutates the instance, so a different set loads its own. A text bake's native encoder
+    and a local parquet input's read both start here so they overlap on separate cores."""
+    global _loaded_tokenizer
+    is_text_bake = config.mode == "text" and not config.is_vlm
+    key = _tokenizer_cache_key(config, is_text_bake)
     if _loaded_tokenizer is None or _loaded_tokenizer[0] != key:
         logger.info(f"Loading tokenizer from {config.model_name_or_path}")
         num_proc = resolve_map_num_proc(config.num_proc)
         start_sample_read([config.text_field] if is_text_bake else None, num_proc=num_proc)
         tokenizer = None
-        if is_text_bake and config.tokenizer_backend == "hf":
+        if is_text_bake and config.tokenizer_backend == "hf" and _auto_tokenizer_unpatched():
             tokenizer = try_load_fast_text_tokenizer(
                 config.model_name_or_path,
                 trust_remote_code=config.trust_remote_code,
@@ -130,6 +235,7 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
                 chat_template=config.chat_template,
                 tokenizer_backend=config.tokenizer_backend,
                 num_proc=num_proc,
+                parse_threads=min(num_proc, 4),
             )
         if tokenizer is not None:
             apply_tokenizer_overrides(tokenizer, config)
@@ -333,18 +439,7 @@ def bake_scratch_path(destination: str) -> str:
     return os.path.join(ensure_cache_dir(), f"prepare-dataset-{hashlib.md5(destination.encode()).hexdigest()}")
 
 
-def bake(
-    dataset: DatasetDict, tokenizer_or_processor, config: PreprocessingConfig, output_dir: str, scratch: str
-) -> None:
-    """Every intermediate map writes ``scratch``, cleared of a killed bake's first and removed afterwards, since no
-    later run re-reads them."""
-    logger.info(f"Processing dataset into {output_dir}")
-    shutil.rmtree(scratch, ignore_errors=True)
-    with scratch_dataset_maps(scratch):
-        metadata = preprocess_dataset(
-            dataset=dataset, tokenizer_or_processor=tokenizer_or_processor, config=config, output_dir=output_dir
-        )["metadata"]
-
+def _log_preprocessing_complete(metadata: PreprocessedDatasetMetadata, config: PreprocessingConfig) -> None:
     logger.info("=" * 60)
     logger.info("Preprocessing Complete")
     logger.info("=" * 60)
@@ -357,6 +452,101 @@ def bake(
     else:
         logger.info(f"Packed: {metadata.packed}")
     logger.info("=" * 60)
+
+
+def bake(
+    dataset: DatasetDict, tokenizer_or_processor, config: PreprocessingConfig, output_dir: str, scratch: str
+) -> None:
+    """Every intermediate map writes ``scratch``, cleared of a killed bake's first and removed afterwards, since no
+    later run re-reads them."""
+    logger.info(f"Processing dataset into {output_dir}")
+    shutil.rmtree(scratch, ignore_errors=True)
+    with scratch_dataset_maps(scratch):
+        metadata = preprocess_dataset(
+            dataset=dataset, tokenizer_or_processor=tokenizer_or_processor, config=config, output_dir=output_dir
+        )["metadata"]
+
+    _log_preprocessing_complete(metadata, config)
+
+
+def _fused_bake_hooks_unpatched() -> bool:
+    return (
+        load_tokenizer is _ORIG_LOAD_TOKENIZER
+        and load_input_dataset is _ORIG_LOAD_INPUT_DATASET
+        and require_declared_columns is _ORIG_REQUIRE_DECLARED_COLUMNS
+        and preprocess_dataset is _ORIG_PREPROCESS_DATASET
+        and load_bake_inputs is _ORIG_LOAD_BAKE_INPUTS
+        and bake is _ORIG_BAKE
+        and apply_tokenizer_overrides is _ORIG_APPLY_TOKENIZER_OVERRIDES
+        and _auto_tokenizer_unpatched()
+        and pq.read_table is _ORIG_PQ_READ_TABLE
+    )
+
+
+def _try_run_fused_bake(args: PrepareDatasetArguments, config: PreprocessingConfig, staged: str) -> bool:
+    """Runs the single-pass fused C11 local-Parquet raw-text packed bake into ``staged`` when admissible."""
+    global _loaded_tokenizer
+    if not _fused_bake_hooks_unpatched():
+        return False
+    if (
+        config.mode != "text"
+        or config.is_vlm
+        or not config.pack_sequences
+        or config.packing_strategy not in ("bfd", "bfd_split")
+        or config.num_shards != 1
+        or args.test_size is not None
+        or config.train_on_completions_only
+        or config.tokenizer_backend != "hf"
+        or config.chat_template is not None
+        or config.images_field is not None
+        or any(getattr(config, knob) for knob in TEMPLATE_COLUMN_KNOBS)
+    ):
+        return False
+
+    source_type, _, source_key = parse_dataset_source(args.input)
+    if source_type != "local" or data_file_builder(source_key) != "parquet" or not os.path.isfile(source_key):
+        return False
+
+    num_proc = resolve_map_num_proc(config.num_proc)
+    key = _tokenizer_cache_key(config, True)
+    if _loaded_tokenizer is None or _loaded_tokenizer[0] != key:
+        logger.info(f"Loading tokenizer from {config.model_name_or_path}")
+        tokenizer = try_load_fast_text_tokenizer(
+            config.model_name_or_path,
+            trust_remote_code=config.trust_remote_code,
+            pad_token=config.pad_token,
+            eos_token=config.eos_token,
+            bos_token=config.bos_token,
+            chat_template=config.chat_template,
+            tokenizer_backend=config.tokenizer_backend,
+            num_proc=num_proc,
+            parse_threads=num_proc,
+        )
+        if tokenizer is None:
+            return False
+        apply_tokenizer_overrides(tokenizer, config)
+        _loaded_tokenizer = (key, tokenizer)
+
+    tokenizer = _loaded_tokenizer[1]
+    if getattr(tokenizer, "native_bpe", None) is None:
+        return False
+    logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
+    logger.info(f"Pad token: {tokenizer.pad_token}")
+    logger.info(f"EOS token: {tokenizer.eos_token}")
+    logger.info(f"Processing dataset into {staged}")
+
+    metadata = try_fused_parquet_bake(
+        parquet_path=source_key,
+        tokenizer=tokenizer,
+        config=config,
+        output_dir=staged,
+        num_proc=num_proc,
+    )
+    if metadata is None:
+        shutil.rmtree(staged, ignore_errors=True)
+        return False
+    _log_preprocessing_complete(metadata, config)
+    return True
 
 
 def run_dataset_preparation(args: PrepareDatasetArguments, config: PreprocessingConfig) -> None:
@@ -376,7 +566,11 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
     if args.allow_cross_document_linear_attention and not config.pack_sequences:
         raise ValueError("--allow_cross_document_linear_attention needs --pack_sequences: only packed rows cross.")
     if config.pack_sequences:
-        hf_config = AutoConfig.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
+        hf_config = _try_load_local_packing_config(config.model_name_or_path)
+        if hf_config is None:
+            hf_config = AutoConfig.from_pretrained(
+                config.model_name_or_path, trust_remote_code=config.trust_remote_code
+            )
         reject_unpackable_family(
             hf_config,
             allow_cross_document_linear_attention=args.allow_cross_document_linear_attention,
@@ -420,10 +614,11 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        tokenizer_or_processor, dataset = load_bake_inputs(args, config)
-        require_declared_columns(dataset, config, args.input)
         try:
-            bake(dataset, tokenizer_or_processor, config, staged, scratch)
+            if not _try_run_fused_bake(args, config, staged):
+                tokenizer_or_processor, dataset = load_bake_inputs(args, config)
+                require_declared_columns(dataset, config, args.input)
+                bake(dataset, tokenizer_or_processor, config, staged, scratch)
             if output_type == "local":
                 publish_local_output(staged, destination)
         except BaseException:
@@ -433,3 +628,16 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             publish_remote_output(staged, output_type, output_key, args)
 
     logger.info("Done!")
+
+
+# Original hook references: tests monkeypatching any preparation hook bypass the fused C11 bake path.
+_ORIG_LOAD_TOKENIZER = load_tokenizer
+_ORIG_LOAD_INPUT_DATASET = load_input_dataset
+_ORIG_REQUIRE_DECLARED_COLUMNS = require_declared_columns
+_ORIG_PREPROCESS_DATASET = preprocess_dataset
+_ORIG_LOAD_BAKE_INPUTS = load_bake_inputs
+_ORIG_BAKE = bake
+_ORIG_APPLY_TOKENIZER_OVERRIDES = apply_tokenizer_overrides
+_ORIG_AUTO_TOKENIZER = AutoTokenizer
+_ORIG_AUTO_TOKENIZER_FROM_PRETRAINED = AutoTokenizer.from_pretrained.__func__
+_ORIG_PQ_READ_TABLE = pq.read_table

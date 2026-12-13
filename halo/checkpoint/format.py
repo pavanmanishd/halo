@@ -14,6 +14,8 @@ from halo.checkpoint.atomic import WITHHELD_FILE_SUFFIX
 
 # Shared by every save path and the arg default.
 DEFAULT_MAX_SHARD_SIZE = "5GB"
+# Checkpoint task names, spelled here so CLI parsers do not pull GPU export/finalization modules at import time.
+CHECKPOINT_TASKS = ("causal_lm", "classification", "base")
 
 SAFETENSORS_INDEX_FILE = "model.safetensors.index.json"
 # Without this stamp readers do not resolve torch tensors.

@@ -229,46 +229,108 @@ static int pack_one_unit(
         order[counts[frags[i].len]++] = i;
     }
 
-    memset(tree, 0, (size_t)(2 * tree_size) * sizeof(int32_t));
     memset(q_head, -1, (size_t)(L + 1) * sizeof(int32_t));
     memset(q_tail, -1, (size_t)(L + 1) * sizeof(int32_t));
-    seg_set(tree, tree_size, L, L);
 
     int32_t n_bins = 0;
-    for (int32_t k = 0; k < nf; k++) {
-        int32_t f = order[k];
-        int32_t flen = frags[f].len;
-        int32_t space = seg_search(tree, tree_size, flen);
-        int32_t bid;
-        if (space < L) {
-            bid = q_head[space];
-            q_head[space] = bin_qnext[bid];
-            if (q_head[space] < 0) {
-                q_tail[space] = -1;
-                seg_set(tree, tree_size, space, 0);
+    if (L <= 4096) {
+        uint64_t lvl1[64];
+        memset(lvl1, 0, sizeof(lvl1));
+        int lidx = L - 1;
+        lvl1[lidx >> 6] = 1ULL << (lidx & 63);
+        uint64_t root = 1ULL << (lidx >> 6);
+        for (int32_t k = 0; k < nf; k++) {
+            int32_t f = order[k];
+            int32_t flen = frags[f].len;
+            int idx = flen - 1;
+            int w = idx >> 6;
+            uint64_t m = lvl1[w] & (~0ULL << (idx & 63));
+            int bit;
+            if (m) {
+                bit = (w << 6) + __builtin_ctzll(m);
+            } else {
+                uint64_t rm = root & (~0ULL << (w + 1));
+                int w2 = __builtin_ctzll(rm);
+                bit = (w2 << 6) + __builtin_ctzll(lvl1[w2]);
             }
-            frag_next[bin_last[bid]] = f;
-            bin_last[bid] = f;
-            bin_len[bid] += flen;
-            bin_count[bid]++;
-        } else {
-            bid = n_bins++;
-            bin_first[bid] = f;
-            bin_last[bid] = f;
-            bin_len[bid] = flen;
-            bin_count[bid] = 1;
+            int32_t space = bit + 1;
+            int32_t bid;
+            if (space < L) {
+                bid = q_head[space];
+                q_head[space] = bin_qnext[bid];
+                if (q_head[space] < 0) {
+                    q_tail[space] = -1;
+                    int sb = space - 1;
+                    int sw = sb >> 6;
+                    lvl1[sw] &= ~(1ULL << (sb & 63));
+                    if (lvl1[sw] == 0) root &= ~(1ULL << sw);
+                }
+                frag_next[bin_last[bid]] = f;
+                bin_last[bid] = f;
+                bin_len[bid] += flen;
+                bin_count[bid]++;
+            } else {
+                bid = n_bins++;
+                bin_first[bid] = f;
+                bin_last[bid] = f;
+                bin_len[bid] = flen;
+                bin_count[bid] = 1;
+            }
+            frag_next[f] = -1;
+            int32_t rem = space - flen;
+            bin_qnext[bid] = -1;
+            if (q_tail[rem] < 0) {
+                q_head[rem] = bid;
+                q_tail[rem] = bid;
+                if (rem > 0) {
+                    int rb = rem - 1;
+                    int rw = rb >> 6;
+                    lvl1[rw] |= 1ULL << (rb & 63);
+                    root |= 1ULL << rw;
+                }
+            } else {
+                bin_qnext[q_tail[rem]] = bid;
+                q_tail[rem] = bid;
+            }
         }
-        frag_next[f] = -1;
-        int32_t rem = space - flen;
-        bin_qnext[bid] = -1;
-        if (q_tail[rem] < 0) {
-            q_head[rem] = bid;
-            q_tail[rem] = bid;
-        } else {
-            bin_qnext[q_tail[rem]] = bid;
-            q_tail[rem] = bid;
+    } else {
+        memset(tree, 0, (size_t)(2 * tree_size) * sizeof(int32_t));
+        seg_set(tree, tree_size, L, L);
+        for (int32_t k = 0; k < nf; k++) {
+            int32_t f = order[k];
+            int32_t flen = frags[f].len;
+            int32_t space = seg_search(tree, tree_size, flen);
+            int32_t bid;
+            if (space < L) {
+                bid = q_head[space];
+                q_head[space] = bin_qnext[bid];
+                if (q_head[space] < 0) {
+                    q_tail[space] = -1;
+                    seg_set(tree, tree_size, space, 0);
+                }
+                frag_next[bin_last[bid]] = f;
+                bin_last[bid] = f;
+                bin_len[bid] += flen;
+                bin_count[bid]++;
+            } else {
+                bid = n_bins++;
+                bin_first[bid] = f;
+                bin_last[bid] = f;
+                bin_len[bid] = flen;
+                bin_count[bid] = 1;
+            }
+            frag_next[f] = -1;
+            int32_t rem = space - flen;
+            bin_qnext[bid] = -1;
+            if (q_tail[rem] < 0) {
+                q_head[rem] = bid;
+                q_tail[rem] = bid;
+            } else {
+                bin_qnext[q_tail[rem]] = bid;
+                q_tail[rem] = bid;
+            }
+            if (rem > 0) seg_set(tree, tree_size, rem, rem);
         }
-        if (rem > 0) seg_set(tree, tree_size, rem, rem);
     }
 
     free(order);

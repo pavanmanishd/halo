@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import glob
+import json
 import os
 import random
 
@@ -27,24 +28,26 @@ from halo.data.pipeline.native_bpe import (
     _TEKKEN_REGEX,
     load_native_bpe_model,
 )
+from halo.data.pipeline.native_fused_bake import try_fused_parquet_bake
 from halo.data.pipeline.native_pack import pack_arrow_bfd
 from halo.data.pipeline.native_parquet import read_parquet_string_column
 from halo.data.pipeline.rejected_rows import REJECTION_MARKER
 from halo.data.pipeline.text_rows import build_text_batch_processor
 from halo.data.preprocessed import prepare_dataset_tool
 from halo.data.preprocessed.fast_text_tokenizer import FastTextTokenizerProxy, try_load_fast_text_tokenizer
-from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.metadata import PreprocessingConfig, load_preprocessed_metadata
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.preprocessed.prepare_dataset_tool import (
     PrepareDatasetArguments,
     apply_tokenizer_overrides,
     load_input_dataset,
     load_tokenizer,
+    run_dataset_preparation,
 )
 from halo.data.preprocessed.tokenization import tokenize_dataset
 from halo.data.sources import sample_prefetch
 from halo.model_loading.tokenizer_added_tokens import added_tokens_kwargs
-from scripts.benchmarks.reference.preparation import digest_rows, tokenizer_sha256
+from scripts.benchmarks.reference.preparation import digest_rows, read_artifact, tokenizer_sha256
 
 
 def _byte_level_alphabet() -> dict[int, str]:
@@ -441,6 +444,17 @@ def test_cached_competition_tokenizers_bit_identity(tmp_path, monkeypatch):
             Dataset(ref_packed), ("input_ids", "seq_lengths")
         ), f"{model_dir} packed digest mismatch"
 
+        if not tok_new.native_bpe.has_nfc:
+            fused_dir = str(tmp_path / f"fused_{os.path.basename(model_dir)}")
+            fused_meta = try_fused_parquet_bake(
+                parquet_path=pq_path, tokenizer=tok_new, config=cfg, output_dir=fused_dir, num_proc=4
+            )
+            assert fused_meta is not None, f"{model_dir} fused bake declined unexpectedly"
+            fused_train = read_artifact(fused_dir, cfg)
+            assert digest_rows(fused_train, ("input_ids", "seq_lengths")) == digest_rows(
+                Dataset(ref_packed), ("input_ids", "seq_lengths")
+            ), f"{model_dir} fused bake digest mismatch"
+
 
 def test_sparse_nfc_overrides_and_distinct_in_memory_fingerprints(tmp_path):
     """Sparse NFC overrides match full normalization across chunks, and in-memory fingerprints distinguish inputs."""
@@ -510,6 +524,238 @@ def test_native_parquet_work_stealing_many_pages(tmp_path):
         assert got.column("text").num_chunks > 1
         assert got.schema == ref.schema
         assert got.column("text").to_pylist() == ref.column("text").to_pylist()
+
+
+def _ref_pack_bfd_batched(table: pa.Table, seq_length: int, *, overflow: str, batch_size: int = 1000) -> pa.Table:
+    """Reference TRL BFD packing in 1,000-row batches, matching ``datasets.Dataset.map(batched=True)``."""
+    parts = [
+        _pack_bfd(table.slice(start, batch_size), seq_length, on_seq_length_overflow=overflow)
+        for start in range(0, table.num_rows, batch_size)
+    ]
+    return pa.concat_tables(parts) if parts else _pack_bfd(table, seq_length, on_seq_length_overflow=overflow)
+
+
+@pytest.mark.parametrize("family", ["tekken", "o200k", "qwen_nfc_ascii", "gemma_sp"])
+@pytest.mark.parametrize("strategy", ["bfd", "bfd_split"])
+def test_fused_parquet_bake_streaming_parity_across_families_and_strategies(tmp_path, family, strategy):
+    """Single-pass streaming fused C11 bake matches AutoTokenizer + TRL BFD bit-for-bit across all 4 BPE families."""
+    tok_dir = str(tmp_path / f"tok_{family}")
+    if family == "tekken":
+        _write_synthetic_bytelevel_tokenizer(tok_dir, regex=_TEKKEN_REGEX, ignore_merges=True, use_nfc=False)
+    elif family == "o200k":
+        _write_synthetic_bytelevel_tokenizer(tok_dir, regex=_O200K_REGEX, ignore_merges=False, use_nfc=False)
+    elif family == "qwen_nfc_ascii":
+        _write_synthetic_bytelevel_tokenizer(tok_dir, regex=_CL100K_QWEN_REGEX, ignore_merges=False, use_nfc=True)
+    else:
+        _write_synthetic_gemma_tokenizer(tok_dir)
+
+    base_docs = [
+        "the quick hello world in testing 12345!\n\nSecond paragraph (see -based, 's, \"The\" 2024).",
+        "Contractions: don't, I'm, we're, they'll, it's; punctuation... :// end.\n",
+        "<s>[INST] hello world [/INST]</s>",
+        "the " * 31 + "x",
+        "the " * 32 + "x",
+        "the " * 33 + "x",
+        "the hello world testing " * 25,
+        "",
+        None,
+        "   ",
+    ]
+    docs = [
+        None if i % 47 == 0 else ("" if i % 41 == 0 else f"{base_docs[i % len(base_docs)] or 'abc'} #{i}")
+        for i in range(2300)
+    ]
+    pq_path = str(tmp_path / f"{family}_{strategy}.parquet")
+    pq.write_table(
+        pa.table({"id": [str(i) for i in range(len(docs))], "text": pa.array(docs, type=pa.string())}),
+        pq_path,
+        compression="SNAPPY",
+        use_dictionary=(family == "o200k"),
+        data_page_version="2.0" if strategy == "bfd_split" else "1.0",
+        data_page_size=4096,
+        row_group_size=750,
+    )
+
+    cfg = PreprocessingConfig(
+        model_name_or_path=tok_dir,
+        mode="text",
+        text_field="text",
+        max_length=32,
+        pack_sequences=True,
+        packing_strategy=strategy,
+        num_shards=1,
+        num_proc=4,
+    )
+    proxy = try_load_fast_text_tokenizer(tok_dir, num_proc=4, parse_threads=4)
+    assert isinstance(proxy, FastTextTokenizerProxy)
+    apply_tokenizer_overrides(proxy, cfg)
+
+    out_dir = str(tmp_path / f"out_{family}_{strategy}")
+    meta = try_fused_parquet_bake(parquet_path=pq_path, tokenizer=proxy, config=cfg, output_dir=out_dir, num_proc=4)
+    assert meta is not None
+    assert meta.packed is True
+    assert meta.packing_strategy == strategy
+
+    reloaded_meta = load_preprocessed_metadata(out_dir)
+    reloaded = read_artifact(out_dir, cfg)
+    assert reloaded_meta.total_train_examples == len(reloaded)
+    assert reloaded.column_names == ["input_ids", "seq_lengths"]
+
+    ref_tok = AutoTokenizer.from_pretrained(tok_dir)
+    if ref_tok.pad_token is None:
+        ref_tok.pad_token = ref_tok.eos_token
+    proc = build_text_batch_processor(
+        tokenizer=ref_tok, max_length=32, text_field="text", append_eos=True, truncate=False, keep_attention_mask=False
+    )
+    ref_tbl = proc({"text": docs})
+    ref_tbl = ref_tbl.filter(pc.invert(ref_tbl.column(REJECTION_MARKER))).drop([REJECTION_MARKER])
+    overflow = "split" if strategy == "bfd_split" else "truncate"
+    ref_packed = _ref_pack_bfd_batched(ref_tbl, 32, overflow=overflow)
+
+    assert digest_rows(reloaded, ("input_ids", "seq_lengths")) == digest_rows(
+        Dataset(ref_packed), ("input_ids", "seq_lengths")
+    )
+
+
+def test_fused_parquet_bake_nfc_fallback_and_fail_closed(tmp_path, monkeypatch):
+    """Fused bake declines NFC-active rows, image columns, missing fields, and empty corpora cleanly."""
+    tok_dir = str(tmp_path / "qwen_nfc")
+    _write_synthetic_bytelevel_tokenizer(tok_dir, regex=_CL100K_QWEN_REGEX, ignore_merges=False, use_nfc=True)
+    with open(os.path.join(tok_dir, "config.json"), "w", encoding="utf-8") as handle:
+        json.dump({"model_type": "qwen3"}, handle)
+
+    cfg = PreprocessingConfig(
+        model_name_or_path=tok_dir,
+        mode="text",
+        text_field="text",
+        max_length=64,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        num_shards=1,
+        num_proc=2,
+    )
+    proxy = try_load_fast_text_tokenizer(tok_dir, num_proc=2, parse_threads=2)
+    assert isinstance(proxy, FastTextTokenizerProxy)
+    apply_tokenizer_overrides(proxy, cfg)
+
+    # 1. NFD combining mark triggers rc=-2 decline in try_fused_parquet_bake, and run_dataset_preparation falls back.
+    nfc_docs = [f"plain ascii {i}" if i != 50 else "cafe\u0301 e\u0301tude" for i in range(120)]
+    nfc_pq = str(tmp_path / "nfc.parquet")
+    pq.write_table(pa.table({"text": nfc_docs}), nfc_pq, data_page_size=512)
+    declined_dir = str(tmp_path / "declined_nfc")
+    assert (
+        try_fused_parquet_bake(parquet_path=nfc_pq, tokenizer=proxy, config=cfg, output_dir=declined_dir, num_proc=2)
+        is None
+    )
+    assert not os.path.exists(os.path.join(declined_dir, "train", "data-00000-of-00001.arrow"))
+
+    monkeypatch.setattr(prepare_dataset_tool, "_loaded_tokenizer", None)
+    monkeypatch.setattr(sample_prefetch, "_armed", None)
+    fallback_out = str(tmp_path / "fallback_nfc_out")
+    run_dataset_preparation(PrepareDatasetArguments(input=nfc_pq, output=fallback_out), cfg)
+    got_nfc = read_artifact(fallback_out, cfg)
+    ref_tok = AutoTokenizer.from_pretrained(tok_dir)
+    if ref_tok.pad_token is None:
+        ref_tok.pad_token = ref_tok.eos_token
+    proc = build_text_batch_processor(
+        tokenizer=ref_tok, max_length=64, text_field="text", append_eos=True, truncate=False, keep_attention_mask=False
+    )
+    ref_tbl = proc({"text": nfc_docs})
+    ref_tbl = ref_tbl.filter(pc.invert(ref_tbl.column(REJECTION_MARKER))).drop([REJECTION_MARKER])
+    assert digest_rows(got_nfc, ("input_ids", "seq_lengths")) == digest_rows(
+        Dataset(_ref_pack_bfd_batched(ref_tbl, 64, overflow="truncate")), ("input_ids", "seq_lengths")
+    )
+
+    # 2. Unconsumed VLM image column is declined so standard path checks apply.
+    img_pq = str(tmp_path / "with_img.parquet")
+    pq.write_table(pa.table({"text": ["hello world"], "images": ["img.png"]}), img_pq)
+    assert (
+        try_fused_parquet_bake(
+            parquet_path=img_pq, tokenizer=proxy, config=cfg, output_dir=str(tmp_path / "img_d"), num_proc=2
+        )
+        is None
+    )
+
+    # 3. Missing text_field is declined and rejected.
+    bad_col_pq = str(tmp_path / "bad_col.parquet")
+    pq.write_table(pa.table({"body": ["hello world"]}), bad_col_pq)
+    assert (
+        try_fused_parquet_bake(
+            parquet_path=bad_col_pq, tokenizer=proxy, config=cfg, output_dir=str(tmp_path / "bc_d"), num_proc=2
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="text_field"):
+        run_dataset_preparation(PrepareDatasetArguments(input=bad_col_pq, output=str(tmp_path / "bc_out")), cfg)
+
+    # 4. All-empty/null corpus is declined and rejected.
+    empty_pq = str(tmp_path / "all_empty.parquet")
+    pq.write_table(pa.table({"text": pa.array(["", None, ""], type=pa.string())}), empty_pq)
+    assert (
+        try_fused_parquet_bake(
+            parquet_path=empty_pq, tokenizer=proxy, config=cfg, output_dir=str(tmp_path / "em_d"), num_proc=2
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="dropped"):
+        run_dataset_preparation(PrepareDatasetArguments(input=empty_pq, output=str(tmp_path / "em_out")), cfg)
+
+
+def test_run_dataset_preparation_end_to_end_fused_and_monkeypatch_bypass(tmp_path, monkeypatch):
+    """End-to-end ``run_dataset_preparation`` publishes via fused bake and bypasses cleanly when hooks are patched."""
+    tok_dir = str(tmp_path / "tekken_e2e")
+    _write_synthetic_bytelevel_tokenizer(tok_dir, regex=_TEKKEN_REGEX, ignore_merges=True, use_nfc=False)
+    with open(os.path.join(tok_dir, "config.json"), "w", encoding="utf-8") as handle:
+        json.dump({"model_type": "mistral4"}, handle)
+
+    docs = [f"the hello world in testing {i} (alpha-beta, 2024)!" for i in range(1350)]
+    pq_path = str(tmp_path / "e2e.parquet")
+    pq.write_table(pa.table({"text": docs}), pq_path, compression="SNAPPY", data_page_size=4096)
+
+    cfg = PreprocessingConfig(
+        model_name_or_path=tok_dir,
+        mode="text",
+        text_field="text",
+        max_length=64,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        num_shards=1,
+        num_proc=4,
+    )
+    monkeypatch.setattr(prepare_dataset_tool, "_loaded_tokenizer", None)
+    monkeypatch.setattr(sample_prefetch, "_armed", None)
+
+    out_dir = str(tmp_path / "published")
+    run_dataset_preparation(PrepareDatasetArguments(input=pq_path, output=out_dir), cfg)
+    published = read_artifact(out_dir, cfg)
+
+    ref_tok = AutoTokenizer.from_pretrained(tok_dir)
+    if ref_tok.pad_token is None:
+        ref_tok.pad_token = ref_tok.eos_token
+    proc = build_text_batch_processor(
+        tokenizer=ref_tok, max_length=64, text_field="text", append_eos=True, truncate=False, keep_attention_mask=False
+    )
+    ref_tbl = proc({"text": docs})
+    ref_tbl = ref_tbl.filter(pc.invert(ref_tbl.column(REJECTION_MARKER))).drop([REJECTION_MARKER])
+    assert digest_rows(published, ("input_ids", "seq_lengths")) == digest_rows(
+        Dataset(_ref_pack_bfd_batched(ref_tbl, 64, overflow="truncate")), ("input_ids", "seq_lengths")
+    )
+
+    # Monkeypatching preprocess_dataset must bypass the fused fast path and invoke the patched function.
+    called = []
+    orig_preprocess = prepare_dataset_tool.preprocess_dataset
+
+    def _spy_preprocess(*args, **kwargs):
+        called.append(True)
+        return orig_preprocess(*args, **kwargs)
+
+    monkeypatch.setattr(prepare_dataset_tool, "preprocess_dataset", _spy_preprocess)
+    out_dir2 = str(tmp_path / "published_patched")
+    run_dataset_preparation(PrepareDatasetArguments(input=pq_path, output=out_dir2), cfg)
+    assert called == [True]
+    assert digest_rows(read_artifact(out_dir2, cfg), ("input_ids", "seq_lengths")) == digest_rows(
+        published, ("input_ids", "seq_lengths")
+    )
 
 
 if __name__ == "__main__":

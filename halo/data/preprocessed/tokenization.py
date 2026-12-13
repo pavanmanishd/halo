@@ -45,8 +45,8 @@ from halo.data.vlm_render import (
     run_vlm_processor,
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.model_loading.generation_config import find_generation_config
 from halo.model_loading.gigatoken_text import text_tokenizer_builder
-from halo.model_loading.model_preparation import find_generation_config
 from halo.model_loading.tokenizer_backend import (
     GigatokenTokenizerProxy,
     install_processor_backend,

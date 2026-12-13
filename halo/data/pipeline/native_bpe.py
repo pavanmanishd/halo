@@ -14,13 +14,16 @@ from typing import Any
 
 import numpy as np
 import pyarrow as pa
+import tokenizers
 from tokenizers import Regex
 from tokenizers.normalizers import NFC
 from tokenizers.pre_tokenizers import Split
 
 from halo.data.pipeline.native_compile import compile_c_shared_lib, wrap_foreign_array
+from halo.data.pipeline.native_fused_bake import FUSED_BAKE_C_SOURCE, bind_fused_bake_lib
 from halo.data.pipeline.native_pack import BFD_C_SOURCE, bind_pack_lib
-from halo.data.pipeline.native_parquet import PARQUET_C_SOURCE, bind_parquet_lib
+from halo.data.pipeline.native_parquet import PARQUET_C_SOURCE, PARQUET_DECODE_H, bind_parquet_lib
+from halo.data.pipeline.native_unicode_tables import STATIC_UCAT_TOKENIZERS_PREFIX, UNICODE_TABLES_C_SOURCE
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +73,17 @@ _BPE_C_SOURCE = r"""
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__AVX2__) || defined(__SSE2__)
+#include <immintrin.h>
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+#if defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
+
+extern const uint8_t *bpe_static_ucat_table(void);
+extern const uint8_t *bpe_static_nfc_bitmap(void);
 
 enum {
     MODE_TEKKEN = 0,
@@ -91,14 +105,11 @@ enum {
 };
 
 #define MAX_TOK_BYTES 4096
-#define HOT_SLOTS 32768
-#define HOT_SHIFT (64 - 15)
-#define HOT_MAX_LEN 12
-#define HOT_VAL_MAX ((1u << 22) - 1u)
-#define CACHE_SLOTS 32768
-#define CACHE_MASK (CACHE_SLOTS - 1)
-#define CACHE_MAX_KEY 64
-#define CACHE_MAX_VAL 16
+#define SHORT_BITS 15
+#define SHORT_SLOTS (1u << SHORT_BITS)
+#define SHORT_SHIFT (64 - SHORT_BITS)
+#define SHARED_MAX_KEY 24
+#define SHARED_MAX_VAL 7
 #define EMPTY_MERGE_KEY UINT64_MAX
 
 typedef struct {
@@ -116,6 +127,21 @@ typedef struct {
 } MergeSlot;
 
 typedef struct {
+    uint32_t rank;
+    int32_t  merged_id;
+} BytePairMerge;
+
+typedef struct {
+    uint32_t seq;
+    uint16_t hash16;
+    uint8_t  klen;
+    uint8_t  n_out;
+    uint8_t  key[SHARED_MAX_KEY];
+    int32_t  toks[SHARED_MAX_VAL];
+    uint32_t pad;
+} SharedSlot;
+
+typedef struct {
     int32_t  token_id;
     uint32_t child_start;
     uint16_t child_count;
@@ -130,9 +156,11 @@ typedef struct {
     int mode;
     int ignore_merges;
     int byte_fallback;
+    int owns_ucat;
     int32_t unk_id;
     int32_t metaspace_id;
     int32_t total_vocab_size;
+    int32_t max_vocab_id;
 
     uint8_t *vocab_arena;
     size_t vocab_arena_len;
@@ -141,10 +169,16 @@ typedef struct {
 
     MergeSlot *merge_table;
     size_t merge_mask;
+    uint8_t *sym_merge_flags;
+    BytePairMerge *byte_pair;
+
+    SharedSlot *shared_cache;
+    size_t shared_mask;
 
     int32_t byte_ids[256];
     int32_t ascii_ids[128];
     uint8_t added_first[256];
+    uint32_t trie_root[256];
     int n_first_bytes;
     uint8_t first_b0;
     uint8_t first_b1;
@@ -163,6 +197,59 @@ typedef struct {
 } BpeModel;
 
 static inline uint64_t hash_bytes(const uint8_t *data, size_t len) {
+#if defined(__SSE4_2__) && defined(__x86_64__)
+    uint64_t c = (uint64_t)len;
+    size_t i = 0;
+    for (; i + 8 <= len; i += 8) {
+        uint64_t w;
+        memcpy(&w, data + i, 8);
+        c = _mm_crc32_u64(c, w);
+    }
+    if (i + 4 <= len) {
+        uint32_t v;
+        memcpy(&v, data + i, 4);
+        c = _mm_crc32_u32((uint32_t)c, v);
+        i += 4;
+    }
+    if (i + 2 <= len) {
+        uint16_t v;
+        memcpy(&v, data + i, 2);
+        c = _mm_crc32_u16((uint32_t)c, v);
+        i += 2;
+    }
+    if (i < len) {
+        c = _mm_crc32_u8((uint32_t)c, data[i]);
+    }
+    uint64_t h = (c | (c << 32)) * 0x9E3779B97F4A7C15ULL;
+    h ^= h >> 33;
+    return h ? h : 1;
+#elif defined(__ARM_FEATURE_CRC32)
+    uint32_t c = (uint32_t)len;
+    size_t i = 0;
+    for (; i + 8 <= len; i += 8) {
+        uint64_t w;
+        memcpy(&w, data + i, 8);
+        c = __crc32cd(c, w);
+    }
+    if (i + 4 <= len) {
+        uint32_t v;
+        memcpy(&v, data + i, 4);
+        c = __crc32cw(c, v);
+        i += 4;
+    }
+    if (i + 2 <= len) {
+        uint16_t v;
+        memcpy(&v, data + i, 2);
+        c = __crc32ch(c, v);
+        i += 2;
+    }
+    if (i < len) {
+        c = __crc32cb(c, data[i]);
+    }
+    uint64_t h = ((uint64_t)c | ((uint64_t)c << 32)) * 0x9E3779B97F4A7C15ULL;
+    h ^= h >> 33;
+    return h ? h : 1;
+#else
     uint64_t h = 0xcbf29ce484222325ULL ^ ((uint64_t)len * 0x9E3779B97F4A7C15ULL);
     size_t i = 0;
     for (; i + 8 <= len; i += 8) {
@@ -186,15 +273,24 @@ static inline uint64_t hash_bytes(const uint8_t *data, size_t len) {
     h *= 0xff51afd7ed558ccdULL;
     h ^= h >> 33;
     return h ? h : 1;
+#endif
 }
 
 static inline uint64_t hash_pair(uint64_t key) {
+#if defined(__SSE4_2__) && defined(__x86_64__)
+    uint64_t c = _mm_crc32_u64(0x9E3779B9ULL, key);
+    return (c * 0x9E3779B97F4A7C15ULL) ^ (c >> 16);
+#elif defined(__ARM_FEATURE_CRC32)
+    uint32_t c = __crc32cd(0x9E3779B9u, key);
+    return ((uint64_t)c * 0x9E3779B97F4A7C15ULL) ^ ((uint64_t)c >> 16);
+#else
     key ^= key >> 33;
     key *= 0xff51afd7ed558ccdULL;
     key ^= key >> 33;
     key *= 0xc4ceb9fe1a85ec53ULL;
     key ^= key >> 33;
     return key;
+#endif
 }
 
 static inline size_t next_pow2(size_t n) {
@@ -283,78 +379,138 @@ static int decode_json_str(
     const uint8_t *p = *pp;
     if (p >= end || *p != '"') return -1;
     p++;
-    uint8_t tmp[MAX_TOK_BYTES];
-    int tlen = 0;
+    int olen = 0;
+    int bad_bl = 0;
+    if (byte_level) {
+        while (p < end) {
+            uint8_t c = *p;
+            if (__builtin_expect(c >= 0x21 && c <= 0x7E && c != '"' && c != '\\', 1)) {
+                if (!bad_bl) {
+                    if (olen >= max_out) return -1;
+                    out[olen++] = c;
+                }
+                p++;
+                continue;
+            }
+            if (c == '"') {
+                *pp = p + 1;
+                if (bad_bl) return -2;
+                *out_len = olen;
+                return 0;
+            }
+            if (c == 0xC4 && p + 1 < end && p[1] == 0xA0) {
+                if (!bad_bl) {
+                    if (olen >= max_out) return -1;
+                    out[olen++] = ' ';
+                }
+                p += 2;
+                continue;
+            }
+            uint32_t cp;
+            if (c == '\\') {
+                p++;
+                if (p >= end) return -1;
+                uint8_t e = *p++;
+                if (e == '"' || e == '\\' || e == '/') cp = e;
+                else if (e == 'n') cp = '\n';
+                else if (e == 'r') cp = '\r';
+                else if (e == 't') cp = '\t';
+                else if (e == 'b') cp = '\b';
+                else if (e == 'f') cp = '\f';
+                else if (e == 'u') {
+                    if (p + 4 > end) return -1;
+                    uint32_t u1;
+                    if (parse_hex4(p, &u1) < 0) return -1;
+                    p += 4;
+                    cp = u1;
+                    if (u1 >= 0xD800 && u1 <= 0xDBFF && p + 6 <= end && p[0] == '\\' && p[1] == 'u') {
+                        uint32_t u2;
+                        if (parse_hex4(p + 2, &u2) == 0 && u2 >= 0xDC00 && u2 <= 0xDFFF) {
+                            cp = 0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00);
+                            p += 6;
+                        }
+                    }
+                } else {
+                    return -1;
+                }
+            } else if (c < 0x80) {
+                cp = c;
+                p++;
+            } else {
+                p += utf8_decode(p, end, &cp);
+            }
+            if (!bad_bl) {
+                if (cp >= 324 || bl_inv[cp] < 0) {
+                    bad_bl = 1;
+                } else {
+                    if (olen >= max_out) return -1;
+                    out[olen++] = (uint8_t)bl_inv[cp];
+                }
+            }
+        }
+        return -1;
+    }
+
     while (p < end && *p != '"') {
         uint8_t c = *p++;
-        if (c == '\\') {
-            if (p >= end) return -1;
-            uint8_t e = *p++;
-            if (e == '"' || e == '\\' || e == '/') {
-                if (tlen >= MAX_TOK_BYTES) return -1;
-                tmp[tlen++] = e;
-            } else if (e == 'n') { if (tlen >= MAX_TOK_BYTES) return -1; tmp[tlen++] = '\n'; }
-            else if (e == 'r') { if (tlen >= MAX_TOK_BYTES) return -1; tmp[tlen++] = '\r'; }
-            else if (e == 't') { if (tlen >= MAX_TOK_BYTES) return -1; tmp[tlen++] = '\t'; }
-            else if (e == 'b') { if (tlen >= MAX_TOK_BYTES) return -1; tmp[tlen++] = '\b'; }
-            else if (e == 'f') { if (tlen >= MAX_TOK_BYTES) return -1; tmp[tlen++] = '\f'; }
-            else if (e == 'u') {
-                if (p + 4 > end) return -1;
-                uint32_t u1;
-                if (parse_hex4(p, &u1) < 0) return -1;
-                p += 4;
-                uint32_t cp = u1;
-                if (u1 >= 0xD800 && u1 <= 0xDBFF && p + 6 <= end && p[0] == '\\' && p[1] == 'u') {
-                    uint32_t u2;
-                    if (parse_hex4(p + 2, &u2) == 0 && u2 >= 0xDC00 && u2 <= 0xDFFF) {
-                        cp = 0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00);
-                        p += 6;
-                    }
+        if (__builtin_expect(c != '\\', 1)) {
+            if (olen >= max_out) return -1;
+            out[olen++] = c;
+            continue;
+        }
+        if (p >= end) return -1;
+        uint8_t e = *p++;
+        if (e == '"' || e == '\\' || e == '/') {
+            if (olen >= max_out) return -1;
+            out[olen++] = e;
+        } else if (e == 'n') { if (olen >= max_out) return -1; out[olen++] = '\n'; }
+        else if (e == 'r') { if (olen >= max_out) return -1; out[olen++] = '\r'; }
+        else if (e == 't') { if (olen >= max_out) return -1; out[olen++] = '\t'; }
+        else if (e == 'b') { if (olen >= max_out) return -1; out[olen++] = '\b'; }
+        else if (e == 'f') { if (olen >= max_out) return -1; out[olen++] = '\f'; }
+        else if (e == 'u') {
+            if (p + 4 > end) return -1;
+            uint32_t u1;
+            if (parse_hex4(p, &u1) < 0) return -1;
+            p += 4;
+            uint32_t cp = u1;
+            if (u1 >= 0xD800 && u1 <= 0xDBFF && p + 6 <= end && p[0] == '\\' && p[1] == 'u') {
+                uint32_t u2;
+                if (parse_hex4(p + 2, &u2) == 0 && u2 >= 0xDC00 && u2 <= 0xDFFF) {
+                    cp = 0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00);
+                    p += 6;
                 }
-                if (tlen + 4 > MAX_TOK_BYTES) return -1;
-                tlen += utf8_encode(cp, tmp + tlen);
-            } else {
-                return -1;
             }
+            if (olen + 4 > max_out) return -1;
+            olen += utf8_encode(cp, out + olen);
         } else {
-            if (tlen >= MAX_TOK_BYTES) return -1;
-            tmp[tlen++] = c;
+            return -1;
         }
     }
     if (p >= end || *p != '"') return -1;
     *pp = p + 1;
-    if (!byte_level) {
-        if (tlen > max_out) return -1;
-        memcpy(out, tmp, (size_t)tlen);
-        *out_len = tlen;
-        return 0;
-    }
-    int olen = 0;
-    const uint8_t *q = tmp, *qend = tmp + tlen;
-    while (q < qend) {
-        uint32_t cp;
-        q += utf8_decode(q, qend, &cp);
-        if (cp >= 324 || bl_inv[cp] < 0) return -2;
-        if (olen >= max_out) return -1;
-        out[olen++] = (uint8_t)bl_inv[cp];
-    }
     *out_len = olen;
     return 0;
 }
 
-static inline int32_t vocab_find_hashed(const BpeModel *m, const uint8_t *s, size_t len, uint64_t h) {
+static inline VocabSlot *vocab_find_slot_hashed(const BpeModel *m, const uint8_t *s, size_t len, uint64_t h) {
     size_t idx = (size_t)h & m->vocab_mask;
     uint32_t h32 = (uint32_t)(h ^ (h >> 32));
-    const VocabSlot *tbl = m->vocab_table;
+    VocabSlot *tbl = m->vocab_table;
     const uint8_t *arena = m->vocab_arena;
     for (;;) {
         int32_t id = tbl[idx].id;
-        if (id < 0) return -1;
+        if (id < 0) return NULL;
         if (tbl[idx].hash32 == h32 && tbl[idx].len == len && memcmp(arena + tbl[idx].off, s, len) == 0) {
-            return id;
+            return &tbl[idx];
         }
         idx = (idx + 1) & m->vocab_mask;
     }
+}
+
+static inline int32_t vocab_find_hashed(const BpeModel *m, const uint8_t *s, size_t len, uint64_t h) {
+    VocabSlot *sl = vocab_find_slot_hashed(m, s, len, h);
+    return sl ? sl->id : -1;
 }
 
 static inline int32_t vocab_find(const BpeModel *m, const uint8_t *s, size_t len) {
@@ -391,6 +547,7 @@ static int build_added_trie(
     BpeModel *m, const uint8_t *bytes, const int32_t *offs, const int32_t *ids, int32_t n_added
 ) {
     memset(m->added_first, 0, sizeof(m->added_first));
+    for (int i = 0; i < 256; i++) m->trie_root[i] = UINT32_MAX;
     m->n_first_bytes = 0;
     if (n_added <= 0) {
         m->trie_nodes = NULL;
@@ -467,6 +624,10 @@ static int build_added_trie(
         m->trie_nodes[i].child_count = cnt;
     }
     m->trie_node_count = (uint32_t)nn;
+    for (uint16_t i = 0; i < m->trie_nodes[0].child_count; i++) {
+        TrieEdge e = m->trie_edges[m->trie_nodes[0].child_start + i];
+        m->trie_root[e.byte] = e.next_node;
+    }
     free(bn);
     free(be);
     return 0;
@@ -475,10 +636,16 @@ static int build_added_trie(
 static inline int32_t trie_match_longest(
     const BpeModel *m, const uint8_t *p, const uint8_t *end, size_t *match_len
 ) {
-    uint32_t node = 0;
+    if (p >= end) { *match_len = 0; return -1; }
+    uint32_t node = m->trie_root[*p];
+    if (node == UINT32_MAX) { *match_len = 0; return -1; }
     int32_t best_id = -1;
     size_t best_len = 0;
-    const uint8_t *q = p;
+    const uint8_t *q = p + 1;
+    if (m->trie_nodes[node].token_id >= 0) {
+        best_id = m->trie_nodes[node].token_id;
+        best_len = 1;
+    }
     while (q < end) {
         uint8_t b = *q;
         uint32_t st = m->trie_nodes[node].child_start;
@@ -715,16 +882,70 @@ static const uint8_t *find_matching_delim(const uint8_t *p, const uint8_t *end, 
     return NULL;
 }
 
+typedef struct {
+    uint8_t *ptr;
+    size_t len;
+} MemsetTask;
+
+static void *memset_ff_worker(void *arg) {
+    MemsetTask *t = (MemsetTask *)arg;
+    if (t->len) memset(t->ptr, 0xFF, t->len);
+    return NULL;
+}
+
+static void parallel_memset_ff(void *buf, size_t total_bytes, int n_threads) {
+    if (total_bytes < (1u << 19) || n_threads <= 1) {
+        if (total_bytes) memset(buf, 0xFF, total_bytes);
+        return;
+    }
+    int T = n_threads > 16 ? 16 : n_threads;
+    MemsetTask tasks[16];
+    pthread_t pths[16];
+    uint8_t *base = (uint8_t *)buf;
+    for (int t = 0; t < T; t++) {
+        size_t s = (total_bytes * (size_t)t) / (size_t)T;
+        size_t e = (total_bytes * (size_t)(t + 1)) / (size_t)T;
+        tasks[t].ptr = base + s;
+        tasks[t].len = e - s;
+    }
+    for (int t = 1; t < T; t++) pthread_create(&pths[t], NULL, memset_ff_worker, &tasks[t]);
+    memset_ff_worker(&tasks[0]);
+    for (int t = 1; t < T; t++) pthread_join(pths[t], NULL);
+}
+
+static const uint8_t *find_merges_bracket(const uint8_t *from, const uint8_t *end, const uint8_t **key_out) {
+    const uint8_t *p = from;
+    while (p + 8 < end) {
+        const uint8_t *hit = (const uint8_t *)memmem(p, (size_t)(end - p), "\"merges\"", 8);
+        if (!hit) return NULL;
+        const uint8_t *q = skip_ws(hit + 8, end);
+        if (q < end && *q == ':') {
+            q = skip_ws(q + 1, end);
+            if (q < end && *q == '[') {
+                if (key_out) *key_out = hit;
+                return q;
+            }
+        }
+        p = hit + 8;
+    }
+    return NULL;
+}
+
 void bpe_free(void *handle) {
     BpeModel *m = (BpeModel *)handle;
     if (!m) return;
     free(m->vocab_arena);
     free(m->vocab_table);
     free(m->merge_table);
+    free(m->sym_merge_flags);
+    free(m->byte_pair);
+    free(m->shared_cache);
     free(m->trie_nodes);
     free(m->trie_edges);
-    free(m->ucat);
-    free(m->ucat_known);
+    if (m->owns_ucat) {
+        free(m->ucat);
+        free(m->ucat_known);
+    }
     free(m);
 }
 
@@ -733,6 +954,7 @@ void *bpe_load_file(
     int mode,
     int ignore_merges,
     int byte_fallback,
+    int use_static_ucat,
     const char *unk_token,
     int64_t vocab_brace_off,
     int64_t merges_bracket_off,
@@ -761,36 +983,49 @@ void *bpe_load_file(
     m->metaspace_id = -1;
     init_bl_inv(m->bl_inv);
 
-    m->ucat = (uint8_t *)calloc(0x110000, 1);
-    m->ucat_known = (uint8_t *)calloc(0x110000 / 8 + 1, 1);
-    if (!m->ucat || !m->ucat_known) goto fail;
+    if (use_static_ucat) {
+        m->ucat = (uint8_t *)bpe_static_ucat_table();
+        m->ucat_known = NULL;
+        m->owns_ucat = 0;
+    } else {
+        m->ucat = (uint8_t *)calloc(0x110000, 1);
+        m->ucat_known = (uint8_t *)calloc(0x110000 / 8 + 1, 1);
+        m->owns_ucat = 1;
+        if (!m->ucat || !m->ucat_known) goto fail;
 
-    for (int c = 0; c < 128; c++) {
-        uint8_t cat = 0;
-        if (c >= 'A' && c <= 'Z') cat = UC_LU_LT;
-        else if (c >= 'a' && c <= 'z') cat = UC_LL;
-        else if (c >= '0' && c <= '9') cat = UC_N;
-        else if ((c >= 0x09 && c <= 0x0D) || c == 0x20) cat = UC_S;
-        m->ucat[c] = cat;
-        m->ucat_known[c >> 3] |= (uint8_t)(1u << (c & 7));
+        for (int c = 0; c < 128; c++) {
+            uint8_t cat = 0;
+            if (c >= 'A' && c <= 'Z') cat = UC_LU_LT;
+            else if (c >= 'a' && c <= 'z') cat = UC_LL;
+            else if (c >= '0' && c <= '9') cat = UC_N;
+            else if ((c >= 0x09 && c <= 0x0D) || c == 0x20) cat = UC_S;
+            m->ucat[c] = cat;
+            m->ucat_known[c >> 3] |= (uint8_t)(1u << (c & 7));
+        }
     }
 
     if (build_added_trie(m, added_bytes, added_offsets, added_ids, n_added) < 0) goto fail;
 
     if (vocab_brace_off < 0 || (size_t)vocab_brace_off >= fsize || buf[vocab_brace_off] != '{') goto fail;
-    if (merges_bracket_off < 0 || (size_t)merges_bracket_off >= fsize || buf[merges_bracket_off] != '[') goto fail;
-
     const uint8_t *v_open = buf + vocab_brace_off;
+    const uint8_t *mg_open = NULL;
+    const uint8_t *mg_key = NULL;
+    if (merges_bracket_off >= 0 && (size_t)merges_bracket_off < fsize && buf[merges_bracket_off] == '[') {
+        mg_open = buf + merges_bracket_off;
+    } else {
+        mg_open = find_merges_bracket(v_open + 1, buf + fsize, &mg_key);
+    }
+    if (!mg_open) goto fail;
+
     const uint8_t *v_end = NULL;
-    if (merges_bracket_off > vocab_brace_off) {
-        const uint8_t *q = buf + merges_bracket_off;
+    if (mg_open > v_open) {
+        const uint8_t *q = mg_key ? mg_key : mg_open;
         while (q > v_open && *q != '}') q--;
         if (q > v_open && *q == '}') v_end = q;
     }
     if (!v_end) v_end = find_matching_delim(v_open, buf + fsize, '{', '}');
     if (!v_end) goto fail;
 
-    const uint8_t *mg_open = buf + merges_bracket_off;
     const uint8_t *mg_end = NULL;
     {
         const uint8_t *q = buf + fsize;
@@ -863,22 +1098,30 @@ void *bpe_load_file(
         for (int t = 0; t < v_threads; t++) { free(vtasks[t].arena); free(vtasks[t].items); }
         goto fail;
     }
-    for (size_t i = 0; i < vcap; i++) m->vocab_table[i].id = -1;
+    parallel_memset_ff(m->vocab_table, vcap * sizeof(VocabSlot), T);
     m->vocab_mask = vcap - 1;
 
     int32_t max_id = 0;
     size_t a_off = 0;
+    VocabSlot *vtbl = m->vocab_table;
+    size_t vmask = m->vocab_mask;
     for (int t = 0; t < v_threads; t++) {
         memcpy(m->vocab_arena + a_off, vtasks[t].arena, vtasks[t].arena_len);
-        for (size_t i = 0; i < vtasks[t].count; i++) {
-            ParsedVocabItem it = vtasks[t].items[i];
+        const ParsedVocabItem *items = vtasks[t].items;
+        size_t cnt = vtasks[t].count;
+        for (size_t i = 0; i < cnt; i++) {
+            if (i + 16 < cnt) {
+                __builtin_prefetch(&vtbl[(size_t)items[i + 16].hash & vmask], 1, 0);
+            }
+            ParsedVocabItem it = items[i];
             if (it.id > max_id) max_id = it.id;
-            size_t idx = (size_t)it.hash & m->vocab_mask;
-            while (m->vocab_table[idx].id >= 0) idx = (idx + 1) & m->vocab_mask;
-            m->vocab_table[idx].hash32 = (uint32_t)(it.hash ^ (it.hash >> 32));
-            m->vocab_table[idx].off = (uint32_t)(a_off + it.off);
-            m->vocab_table[idx].len = it.len;
-            m->vocab_table[idx].id = it.id;
+            size_t idx = (size_t)it.hash & vmask;
+            while (vtbl[idx].id >= 0) idx = (idx + 1) & vmask;
+            vtbl[idx].hash32 = (uint32_t)(it.hash ^ (it.hash >> 32));
+            vtbl[idx].off = (uint32_t)(a_off + it.off);
+            vtbl[idx].len = it.len;
+            vtbl[idx].id = it.id;
+            vtbl[idx].pad = 0;
         }
         a_off += vtasks[t].arena_len;
         free(vtasks[t].arena);
@@ -894,7 +1137,7 @@ void *bpe_load_file(
     if (!id_seen) goto fail;
     int32_t unique_ids = 0;
     for (size_t i = 0; i < vcap; i++) {
-        int32_t id = m->vocab_table[i].id;
+        int32_t id = vtbl[i].id;
         if (id >= 0 && !(id_seen[id >> 3] & (1u << (id & 7)))) {
             id_seen[id >> 3] |= (uint8_t)(1u << (id & 7));
             unique_ids++;
@@ -909,6 +1152,7 @@ void *bpe_load_file(
     }
     free(id_seen);
     m->total_vocab_size = unique_ids;
+    m->max_vocab_id = max_id;
     if (out_vocab_size) *out_vocab_size = unique_ids;
 
     if (unk_token && unk_token[0]) {
@@ -990,35 +1234,78 @@ void *bpe_load_file(
         goto fail;
     }
 
-    size_t mcap = next_pow2(total_merges * 2 + 16);
+    size_t mcap = next_pow2((total_merges * 5u) / 3u + 16u);
     m->merge_table = (MergeSlot *)malloc(mcap * sizeof(MergeSlot));
-    if (!m->merge_table) {
+    m->sym_merge_flags = (uint8_t *)calloc((size_t)(max_id + 1), 1);
+    size_t scap = (total_vocab >= 4096u) ? 262144u : 2048u;
+    m->shared_cache = (SharedSlot *)calloc(scap, sizeof(SharedSlot));
+    m->shared_mask = scap - 1u;
+    int16_t *id_to_byte = NULL;
+    if (byte_level && total_merges > 0) {
+        m->byte_pair = (BytePairMerge *)malloc(65536u * sizeof(BytePairMerge));
+        id_to_byte = (int16_t *)malloc((size_t)(max_id + 1) * sizeof(int16_t));
+    }
+    if (!m->merge_table || !m->sym_merge_flags || !m->shared_cache ||
+        (byte_level && total_merges > 0 && (!m->byte_pair || !id_to_byte))) {
+        free(id_to_byte);
         for (int t = 0; t < mg_threads; t++) free(mtasks[t].items);
         goto fail;
     }
-    for (size_t i = 0; i < mcap; i++) m->merge_table[i].key = EMPTY_MERGE_KEY;
+    parallel_memset_ff(m->merge_table, mcap * sizeof(MergeSlot), T);
     m->merge_mask = mcap - 1;
+    if (m->byte_pair) {
+        memset(m->byte_pair, 0xFF, 65536u * sizeof(BytePairMerge));
+        memset(id_to_byte, 0xFF, (size_t)(max_id + 1) * sizeof(int16_t));
+        for (int b = 0; b < 256; b++) {
+            int32_t bid = m->byte_ids[b];
+            if (bid >= 0 && bid <= max_id) id_to_byte[bid] = (int16_t)b;
+        }
+    }
 
+    MergeSlot *mtbl = m->merge_table;
+    size_t mmask = m->merge_mask;
+    uint8_t *sflags = m->sym_merge_flags;
+    BytePairMerge *bpair = m->byte_pair;
     uint32_t rank = 0;
     for (int t = 0; t < mg_threads; t++) {
-        for (size_t i = 0; i < mtasks[t].count; i++) {
-            uint64_t k = mtasks[t].items[i].key;
-            int32_t mid = mtasks[t].items[i].merged_id;
-            size_t idx = (size_t)hash_pair(k) & m->merge_mask;
+        const ParsedMerge *items = mtasks[t].items;
+        size_t cnt = mtasks[t].count;
+        for (size_t i = 0; i < cnt; i++) {
+            if (i + 16 < cnt) {
+                __builtin_prefetch(&mtbl[(size_t)hash_pair(items[i + 16].key) & mmask], 1, 0);
+            }
+            uint64_t k = items[i].key;
+            int32_t mid = items[i].merged_id;
+            int32_t lid = (int32_t)(k >> 32);
+            int32_t rid = (int32_t)(k & 0xFFFFFFFFu);
+            if (lid >= 0 && lid <= max_id) sflags[lid] |= 1u;
+            if (rid >= 0 && rid <= max_id) sflags[rid] |= 2u;
+            if (bpair && lid >= 0 && lid <= max_id && rid >= 0 && rid <= max_id) {
+                int16_t lb = id_to_byte[lid], rb = id_to_byte[rid];
+                if (lb >= 0 && rb >= 0) {
+                    uint32_t bpi = ((uint32_t)lb << 8) | (uint32_t)rb;
+                    if (rank < bpair[bpi].rank) {
+                        bpair[bpi].rank = rank;
+                        bpair[bpi].merged_id = mid;
+                    }
+                }
+            }
+            size_t idx = (size_t)hash_pair(k) & mmask;
             for (;;) {
-                if (m->merge_table[idx].key == EMPTY_MERGE_KEY) {
-                    m->merge_table[idx].key = k;
-                    m->merge_table[idx].rank = rank;
-                    m->merge_table[idx].merged_id = mid;
+                if (mtbl[idx].key == EMPTY_MERGE_KEY) {
+                    mtbl[idx].key = k;
+                    mtbl[idx].rank = rank;
+                    mtbl[idx].merged_id = mid;
                     break;
                 }
-                if (m->merge_table[idx].key == k) break;
-                idx = (idx + 1) & m->merge_mask;
+                if (mtbl[idx].key == k) break;
+                idx = (idx + 1) & mmask;
             }
             rank++;
         }
         free(mtasks[t].items);
     }
+    free(id_to_byte);
 
     munmap((void *)buf, fsize);
     return m;
@@ -1333,48 +1620,31 @@ int32_t bpe_find_docs_with_bitmap(
 
 void bpe_free_buf(void *ptr) { free(ptr); }
 
+/* ShortSlot: 16 bytes, L1d-resident direct-mapped cache for 2 <= len <= 8.
+   meta: bits 0..23 = tok1 (if n==2) or val_arena off (if n>=3); bits 24..27 = len; bits 28..31 = n. */
 typedef struct {
     uint64_t k0;
-    uint32_t k1;
-    uint32_t meta; /* bits 0..21: id_or_off; bits 22..25: len (0=empty, 1..12); bits 26..31: n_ids */
-} HotSlot;
+    int32_t  tok0;
+    uint32_t meta;
+} ShortSlot;
 
 typedef struct {
-    uint32_t hash32;
-    uint32_t key_off;
-    uint32_t val_off;
-    uint8_t  key_len;
-    uint8_t  val_len;
-    uint16_t pad;
-} CacheSlot;
-
-typedef struct {
-    HotSlot *hot;
-    CacheSlot *slots;
-    uint8_t *key_arena;
-    size_t key_len;
-    size_t key_cap;
+    ShortSlot *short_tab;
     int32_t *val_arena;
     size_t val_len;
     size_t val_cap;
 } WordCache;
 
 static int cache_init(WordCache *c) {
-    c->hot = (HotSlot *)calloc(HOT_SLOTS, sizeof(HotSlot));
-    c->slots = (CacheSlot *)calloc(CACHE_SLOTS, sizeof(CacheSlot));
-    c->key_cap = 524288;
-    c->val_cap = 262144;
-    c->key_arena = (uint8_t *)malloc(c->key_cap);
+    c->short_tab = (ShortSlot *)calloc(SHORT_SLOTS, sizeof(ShortSlot));
+    c->val_cap = 16384;
     c->val_arena = (int32_t *)malloc(c->val_cap * sizeof(int32_t));
-    c->key_len = 0;
     c->val_len = 0;
-    return (c->hot && c->slots && c->key_arena && c->val_arena) ? 0 : -1;
+    return (c->short_tab && c->val_arena) ? 0 : -1;
 }
 
 static void cache_free(WordCache *c) {
-    free(c->hot);
-    free(c->slots);
-    free(c->key_arena);
+    free(c->short_tab);
     free(c->val_arena);
 }
 
@@ -1394,67 +1664,119 @@ static inline int cache_append_vals(WordCache *c, const int32_t *vals, int vlen,
     return 0;
 }
 
-static inline void hot_insert_meta(
-    HotSlot *slot, uint64_t k0, uint32_t k1, size_t klen, uint32_t id_or_off, int vlen
+static inline void short_slot_insert(
+    WordCache *c, ShortSlot *ss, uint64_t k0, size_t len, const int32_t *vals, int n_out
 ) {
-    if (vlen <= 0 || vlen > CACHE_MAX_VAL || id_or_off > HOT_VAL_MAX) return;
-    slot->k0 = k0;
-    slot->k1 = k1;
-    slot->meta = id_or_off | ((uint32_t)klen << 22) | ((uint32_t)vlen << 26);
+    if (n_out <= 0 || n_out > 15) return;
+    if (n_out == 1) {
+        ss->k0 = k0;
+        ss->tok0 = vals[0];
+        ss->meta = (1u << 28) | ((uint32_t)len << 24);
+    } else if (n_out == 2 && (uint32_t)vals[1] <= 0xFFFFFFu) {
+        ss->k0 = k0;
+        ss->tok0 = vals[0];
+        ss->meta = (2u << 28) | ((uint32_t)len << 24) | (uint32_t)vals[1];
+    } else {
+        uint32_t voff = 0;
+        if (cache_append_vals(c, vals, n_out, &voff) == 0 && voff <= 0xFFFFFFu) {
+            ss->k0 = k0;
+            ss->tok0 = vals[0];
+            ss->meta = ((uint32_t)n_out << 28) | ((uint32_t)len << 24) | voff;
+        }
+    }
 }
 
-static inline int cache_lookup_voff(
-    const WordCache *c, const uint8_t *key, size_t klen, uint64_t h, const int32_t **vals_out, uint32_t *voff_out
+static inline int bytes_eq_24(const uint8_t *a, const uint8_t *b, size_t n) {
+    if (n >= 8) {
+        uint64_t x, y;
+        memcpy(&x, a, 8);
+        memcpy(&y, b, 8);
+        if (x != y) return 0;
+        if (n >= 16) {
+            memcpy(&x, a + 8, 8);
+            memcpy(&y, b + 8, 8);
+            if (x != y) return 0;
+            if (n > 16) {
+                memcpy(&x, a + n - 8, 8);
+                memcpy(&y, b + n - 8, 8);
+                return x == y;
+            }
+            return 1;
+        }
+        if (n > 8) {
+            memcpy(&x, a + n - 8, 8);
+            memcpy(&y, b + n - 8, 8);
+            return x == y;
+        }
+        return 1;
+    }
+    if (n >= 4) {
+        uint32_t x, y;
+        memcpy(&x, a, 4);
+        memcpy(&y, b, 4);
+        if (x != y) return 0;
+        memcpy(&x, a + n - 4, 4);
+        memcpy(&y, b + n - 4, 4);
+        return x == y;
+    }
+    if (n >= 2) {
+        uint16_t x, y;
+        memcpy(&x, a, 2);
+        memcpy(&y, b, 2);
+        if (x != y) return 0;
+        return a[n - 1] == b[n - 1];
+    }
+    return n == 0 || a[0] == b[0];
+}
+
+/* Insert-once 2-probe lock-free shared cache: seq transitions 0 -> 1 -> 2 at most once per slot, so once
+   seq == 2 the slot is immutable forever — zero fences, zero stack copies, and zero cross-core ping-pong. */
+static inline int shared_cache_lookup(
+    const BpeModel *m, const uint8_t *key, size_t klen, uint64_t h, int32_t *dst
 ) {
-    size_t idx = (size_t)h & CACHE_MASK;
-    uint32_t h32 = (uint32_t)(h ^ (h >> 32));
-    for (int probe = 0; probe < 4; probe++) {
-        const CacheSlot *s = &c->slots[(idx + (size_t)probe) & CACHE_MASK];
-        if (s->key_len == 0) return -1;
-        if (s->hash32 == h32 && s->key_len == klen && memcmp(c->key_arena + s->key_off, key, klen) == 0) {
-            *vals_out = c->val_arena + s->val_off;
-            if (voff_out) *voff_out = s->val_off;
-            return (int)s->val_len;
+    uint16_t h16 = (uint16_t)(h >> 48);
+    size_t idx = (size_t)h & m->shared_mask;
+    for (size_t p = 0; p < 2u; p++) {
+        const SharedSlot *slot = &m->shared_cache[(idx + p) & m->shared_mask];
+        uint32_t sq = __atomic_load_n(&slot->seq, __ATOMIC_ACQUIRE);
+        if (sq == 0u) return -1;
+        if (sq == 2u && slot->hash16 == h16 && slot->klen == (uint8_t)klen && bytes_eq_24(slot->key, key, klen)) {
+            int n = (int)slot->n_out;
+            if (__builtin_expect(n == 1, 1)) {
+                *dst = slot->toks[0];
+                return 1;
+            }
+            if (n == 2) {
+                dst[0] = slot->toks[0];
+                dst[1] = slot->toks[1];
+                return 2;
+            }
+            memcpy(dst, slot->toks, (size_t)n * sizeof(int32_t));
+            return n;
         }
     }
     return -1;
 }
 
-static inline uint32_t cache_insert(
-    WordCache *c, const uint8_t *key, size_t klen, uint64_t h, const int32_t *vals, int vlen, int no_evict
+static inline void shared_cache_insert(
+    const BpeModel *m, const uint8_t *key, size_t klen, uint64_t h, const int32_t *vals, int n_out
 ) {
-    if (klen == 0 || klen > CACHE_MAX_KEY || vlen <= 0 || vlen > CACHE_MAX_VAL) return UINT32_MAX;
-    size_t idx = (size_t)h & CACHE_MASK;
-    size_t target = idx;
-    int found_empty = 0;
-    for (int probe = 0; probe < 4; probe++) {
-        size_t pos = (idx + (size_t)probe) & CACHE_MASK;
-        if (c->slots[pos].key_len == 0) {
-            target = pos;
-            found_empty = 1;
-            break;
+    if (klen == 0 || klen > SHARED_MAX_KEY || n_out <= 0 || n_out > SHARED_MAX_VAL) return;
+    size_t idx = (size_t)h & m->shared_mask;
+    for (size_t p = 0; p < 2u; p++) {
+        SharedSlot *slot = &m->shared_cache[(idx + p) & m->shared_mask];
+        uint32_t expected = __atomic_load_n(&slot->seq, __ATOMIC_RELAXED);
+        if (expected != 0u) continue;
+        if (__atomic_compare_exchange_n(&slot->seq, &expected, 1u, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            slot->hash16 = (uint16_t)(h >> 48);
+            slot->klen = (uint8_t)klen;
+            slot->n_out = (uint8_t)n_out;
+            memcpy(slot->key, key, klen);
+            memcpy(slot->toks, vals, (size_t)n_out * sizeof(int32_t));
+            __atomic_store_n(&slot->seq, 2u, __ATOMIC_RELEASE);
+            return;
         }
     }
-    if (no_evict && !found_empty) return UINT32_MAX;
-    if (c->key_len + klen > c->key_cap) {
-        if (c->key_cap >= (1u << 23)) return UINT32_MAX;
-        size_t ncap = c->key_cap * 2;
-        uint8_t *na = (uint8_t *)realloc(c->key_arena, ncap);
-        if (!na) return UINT32_MAX;
-        c->key_arena = na;
-        c->key_cap = ncap;
-    }
-    uint32_t voff = 0;
-    if (cache_append_vals(c, vals, vlen, &voff) != 0) return UINT32_MAX;
-    uint32_t koff = (uint32_t)c->key_len;
-    memcpy(c->key_arena + koff, key, klen);
-    c->key_len += klen;
-    c->slots[target].hash32 = (uint32_t)(h ^ (h >> 32));
-    c->slots[target].key_off = koff;
-    c->slots[target].val_off = voff;
-    c->slots[target].key_len = (uint8_t)klen;
-    c->slots[target].val_len = (uint8_t)vlen;
-    return voff;
 }
 
 typedef struct {
@@ -1526,13 +1848,13 @@ static inline int idvec_reserve(IdVec *v, size_t extra) {
     return 0;
 }
 
-static int bpe_merge_large(const BpeModel *m, int32_t *syms, int n, IdVec *out) {
+static int32_t *bpe_merge_large_dst(const BpeModel *m, int32_t *syms, int n, int32_t *dst, int32_t *dst_limit) {
     int32_t *prev = (int32_t *)malloc((size_t)n * sizeof(int32_t));
     int32_t *next = (int32_t *)malloc((size_t)n * sizeof(int32_t));
     uint8_t *alive = (uint8_t *)malloc((size_t)n);
     HeapItem *heap = NULL;
     size_t hlen = 0, hcap = 0;
-    if (!prev || !next || !alive) { free(prev); free(next); free(alive); return -1; }
+    if (!prev || !next || !alive) { free(prev); free(next); free(alive); return NULL; }
     for (int i = 0; i < n; i++) {
         prev[i] = i - 1;
         next[i] = (i + 1 < n) ? (i + 1) : -1;
@@ -1575,33 +1897,22 @@ static int bpe_merge_large(const BpeModel *m, int32_t *syms, int n, IdVec *out) 
             }
         }
     }
-    int out_cnt = 0;
-    for (int i = 0; i >= 0; i = next[i]) out_cnt++;
-    if (idvec_reserve(out, (size_t)out_cnt) < 0) goto err;
-    for (int i = 0; i >= 0; i = next[i]) out->buf[out->len++] = syms[i];
+    if (dst_limit) {
+        for (int i = 0; i >= 0 && dst < dst_limit; i = next[i]) *dst++ = syms[i];
+    } else {
+        for (int i = 0; i >= 0; i = next[i]) *dst++ = syms[i];
+    }
     free(heap); free(prev); free(next); free(alive);
-    return 0;
+    return dst;
 err:
     free(heap); free(prev); free(next); free(alive);
-    return -1;
+    return NULL;
 }
 
-static int bpe_merge_and_emit(const BpeModel *m, int32_t *syms, int n, IdVec *out) {
-    if (n <= 0) return 0;
-    if (n == 1) {
-        if (idvec_reserve(out, 1) < 0) return -1;
-        out->buf[out->len++] = syms[0];
-        return 0;
-    }
-    if (n > 64) return bpe_merge_large(m, syms, n, out);
-    uint32_t pr[64];
-    int32_t pm[64];
-    for (int i = 0; i < n - 1; i++) {
-        uint32_t r;
-        int32_t mid = merge_find(m, syms[i], syms[i + 1], &r);
-        pr[i] = (mid >= 0) ? r : UINT32_MAX;
-        pm[i] = mid;
-    }
+static inline int32_t *bpe_merge_small_loop_dst(
+    const BpeModel *m, int32_t *syms, uint32_t *pr, int32_t *pm, int n, int32_t *dst
+) {
+    const uint8_t *sf = m->sym_merge_flags;
     while (n > 1) {
         uint32_t best_r = UINT32_MAX;
         int best_i = -1;
@@ -1612,217 +1923,266 @@ static int bpe_merge_and_emit(const BpeModel *m, int32_t *syms, int n, IdVec *ou
             }
         }
         if (best_i < 0) break;
-        syms[best_i] = pm[best_i];
-        int rem = n - 1 - (best_i + 1);
-        if (rem > 0) {
-            memmove(syms + best_i + 1, syms + best_i + 2, (size_t)rem * sizeof(int32_t));
-            memmove(pr + best_i + 1, pr + best_i + 2, (size_t)(rem - 1) * sizeof(uint32_t));
-            memmove(pm + best_i + 1, pm + best_i + 2, (size_t)(rem - 1) * sizeof(int32_t));
+        int32_t merged = pm[best_i];
+        syms[best_i] = merged;
+        int last = n - 2;
+        for (int j = best_i + 1; j < last; j++) {
+            syms[j] = syms[j + 1];
+            pr[j] = pr[j + 1];
+            pm[j] = pm[j + 1];
+        }
+        if (best_i + 1 <= last) {
+            syms[last] = syms[last + 1];
         }
         n--;
+        uint8_t mf = sf[merged];
         if (best_i > 0) {
-            uint32_t r;
-            int32_t mid = merge_find(m, syms[best_i - 1], syms[best_i], &r);
-            pr[best_i - 1] = (mid >= 0) ? r : UINT32_MAX;
-            pm[best_i - 1] = mid;
+            int32_t left = syms[best_i - 1];
+            if ((mf & 2u) && (sf[left] & 1u)) {
+                uint32_t r;
+                int32_t mid = merge_find(m, left, merged, &r);
+                pr[best_i - 1] = (mid >= 0) ? r : UINT32_MAX;
+                pm[best_i - 1] = mid;
+            } else {
+                pr[best_i - 1] = UINT32_MAX;
+                pm[best_i - 1] = -1;
+            }
         }
         if (best_i < n - 1) {
-            uint32_t r;
-            int32_t mid = merge_find(m, syms[best_i], syms[best_i + 1], &r);
-            pr[best_i] = (mid >= 0) ? r : UINT32_MAX;
-            pm[best_i] = mid;
+            int32_t right = syms[best_i + 1];
+            if ((mf & 1u) && (sf[right] & 2u)) {
+                uint32_t r;
+                int32_t mid = merge_find(m, merged, right, &r);
+                pr[best_i] = (mid >= 0) ? r : UINT32_MAX;
+                pm[best_i] = mid;
+            } else {
+                pr[best_i] = UINT32_MAX;
+                pm[best_i] = -1;
+            }
         }
     }
-    if (idvec_reserve(out, (size_t)n) < 0) return -1;
-    memcpy(out->buf + out->len, syms, (size_t)n * sizeof(int32_t));
-    out->len += (size_t)n;
-    return 0;
+    memcpy(dst, syms, (size_t)n * sizeof(int32_t));
+    return dst + n;
 }
 
-static inline int encode_byte_level_piece(
-    const BpeModel *m, WordCache *cache, const uint8_t *ptr, size_t len, const uint8_t *seg_end, IdVec *out
-) {
-    if (len == 0) return 0;
-    if (len == 1) {
-        if (idvec_reserve(out, 1) < 0) return -1;
-        out->buf[out->len++] = m->byte_ids[ptr[0]];
-        return 0;
+static int32_t *bpe_merge_and_emit_dst(const BpeModel *m, int32_t *syms, int n, int32_t *dst, int32_t *dst_limit) {
+    if (n <= 0) return dst;
+    if (n == 1) {
+        *dst++ = syms[0];
+        return dst;
     }
-    if (len <= HOT_MAX_LEN) {
-        uint64_t k0 = 0;
-        uint32_t k1 = 0;
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-        if (len <= 8) {
-            if (ptr + 8 <= seg_end) {
-                uint64_t w;
-                memcpy(&w, ptr, 8);
-                k0 = w & (UINT64_MAX >> (64 - (len << 3)));
-            } else {
-                memcpy(&k0, ptr, len);
-            }
+    if (n > 64) return bpe_merge_large_dst(m, syms, n, dst, dst_limit);
+    uint32_t pr[64];
+    int32_t pm[64];
+    const uint8_t *sf = m->sym_merge_flags;
+    for (int i = 0; i < n - 1; i++) {
+        int32_t a = syms[i], b = syms[i + 1];
+        if ((sf[a] & 1u) && (sf[b] & 2u)) {
+            uint32_t r;
+            int32_t mid = merge_find(m, a, b, &r);
+            pr[i] = (mid >= 0) ? r : UINT32_MAX;
+            pm[i] = mid;
         } else {
-            memcpy(&k0, ptr, 8);
-            size_t r = len - 8;
-            if (ptr + 12 <= seg_end) {
-                uint32_t w;
-                memcpy(&w, ptr + 8, 4);
-                k1 = w & (UINT32_MAX >> (32 - (r << 3)));
-            } else {
-                memcpy(&k1, ptr + 8, r);
-            }
+            pr[i] = UINT32_MAX;
+            pm[i] = -1;
+        }
+    }
+    return bpe_merge_small_loop_dst(m, syms, pr, pm, n, dst);
+}
+
+static inline int32_t *bpe_merge_byte_level_small_dst(
+    const BpeModel *m, const uint8_t *ptr, int n, int32_t *dst
+) {
+    const BytePairMerge *bp = m->byte_pair;
+    if (__builtin_expect(!bp, 0)) {
+        for (int i = 0; i < n; i++) dst[i] = m->byte_ids[ptr[i]];
+        return dst + n;
+    }
+    if (n == 2) {
+        BytePairMerge e = bp[((uint32_t)ptr[0] << 8) | ptr[1]];
+        if (e.merged_id >= 0) {
+            *dst++ = e.merged_id;
+            return dst;
+        }
+        dst[0] = m->byte_ids[ptr[0]];
+        dst[1] = m->byte_ids[ptr[1]];
+        return dst + 2;
+    }
+    int32_t syms[64];
+    uint32_t pr[64];
+    int32_t pm[64];
+    for (int i = 0; i < n; i++) syms[i] = m->byte_ids[ptr[i]];
+    for (int i = 0; i < n - 1; i++) {
+        BytePairMerge e = bp[((uint32_t)ptr[i] << 8) | ptr[i + 1]];
+        pr[i] = e.rank;
+        pm[i] = e.merged_id;
+    }
+    return bpe_merge_small_loop_dst(m, syms, pr, pm, n, dst);
+}
+
+static const uint64_t KEY_MASK_LO[9] = {
+    0ULL, 0xFFULL, 0xFFFFULL, 0xFFFFFFULL, 0xFFFFFFFFULL,
+    0xFFFFFFFFFFULL, 0xFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFULL, UINT64_MAX
+};
+
+static inline int32_t *encode_byte_level_piece_dst(
+    const BpeModel *m, WordCache *cache, const uint8_t *ptr, size_t len, const uint8_t *seg_end,
+    int32_t *dst, int32_t *dst_limit
+) {
+    if (len == 0) return dst;
+    if (len == 1) {
+        *dst++ = m->byte_ids[ptr[0]];
+        return dst;
+    }
+    if (__builtin_expect(len <= 8u, 1)) {
+        uint64_t k0 = 0;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        if (__builtin_expect(ptr + 8 <= seg_end, 1)) {
+            uint64_t w0;
+            memcpy(&w0, ptr, 8);
+            k0 = w0 & KEY_MASK_LO[len];
+        } else {
+            memcpy(&k0, ptr, len);
         }
 #else
-        if (len <= 8) {
-            memcpy(&k0, ptr, len);
-        } else {
-            memcpy(&k0, ptr, 8);
-            memcpy(&k1, ptr + 8, len - 8);
-        }
+        memcpy(&k0, ptr, len);
 #endif
-        size_t hidx = (size_t)(((k0 ^ ((uint64_t)k1 << 17) ^ ((uint64_t)len << 56)) * 0x9E3779B97F4A7C15ULL) >> HOT_SHIFT);
-        HotSlot *slot = &cache->hot[hidx];
-        uint32_t meta = slot->meta;
-        if (((meta >> 22) & 0xFu) == (uint32_t)len && slot->k0 == k0 && slot->k1 == k1) {
-            int n = (int)(meta >> 26);
-            uint32_t id_or_off = meta & HOT_VAL_MAX;
-            if (n == 1) {
-                if (idvec_reserve(out, 1) < 0) return -1;
-                out->buf[out->len++] = (int32_t)id_or_off;
-                return 0;
+        size_t si = (size_t)(((k0 ^ ((uint64_t)len << 56)) * 0x9E3779B97F4A7C15ULL) >> SHORT_SHIFT);
+        ShortSlot *ss = &cache->short_tab[si];
+        uint32_t want1 = (1u << 28) | ((uint32_t)len << 24);
+        if (__builtin_expect(ss->k0 == k0 && (ss->meta & 0xFF000000u) == want1, 1)) {
+            *dst++ = ss->tok0;
+            return dst;
+        }
+        if (__builtin_expect(ss->k0 == k0 && ((ss->meta >> 24) & 0xFu) == (uint32_t)len, 0)) {
+            uint32_t n = ss->meta >> 28;
+            if (n == 2u) {
+                dst[0] = ss->tok0;
+                dst[1] = (int32_t)(ss->meta & 0xFFFFFFu);
+                return dst + 2;
             }
-            if (idvec_reserve(out, (size_t)n) < 0) return -1;
-            memcpy(out->buf + out->len, cache->val_arena + id_or_off, (size_t)n * sizeof(int32_t));
-            out->len += (size_t)n;
-            return 0;
+            memcpy(dst, cache->val_arena + (ss->meta & 0xFFFFFFu), (size_t)n * sizeof(int32_t));
+            return dst + n;
         }
         uint64_t h = hash_bytes(ptr, len);
+        int n_sh = shared_cache_lookup(m, ptr, len, h, dst);
+        if (n_sh > 0) {
+            short_slot_insert(cache, ss, k0, len, dst, n_sh);
+            return dst + n_sh;
+        }
+        VocabSlot *vslot = NULL;
         if (m->ignore_merges) {
             int32_t vid = vocab_find_hashed(m, ptr, len, h);
             if (vid >= 0) {
-                if (idvec_reserve(out, 1) < 0) return -1;
-                out->buf[out->len++] = vid;
-                hot_insert_meta(slot, k0, k1, len, (uint32_t)vid, 1);
-                return 0;
+                *dst++ = vid;
+                shared_cache_insert(m, ptr, len, h, &vid, 1);
+                ss->k0 = k0;
+                ss->tok0 = vid;
+                ss->meta = want1;
+                return dst;
+            }
+        } else {
+            vslot = vocab_find_slot_hashed(m, ptr, len, h);
+            if (vslot && __atomic_load_n(&vslot->pad, __ATOMIC_RELAXED) == 1) {
+                int32_t vid = vslot->id;
+                *dst++ = vid;
+                shared_cache_insert(m, ptr, len, h, &vid, 1);
+                ss->k0 = k0;
+                ss->tok0 = vid;
+                ss->meta = want1;
+                return dst;
             }
         }
-        const int32_t *cached = NULL;
-        uint32_t voff = 0;
-        int n_cached = cache_lookup_voff(cache, ptr, len, h, &cached, &voff);
-        if (n_cached > 0) {
-            if (idvec_reserve(out, (size_t)n_cached) < 0) return -1;
-            memcpy(out->buf + out->len, cached, (size_t)n_cached * sizeof(int32_t));
-            out->len += (size_t)n_cached;
-            uint32_t payload = (n_cached == 1) ? (uint32_t)cached[0] : voff;
-            hot_insert_meta(slot, k0, k1, len, payload, n_cached);
-            return 0;
+        int32_t *before = dst;
+        dst = bpe_merge_byte_level_small_dst(m, ptr, (int)len, dst);
+        int n_out = (int)(dst - before);
+        if (vslot && n_out == 1 && before[0] == vslot->id) {
+            __atomic_store_n(&vslot->pad, 1, __ATOMIC_RELAXED);
         }
-        size_t before = out->len;
-        int32_t syms[HOT_MAX_LEN];
-        for (size_t i = 0; i < len; i++) syms[i] = m->byte_ids[ptr[i]];
-        if (bpe_merge_and_emit(m, syms, (int)len, out) < 0) return -1;
-        int n_out = (int)(out->len - before);
-        uint32_t cvoff = cache_insert(cache, ptr, len, h, out->buf + before, n_out, 0);
-        if (n_out == 1) {
-            hot_insert_meta(slot, k0, k1, len, (uint32_t)out->buf[before], 1);
-        } else if (cvoff != UINT32_MAX) {
-            hot_insert_meta(slot, k0, k1, len, cvoff, n_out);
-        } else if (cache_append_vals(cache, out->buf + before, n_out, &voff) == 0) {
-            hot_insert_meta(slot, k0, k1, len, voff, n_out);
-        }
-        return 0;
+        shared_cache_insert(m, ptr, len, h, before, n_out);
+        short_slot_insert(cache, ss, k0, len, before, n_out);
+        return dst;
     }
 
     uint64_t h = hash_bytes(ptr, len);
-    if (len <= CACHE_MAX_KEY) {
-        const int32_t *cached = NULL;
-        int n_cached = cache_lookup_voff(cache, ptr, len, h, &cached, NULL);
-        if (n_cached > 0) {
-            if (idvec_reserve(out, (size_t)n_cached) < 0) return -1;
-            memcpy(out->buf + out->len, cached, (size_t)n_cached * sizeof(int32_t));
-            out->len += (size_t)n_cached;
-            return 0;
-        }
+    if (__builtin_expect(len <= SHARED_MAX_KEY, 1)) {
+        int n_sh = shared_cache_lookup(m, ptr, len, h, dst);
+        if (n_sh > 0) return dst + n_sh;
     }
+    VocabSlot *vslot = NULL;
     if (m->ignore_merges) {
         int32_t vid = vocab_find_hashed(m, ptr, len, h);
         if (vid >= 0) {
-            if (idvec_reserve(out, 1) < 0) return -1;
-            out->buf[out->len++] = vid;
-            if (len <= CACHE_MAX_KEY) cache_insert(cache, ptr, len, h, &vid, 1, 1);
-            return 0;
+            *dst++ = vid;
+            if (len <= SHARED_MAX_KEY) shared_cache_insert(m, ptr, len, h, &vid, 1);
+            return dst;
+        }
+    } else if (len <= SHARED_MAX_KEY) {
+        vslot = vocab_find_slot_hashed(m, ptr, len, h);
+        if (vslot && __atomic_load_n(&vslot->pad, __ATOMIC_RELAXED) == 1) {
+            int32_t vid = vslot->id;
+            *dst++ = vid;
+            shared_cache_insert(m, ptr, len, h, &vid, 1);
+            return dst;
         }
     }
-    size_t before = out->len;
+    int32_t *before = dst;
     if (len <= 64) {
-        int32_t syms[64];
-        for (size_t i = 0; i < len; i++) syms[i] = m->byte_ids[ptr[i]];
-        if (bpe_merge_and_emit(m, syms, (int)len, out) < 0) return -1;
-    } else {
-        int32_t *syms = (int32_t *)malloc(len * sizeof(int32_t));
-        if (!syms) return -1;
-        for (size_t i = 0; i < len; i++) syms[i] = m->byte_ids[ptr[i]];
-        int rc = bpe_merge_and_emit(m, syms, (int)len, out);
-        free(syms);
-        if (rc < 0) return -1;
+        dst = bpe_merge_byte_level_small_dst(m, ptr, (int)len, dst);
+        int n_out = (int)(dst - before);
+        if (vslot && n_out == 1 && before[0] == vslot->id) {
+            __atomic_store_n(&vslot->pad, 1, __ATOMIC_RELAXED);
+        }
+        if (len <= SHARED_MAX_KEY) shared_cache_insert(m, ptr, len, h, before, n_out);
+        return dst;
     }
-    if (len <= CACHE_MAX_KEY) {
-        cache_insert(cache, ptr, len, h, out->buf + before, (int)(out->len - before), 0);
-    }
-    return 0;
+    int32_t *syms = (int32_t *)malloc(len * sizeof(int32_t));
+    if (!syms) return NULL;
+    for (size_t i = 0; i < len; i++) syms[i] = m->byte_ids[ptr[i]];
+    dst = bpe_merge_and_emit_dst(m, syms, (int)len, dst, dst_limit);
+    free(syms);
+    return dst;
 }
 
-static int encode_gemma_chunk(
-    const BpeModel *m, WordCache *cache, const uint8_t *ptr, size_t len, IdVec *out
+static int32_t *encode_gemma_chunk_dst(
+    const BpeModel *m, WordCache *cache, const uint8_t *ptr, size_t len, int32_t *dst, int32_t *dst_limit
 ) {
-    if (len == 0) return 0;
-    HotSlot *hot_slot = NULL;
+    if (len == 0) return dst;
+    ShortSlot *ss = NULL;
     uint64_t hk0 = 0;
-    uint32_t hk1 = 0;
-    if (len <= HOT_MAX_LEN) {
-        if (len <= 8) {
-            memcpy(&hk0, ptr, len);
-        } else {
-            memcpy(&hk0, ptr, 8);
-            memcpy(&hk1, ptr + 8, len - 8);
+    if (len >= 2u && len <= 8u) {
+        memcpy(&hk0, ptr, len);
+        size_t si = (size_t)(((hk0 ^ ((uint64_t)len << 56)) * 0x9E3779B97F4A7C15ULL) >> SHORT_SHIFT);
+        ss = &cache->short_tab[si];
+        uint32_t want1 = (1u << 28) | ((uint32_t)len << 24);
+        if (ss->k0 == hk0 && (ss->meta & 0xFF000000u) == want1) {
+            *dst++ = ss->tok0;
+            return dst;
         }
-        size_t hidx = (size_t)(((hk0 ^ ((uint64_t)hk1 << 17) ^ ((uint64_t)len << 56)) * 0x9E3779B97F4A7C15ULL) >> HOT_SHIFT);
-        hot_slot = &cache->hot[hidx];
-        uint32_t meta = hot_slot->meta;
-        if (((meta >> 22) & 0xFu) == (uint32_t)len && hot_slot->k0 == hk0 && hot_slot->k1 == hk1) {
-            int n = (int)(meta >> 26);
-            uint32_t id_or_off = meta & HOT_VAL_MAX;
-            if (n == 1) {
-                if (idvec_reserve(out, 1) < 0) return -1;
-                out->buf[out->len++] = (int32_t)id_or_off;
-                return 0;
+        if (ss->k0 == hk0 && ((ss->meta >> 24) & 0xFu) == (uint32_t)len) {
+            uint32_t n = ss->meta >> 28;
+            if (n == 2u) {
+                dst[0] = ss->tok0;
+                dst[1] = (int32_t)(ss->meta & 0xFFFFFFu);
+                return dst + 2;
             }
-            if (idvec_reserve(out, (size_t)n) < 0) return -1;
-            memcpy(out->buf + out->len, cache->val_arena + id_or_off, (size_t)n * sizeof(int32_t));
-            out->len += (size_t)n;
-            return 0;
+            memcpy(dst, cache->val_arena + (ss->meta & 0xFFFFFFu), (size_t)n * sizeof(int32_t));
+            return dst + n;
         }
     }
     uint64_t h = 0;
-    if (len <= CACHE_MAX_KEY) {
+    if (len <= SHARED_MAX_KEY) {
         h = hash_bytes(ptr, len);
-        const int32_t *cached = NULL;
-        uint32_t voff = 0;
-        int n_cached = cache_lookup_voff(cache, ptr, len, h, &cached, &voff);
-        if (n_cached > 0) {
-            if (idvec_reserve(out, (size_t)n_cached) < 0) return -1;
-            memcpy(out->buf + out->len, cached, (size_t)n_cached * sizeof(int32_t));
-            out->len += (size_t)n_cached;
-            if (hot_slot) {
-                uint32_t payload = (n_cached == 1) ? (uint32_t)cached[0] : voff;
-                hot_insert_meta(hot_slot, hk0, hk1, len, payload, n_cached);
-            }
-            return 0;
+        int n_sh = shared_cache_lookup(m, ptr, len, h, dst);
+        if (n_sh > 0) {
+            if (ss) short_slot_insert(cache, ss, hk0, len, dst, n_sh);
+            return dst + n_sh;
         }
     }
     size_t max_syms = len * 4 + 4;
     int32_t stack_syms[256];
     int32_t *syms = (max_syms <= 256) ? stack_syms : (int32_t *)malloc(max_syms * sizeof(int32_t));
-    if (!syms) return -1;
+    if (!syms) return NULL;
     int32_t ms_id = m->metaspace_id;
     int ns = 0;
     const uint8_t *p = ptr, *end = ptr + len;
@@ -1858,22 +2218,76 @@ static int encode_gemma_chunk(
         }
         p += clen;
     }
-    size_t before = out->len;
-    int rc = bpe_merge_and_emit(m, syms, ns, out);
+    int32_t *before = dst;
+    dst = bpe_merge_and_emit_dst(m, syms, ns, dst, dst_limit);
     if (syms != stack_syms) free(syms);
-    if (rc < 0) return -1;
-    int n_out = (int)(out->len - before);
-    if (len <= CACHE_MAX_KEY) {
-        uint32_t cvoff = cache_insert(cache, ptr, len, h, out->buf + before, n_out, 0);
-        if (hot_slot) {
-            if (n_out == 1) {
-                hot_insert_meta(hot_slot, hk0, hk1, len, (uint32_t)out->buf[before], 1);
-            } else if (cvoff != UINT32_MAX) {
-                hot_insert_meta(hot_slot, hk0, hk1, len, cvoff, n_out);
-            }
-        }
+    if (!dst) return NULL;
+    int n_out = (int)(dst - before);
+    if (len <= SHARED_MAX_KEY && (!dst_limit || dst < dst_limit)) {
+        shared_cache_insert(m, ptr, len, h, before, n_out);
+        if (ss) short_slot_insert(cache, ss, hk0, len, before, n_out);
     }
-    return 0;
+    return dst;
+}
+
+static inline const uint8_t *scan_ascii_lower(const uint8_t *q, const uint8_t *end) {
+#if defined(__AVX2__)
+    if (__builtin_expect(q + 32 <= end, 1)) {
+        const __m256i voff = _mm256_set1_epi8((char)(uint8_t)('a' + 128));
+        const __m256i vlim = _mm256_set1_epi8((char)(-128 + 26));
+        do {
+            __m256i v = _mm256_loadu_si256((const __m256i *)q);
+            __m256i is_lo = _mm256_cmpgt_epi8(vlim, _mm256_sub_epi8(v, voff));
+            uint32_t m = ~(uint32_t)_mm256_movemask_epi8(is_lo);
+            if (__builtin_expect(m != 0, 1)) return q + __builtin_ctz(m);
+            q += 32;
+        } while (q + 32 <= end);
+    }
+#elif defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    while (__builtin_expect(q + 8 <= end, 1)) {
+        uint64_t w;
+        memcpy(&w, q, 8);
+        uint64_t v = w & 0x7F7F7F7F7F7F7F7FULL;
+        uint64_t ge_a = (v | 0x8080808080808080ULL) - 0x6161616161616161ULL;
+        uint64_t gt_z = v + 0x0505050505050505ULL;
+        uint64_t non_lo = (w | ~ge_a | gt_z) & 0x8080808080808080ULL;
+        if (__builtin_expect(non_lo != 0, 1)) return q + (__builtin_ctzll(non_lo) >> 3);
+        q += 8;
+    }
+#endif
+    while (q < end && (uint8_t)(*q - 'a') < 26u) q++;
+    return q;
+}
+
+static inline const uint8_t *scan_ascii_alpha(const uint8_t *q, const uint8_t *end) {
+#if defined(__AVX2__)
+    if (__builtin_expect(q + 32 <= end, 1)) {
+        const __m256i v20 = _mm256_set1_epi8(0x20);
+        const __m256i voff = _mm256_set1_epi8((char)(uint8_t)('a' + 128));
+        const __m256i vlim = _mm256_set1_epi8((char)(-128 + 26));
+        do {
+            __m256i v = _mm256_or_si256(_mm256_loadu_si256((const __m256i *)q), v20);
+            __m256i is_al = _mm256_cmpgt_epi8(vlim, _mm256_sub_epi8(v, voff));
+            uint32_t m = ~(uint32_t)_mm256_movemask_epi8(is_al);
+            if (__builtin_expect(m != 0, 1)) return q + __builtin_ctz(m);
+            q += 32;
+        } while (q + 32 <= end);
+    }
+#elif defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    while (__builtin_expect(q + 8 <= end, 1)) {
+        uint64_t w;
+        memcpy(&w, q, 8);
+        uint64_t wl = w | 0x2020202020202020ULL;
+        uint64_t v = wl & 0x7F7F7F7F7F7F7F7FULL;
+        uint64_t ge_a = (v | 0x8080808080808080ULL) - 0x6161616161616161ULL;
+        uint64_t gt_z = v + 0x0505050505050505ULL;
+        uint64_t non_al = (wl | ~ge_a | gt_z) & 0x8080808080808080ULL;
+        if (__builtin_expect(non_al != 0, 1)) return q + (__builtin_ctzll(non_al) >> 3);
+        q += 8;
+    }
+#endif
+    while (q < end && (uint8_t)((*q | 0x20u) - 'a') < 26u) q++;
+    return q;
 }
 
 static inline size_t match_contraction(const uint8_t *p, const uint8_t *end) {
@@ -1936,46 +2350,9 @@ static inline const uint8_t *match_ws_branches(const uint8_t *ucat, const uint8_
     return q;
 }
 
-static inline const uint8_t *next_pretoken_tekken_o200k(
+static const uint8_t *next_pretoken_tekken_o200k_slow(
     const uint8_t *ucat, const uint8_t *p, const uint8_t *end, int is_o200k
 ) {
-    uint8_t b0 = *p;
-    if (b0 < 0x80) {
-        if (b0 == ' ' && p + 1 < end) {
-            uint8_t b1 = p[1];
-            if (b1 >= 'a' && b1 <= 'z') {
-                const uint8_t *q = p + 2;
-                while (q < end && *q >= 'a' && *q <= 'z') q++;
-                if (q == end || (*q < 0x80 && (!is_o200k || *q != '\''))) return q;
-            } else if (b1 >= 'A' && b1 <= 'Z') {
-                const uint8_t *q = p + 2;
-                while (q < end && *q >= 'A' && *q <= 'Z') q++;
-                while (q < end && *q >= 'a' && *q <= 'z') q++;
-                if (q == end || (*q < 0x80 && (!is_o200k || *q != '\''))) return q;
-            }
-        } else if (b0 >= 'a' && b0 <= 'z') {
-            const uint8_t *q = p + 1;
-            while (q < end && *q >= 'a' && *q <= 'z') q++;
-            if (q == end || (*q < 0x80 && (!is_o200k || *q != '\''))) return q;
-        } else if (b0 >= 'A' && b0 <= 'Z') {
-            const uint8_t *q = p + 1;
-            while (q < end && *q >= 'A' && *q <= 'Z') q++;
-            while (q < end && *q >= 'a' && *q <= 'z') q++;
-            if (q == end || (*q < 0x80 && (!is_o200k || *q != '\''))) return q;
-        } else if (b0 >= '0' && b0 <= '9') {
-            if (!is_o200k) return p + 1;
-            const uint8_t *q = p + 1;
-            if (q < end && *q >= '0' && *q <= '9') {
-                q++;
-                if (q < end && *q >= '0' && *q <= '9') q++;
-            }
-            if (q == end || *q < 0x80) return q;
-        } else if (b0 == '\n') {
-            if (p + 1 == end || (p[1] >= 0x21 && p[1] < 0x80)) return p + 1;
-        } else if (b0 != ' ' && b0 != '\r' && b0 != '\t' && b0 != '\v' && b0 != '\f') {
-            if (p + 1 == end || p[1] == ' ' || p[1] == '\t' || (p[1] >= '0' && p[1] <= '9')) return p + 1;
-        }
-    }
     uint32_t cp0;
     size_t len0 = utf8_decode(p, end, &cp0);
     uint8_t c0 = ucat[cp0];
@@ -2042,25 +2419,163 @@ static inline const uint8_t *next_pretoken_tekken_o200k(
     return match_ws_branches(ucat, p, end);
 }
 
+static inline int is_ascii_punct(uint8_t c) {
+    return c < 0x80 && (uint8_t)((c | 0x20u) - 'a') >= 26u && (uint8_t)(c - '0') >= 10u &&
+           c != ' ' && (uint8_t)(c - '\t') >= 5u;
+}
+
+static inline const uint8_t *next_pretoken_tekken(
+    const uint8_t *ucat, const uint8_t *p, const uint8_t *end
+) {
+    uint8_t b0 = *p;
+    if (__builtin_expect(b0 < 0x80, 1)) {
+        if (__builtin_expect(b0 == ' ' && p + 1 < end, 1)) {
+            uint8_t b1 = p[1];
+            if (__builtin_expect((uint8_t)(b1 - 'a') < 26u, 1)) {
+                const uint8_t *q = scan_ascii_lower(p + 2, end);
+                if (__builtin_expect(q == end || *q < 0x80, 1)) return q;
+            } else if ((uint8_t)(b1 - 'A') < 26u) {
+                const uint8_t *q = p + 2;
+                while (q < end && (uint8_t)(*q - 'A') < 26u) q++;
+                q = scan_ascii_lower(q, end);
+                if (__builtin_expect(q == end || *q < 0x80, 1)) return q;
+            } else if ((uint8_t)(b1 - '0') < 10u) {
+                return p + 1;
+            } else if (is_ascii_punct(b1)) {
+                const uint8_t *q = p + 2;
+                while (q < end && is_ascii_punct(*q)) q++;
+                if (__builtin_expect(q == end || *q < 0x80, 1)) {
+                    while (q < end && (*q == '\r' || *q == '\n' || *q == '/')) q++;
+                    return q;
+                }
+            }
+        } else if ((uint8_t)(b0 - 'a') < 26u) {
+            const uint8_t *q = scan_ascii_lower(p + 1, end);
+            if (__builtin_expect(q == end || *q < 0x80, 1)) return q;
+        } else if ((uint8_t)(b0 - 'A') < 26u) {
+            const uint8_t *q = p + 1;
+            while (q < end && (uint8_t)(*q - 'A') < 26u) q++;
+            q = scan_ascii_lower(q, end);
+            if (__builtin_expect(q == end || *q < 0x80, 1)) return q;
+        } else if ((uint8_t)(b0 - '0') < 10u) {
+            return p + 1;
+        } else if (b0 == '\n') {
+            const uint8_t *q = p + 1;
+            while (q < end && (*q == '\n' || *q == '\r')) q++;
+            if (q == end || (*q >= 0x21 && *q < 0x80)) return q;
+        } else if (b0 != ' ' && b0 != '\r' && b0 != '\t' && b0 != '\v' && b0 != '\f') {
+            if (p + 1 == end) return p + 1;
+            uint8_t b1 = p[1];
+            if (b1 < 0x80) {
+                if ((uint8_t)(b1 - 'a') < 26u) {
+                    const uint8_t *q = scan_ascii_lower(p + 2, end);
+                    if (__builtin_expect(q == end || *q < 0x80, 1)) return q;
+                } else if ((uint8_t)(b1 - 'A') < 26u) {
+                    const uint8_t *q = p + 2;
+                    while (q < end && (uint8_t)(*q - 'A') < 26u) q++;
+                    q = scan_ascii_lower(q, end);
+                    if (__builtin_expect(q == end || *q < 0x80, 1)) return q;
+                } else {
+                    const uint8_t *q = p + 1;
+                    while (q < end && is_ascii_punct(*q)) q++;
+                    if (__builtin_expect(q == end || *q < 0x80, 1)) {
+                        while (q < end && (*q == '\r' || *q == '\n' || *q == '/')) q++;
+                        return q;
+                    }
+                }
+            }
+        }
+    }
+    return next_pretoken_tekken_o200k_slow(ucat, p, end, 0);
+}
+
+static inline const uint8_t *next_pretoken_o200k(
+    const uint8_t *ucat, const uint8_t *p, const uint8_t *end
+) {
+    uint8_t b0 = *p;
+    if (__builtin_expect(b0 < 0x80, 1)) {
+        if (__builtin_expect(b0 == ' ' && p + 1 < end, 1)) {
+            uint8_t b1 = p[1];
+            if (__builtin_expect((uint8_t)(b1 - 'a') < 26u, 1)) {
+                const uint8_t *q = scan_ascii_lower(p + 2, end);
+                if (__builtin_expect(q == end || *q < 0x80, 1)) return q + match_contraction(q, end);
+            } else if ((uint8_t)(b1 - 'A') < 26u) {
+                const uint8_t *q = p + 2;
+                while (q < end && (uint8_t)(*q - 'A') < 26u) q++;
+                q = scan_ascii_lower(q, end);
+                if (__builtin_expect(q == end || *q < 0x80, 1)) return q + match_contraction(q, end);
+            } else if ((uint8_t)(b1 - '0') < 10u) {
+                return p + 1;
+            } else if (is_ascii_punct(b1)) {
+                const uint8_t *q = p + 2;
+                while (q < end && is_ascii_punct(*q)) q++;
+                if (__builtin_expect(q == end || *q < 0x80, 1)) {
+                    while (q < end && (*q == '\r' || *q == '\n' || *q == '/')) q++;
+                    return q;
+                }
+            }
+        } else if ((uint8_t)(b0 - 'a') < 26u) {
+            const uint8_t *q = scan_ascii_lower(p + 1, end);
+            if (__builtin_expect(q == end || *q < 0x80, 1)) return q + match_contraction(q, end);
+        } else if ((uint8_t)(b0 - 'A') < 26u) {
+            const uint8_t *q = p + 1;
+            while (q < end && (uint8_t)(*q - 'A') < 26u) q++;
+            q = scan_ascii_lower(q, end);
+            if (__builtin_expect(q == end || *q < 0x80, 1)) return q + match_contraction(q, end);
+        } else if ((uint8_t)(b0 - '0') < 10u) {
+            const uint8_t *q = p + 1;
+            if (q < end && (uint8_t)(*q - '0') < 10u) {
+                q++;
+                if (q < end && (uint8_t)(*q - '0') < 10u) q++;
+            }
+            if (q == end || *q < 0x80) return q;
+        } else if (b0 == '\n') {
+            const uint8_t *q = p + 1;
+            while (q < end && (*q == '\n' || *q == '\r')) q++;
+            if (q == end || (*q >= 0x21 && *q < 0x80)) return q;
+        } else if (b0 != ' ' && b0 != '\r' && b0 != '\t' && b0 != '\v' && b0 != '\f') {
+            if (p + 1 == end) return p + 1;
+            uint8_t b1 = p[1];
+            if (b1 < 0x80) {
+                if ((uint8_t)(b1 - 'a') < 26u) {
+                    const uint8_t *q = scan_ascii_lower(p + 2, end);
+                    if (__builtin_expect(q == end || *q < 0x80, 1)) return q + match_contraction(q, end);
+                } else if ((uint8_t)(b1 - 'A') < 26u) {
+                    const uint8_t *q = p + 2;
+                    while (q < end && (uint8_t)(*q - 'A') < 26u) q++;
+                    q = scan_ascii_lower(q, end);
+                    if (__builtin_expect(q == end || *q < 0x80, 1)) return q + match_contraction(q, end);
+                } else {
+                    const uint8_t *q = p + 1;
+                    while (q < end && is_ascii_punct(*q)) q++;
+                    if (__builtin_expect(q == end || *q < 0x80, 1)) {
+                        while (q < end && (*q == '\r' || *q == '\n' || *q == '/')) q++;
+                        return q;
+                    }
+                }
+            }
+        }
+    }
+    return next_pretoken_tekken_o200k_slow(ucat, p, end, 1);
+}
+
 static inline const uint8_t *next_pretoken_cl100k_qwen(
     const uint8_t *ucat, const uint8_t *p, const uint8_t *end
 ) {
     uint8_t b0 = *p;
-    if (b0 < 0x80) {
-        if (b0 == ' ' && p + 1 < end && ((p[1] >= 'a' && p[1] <= 'z') || (p[1] >= 'A' && p[1] <= 'Z'))) {
-            const uint8_t *q = p + 2;
-            while (q < end && ((*q >= 'a' && *q <= 'z') || (*q >= 'A' && *q <= 'Z'))) q++;
-            if (q == end || *q < 0x80) return q;
-        } else if ((b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z')) {
-            const uint8_t *q = p + 1;
-            while (q < end && ((*q >= 'a' && *q <= 'z') || (*q >= 'A' && *q <= 'Z'))) q++;
-            if (q == end || *q < 0x80) return q;
-        } else if (b0 >= '0' && b0 <= '9') {
+    if (__builtin_expect(b0 < 0x80, 1)) {
+        if (b0 == ' ' && p + 1 < end && (uint8_t)((p[1] | 0x20u) - 'a') < 26u) {
+            const uint8_t *q = scan_ascii_alpha(p + 2, end);
+            if (__builtin_expect(q == end || *q < 0x80, 1)) return q;
+        } else if ((uint8_t)((b0 | 0x20u) - 'a') < 26u) {
+            const uint8_t *q = scan_ascii_alpha(p + 1, end);
+            if (__builtin_expect(q == end || *q < 0x80, 1)) return q;
+        } else if ((uint8_t)(b0 - '0') < 10u) {
             return p + 1;
         } else if (b0 == '\n') {
             if (p + 1 == end || (p[1] >= 0x21 && p[1] < 0x80)) return p + 1;
         } else if (b0 != ' ' && b0 != '\r' && b0 != '\t' && b0 != '\v' && b0 != '\f' && b0 != '\'') {
-            if (p + 1 == end || p[1] == ' ' || p[1] == '\t' || (p[1] >= '0' && p[1] <= '9')) return p + 1;
+            if (p + 1 == end || p[1] == ' ' || p[1] == '\t' || (uint8_t)(p[1] - '0') < 10u) return p + 1;
         }
     }
     size_t cm = match_contraction(p, end);
@@ -2118,41 +2633,122 @@ static inline const uint8_t *next_pretoken_cl100k_qwen(
     return match_ws_branches(ucat, p, end);
 }
 
-static int encode_segment(
-    const BpeModel *m, WordCache *cache, const uint8_t *seg, const uint8_t *seg_end, IdVec *out
+static inline int32_t *encode_tekken_segment_dst(
+    const BpeModel *m, WordCache *cache, const uint8_t *seg, const uint8_t *seg_end,
+    int32_t *dst, int32_t *dst_limit
 ) {
-    if (seg >= seg_end) return 0;
-    if (m->mode == MODE_GEMMA_SP) {
-        const uint8_t *c_start = seg;
-        const uint8_t *p = seg + 1;
-        while (p < seg_end) {
-            uint8_t prev = p[-1], cur = p[0];
-            if ((prev < 128 && m->cut_before_space[prev] && cur == ' ') ||
-                (prev == '\n' && cur < 128 && m->cut_after_nl[cur])) {
-                if (encode_gemma_chunk(m, cache, c_start, (size_t)(p - c_start), out) < 0) return -1;
-                c_start = p;
-            }
-            p++;
-        }
-        return encode_gemma_chunk(m, cache, c_start, (size_t)(seg_end - c_start), out);
-    }
     const uint8_t *ucat = m->ucat;
     const uint8_t *p = seg;
-    if (m->mode == MODE_CL100K_QWEN) {
-        while (p < seg_end) {
-            const uint8_t *nxt = next_pretoken_cl100k_qwen(ucat, p, seg_end);
-            if (encode_byte_level_piece(m, cache, p, (size_t)(nxt - p), seg_end, out) < 0) return -1;
-            p = nxt;
+    const ShortSlot *short_tab = cache->short_tab;
+    while (p < seg_end && (!dst_limit || dst < dst_limit)) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        if (__builtin_expect(p + 8 <= seg_end, 1)) {
+            uint64_t w0;
+            memcpy(&w0, p, 8);
+            if (__builtin_expect((uint8_t)w0 == 0x20u && (uint8_t)((uint8_t)(w0 >> 8) - 0x61u) < 26u, 1)) {
+                uint64_t hi = w0 >> 16;
+                uint64_t v = hi & 0x7F7F7F7F7F7F7F7FULL;
+                uint64_t ge_a = (v | 0x8080808080808080ULL) - 0x6161616161616161ULL;
+                uint64_t gt_z = v + 0x0505050505050505ULL;
+                uint64_t non_lo = (hi | ~ge_a | gt_z) & 0x0000808080808080ULL;
+                if (__builtin_expect(non_lo != 0u, 1)) {
+                    size_t len = 2u + (size_t)(__builtin_ctzll(non_lo) >> 3);
+                    if (__builtin_expect(((w0 >> (len << 3)) & 0x80u) == 0u, 1)) {
+                        uint64_t k0 = w0 & KEY_MASK_LO[len];
+                        size_t si = (size_t)(((k0 ^ ((uint64_t)len << 56)) * 0x9E3779B97F4A7C15ULL) >> SHORT_SHIFT);
+                        const ShortSlot *ss = &short_tab[si];
+                        uint32_t want1 = (1u << 28) | ((uint32_t)len << 24);
+                        if (__builtin_expect(ss->k0 == k0 && (ss->meta & 0xFF000000u) == want1, 1)) {
+                            *dst++ = ss->tok0;
+                            p += len;
+                            continue;
+                        }
+                        dst = encode_byte_level_piece_dst(m, cache, p, len, seg_end, dst, dst_limit);
+                        if (!dst) return NULL;
+                        p += len;
+                        continue;
+                    }
+                } else {
+                    const uint8_t *nxt = scan_ascii_lower(p + 8, seg_end);
+                    if (__builtin_expect(nxt == seg_end || *nxt < 0x80, 1)) {
+                        dst = encode_byte_level_piece_dst(m, cache, p, (size_t)(nxt - p), seg_end, dst, dst_limit);
+                        if (!dst) return NULL;
+                        p = nxt;
+                        continue;
+                    }
+                }
+            }
         }
-    } else {
-        int is_o200k = (m->mode == MODE_O200K);
-        while (p < seg_end) {
-            const uint8_t *nxt = next_pretoken_tekken_o200k(ucat, p, seg_end, is_o200k);
-            if (encode_byte_level_piece(m, cache, p, (size_t)(nxt - p), seg_end, out) < 0) return -1;
-            p = nxt;
-        }
+#endif
+        const uint8_t *nxt = next_pretoken_tekken(ucat, p, seg_end);
+        dst = encode_byte_level_piece_dst(m, cache, p, (size_t)(nxt - p), seg_end, dst, dst_limit);
+        if (!dst) return NULL;
+        p = nxt;
     }
-    return 0;
+    return dst;
+}
+
+static int32_t *encode_segment_dst(
+    const BpeModel *m, WordCache *cache, const uint8_t *seg, const uint8_t *seg_end,
+    int32_t *dst, int32_t *dst_limit
+) {
+    if (seg >= seg_end) return dst;
+    if (m->mode == MODE_TEKKEN) {
+        return encode_tekken_segment_dst(m, cache, seg, seg_end, dst, dst_limit);
+    }
+    if (m->mode == MODE_O200K) {
+        const uint8_t *ucat = m->ucat;
+        const uint8_t *p = seg;
+        if (dst_limit) {
+            while (p < seg_end && dst < dst_limit) {
+                const uint8_t *nxt = next_pretoken_o200k(ucat, p, seg_end);
+                dst = encode_byte_level_piece_dst(m, cache, p, (size_t)(nxt - p), seg_end, dst, dst_limit);
+                if (!dst) return NULL;
+                p = nxt;
+            }
+        } else {
+            while (p < seg_end) {
+                const uint8_t *nxt = next_pretoken_o200k(ucat, p, seg_end);
+                dst = encode_byte_level_piece_dst(m, cache, p, (size_t)(nxt - p), seg_end, dst, NULL);
+                if (!dst) return NULL;
+                p = nxt;
+            }
+        }
+        return dst;
+    }
+    if (m->mode == MODE_CL100K_QWEN) {
+        const uint8_t *ucat = m->ucat;
+        const uint8_t *p = seg;
+        if (dst_limit) {
+            while (p < seg_end && dst < dst_limit) {
+                const uint8_t *nxt = next_pretoken_cl100k_qwen(ucat, p, seg_end);
+                dst = encode_byte_level_piece_dst(m, cache, p, (size_t)(nxt - p), seg_end, dst, dst_limit);
+                if (!dst) return NULL;
+                p = nxt;
+            }
+        } else {
+            while (p < seg_end) {
+                const uint8_t *nxt = next_pretoken_cl100k_qwen(ucat, p, seg_end);
+                dst = encode_byte_level_piece_dst(m, cache, p, (size_t)(nxt - p), seg_end, dst, NULL);
+                if (!dst) return NULL;
+                p = nxt;
+            }
+        }
+        return dst;
+    }
+    const uint8_t *c_start = seg;
+    const uint8_t *p = seg + 1;
+    while (p < seg_end) {
+        uint8_t prev = p[-1], cur = p[0];
+        if ((prev < 128 && m->cut_before_space[prev] && cur == ' ') ||
+            (prev == '\n' && cur < 128 && m->cut_after_nl[cur])) {
+            dst = encode_gemma_chunk_dst(m, cache, c_start, (size_t)(p - c_start), dst, dst_limit);
+            if (!dst || (dst_limit && dst >= dst_limit)) return dst;
+            c_start = p;
+        }
+        p++;
+    }
+    return encode_gemma_chunk_dst(m, cache, c_start, (size_t)(seg_end - c_start), dst, dst_limit);
 }
 
 static inline const uint8_t *find_added_candidate(const BpeModel *m, const uint8_t *p, const uint8_t *end) {
@@ -2161,6 +2757,33 @@ static inline const uint8_t *find_added_candidate(const BpeModel *m, const uint8
         return hit ? hit : end;
     }
     if (m->n_first_bytes == 2) {
+        uint8_t b0 = m->first_b0, b1 = m->first_b1;
+#if defined(__AVX2__)
+        if (p + 32 <= end) {
+            __m256i vb0 = _mm256_set1_epi8((char)b0);
+            __m256i vb1 = _mm256_set1_epi8((char)b1);
+            do {
+                __m256i v = _mm256_loadu_si256((const __m256i *)p);
+                __m256i eq = _mm256_or_si256(_mm256_cmpeq_epi8(v, vb0), _mm256_cmpeq_epi8(v, vb1));
+                uint32_t mask = (uint32_t)_mm256_movemask_epi8(eq);
+                if (mask) return p + __builtin_ctz(mask);
+                p += 32;
+            } while (p + 32 <= end);
+        }
+#elif defined(__ARM_NEON) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        if (p + 16 <= end) {
+            uint8x16_t vb0 = vdupq_n_u8(b0);
+            uint8x16_t vb1 = vdupq_n_u8(b1);
+            do {
+                uint8x16_t v = vld1q_u8(p);
+                uint8x16_t eq = vorrq_u8(vceqq_u8(v, vb0), vceqq_u8(v, vb1));
+                uint8x8_t nib = vshrn_n_u16(vreinterpretq_u16_u8(eq), 4);
+                uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(nib), 0);
+                if (mask) return p + (__builtin_ctzll(mask) >> 2);
+                p += 16;
+            } while (p + 16 <= end);
+        }
+#else
         uint64_t m0 = m->first_mask0, m1 = m->first_mask1;
         while (p + 8 <= end) {
             uint64_t w;
@@ -2171,7 +2794,7 @@ static inline const uint8_t *find_added_candidate(const BpeModel *m, const uint8
             }
             p += 8;
         }
-        uint8_t b0 = m->first_b0, b1 = m->first_b1;
+#endif
         while (p < end && *p != b0 && *p != b1) p++;
         return p;
     }
@@ -2180,11 +2803,12 @@ static inline const uint8_t *find_added_candidate(const BpeModel *m, const uint8
     return p;
 }
 
-static int encode_document(
-    const BpeModel *m, WordCache *cache, const uint8_t *doc, const uint8_t *doc_end, IdVec *out
+static int32_t *encode_document_dst(
+    const BpeModel *m, WordCache *cache, const uint8_t *doc, const uint8_t *doc_end,
+    int32_t *dst, int32_t *dst_limit
 ) {
     if (m->trie_node_count == 0) {
-        return encode_segment(m, cache, doc, doc_end, out);
+        return encode_segment_dst(m, cache, doc, doc_end, dst, dst_limit);
     }
     const uint8_t *seg = doc;
     const uint8_t *p = doc;
@@ -2194,9 +2818,12 @@ static int encode_document(
         size_t mlen = 0;
         int32_t aid = trie_match_longest(m, p, doc_end, &mlen);
         if (aid >= 0) {
-            if (p > seg && encode_segment(m, cache, seg, p, out) < 0) return -1;
-            if (idvec_reserve(out, 1) < 0) return -1;
-            out->buf[out->len++] = aid;
+            if (p > seg) {
+                dst = encode_segment_dst(m, cache, seg, p, dst, dst_limit);
+                if (!dst || (dst_limit && dst >= dst_limit)) return dst;
+            }
+            *dst++ = aid;
+            if (dst_limit && dst >= dst_limit) return dst;
             p += mlen;
             seg = p;
         } else {
@@ -2204,7 +2831,67 @@ static int encode_document(
         }
     }
     if (seg < doc_end) {
-        return encode_segment(m, cache, seg, doc_end, out);
+        return encode_segment_dst(m, cache, seg, doc_end, dst, dst_limit);
+    }
+    return dst;
+}
+
+void *bpe_cache_create(void) {
+    WordCache *c = (WordCache *)malloc(sizeof(WordCache));
+    if (!c) return NULL;
+    if (cache_init(c) < 0) {
+        cache_free(c);
+        free(c);
+        return NULL;
+    }
+    return c;
+}
+
+void bpe_cache_destroy(void *cache_handle) {
+    WordCache *c = (WordCache *)cache_handle;
+    if (!c) return;
+    cache_free(c);
+    free(c);
+}
+
+size_t bpe_max_doc_tokens(const void *model_handle, size_t doc_len, int32_t early_stop) {
+    const BpeModel *m = (const BpeModel *)model_handle;
+    size_t by_len = (m && m->mode == MODE_GEMMA_SP) ? (doc_len * 3u + 16u) : (doc_len + 16u);
+    if (early_stop > 0) {
+        size_t by_cap = (size_t)early_stop + 128u;
+        return by_len < by_cap ? by_len : by_cap;
+    }
+    return by_len;
+}
+
+int32_t bpe_encode_doc_into(
+    const void *model_handle, void *cache_handle, const uint8_t *doc, size_t doc_len,
+    int32_t early_stop, int32_t *dst
+) {
+    const BpeModel *m = (const BpeModel *)model_handle;
+    WordCache *c = (WordCache *)cache_handle;
+    int32_t *dst_limit = (early_stop > 0) ? (dst + early_stop) : NULL;
+    int32_t *end_ptr = encode_document_dst(m, c, doc, doc + doc_len, dst, dst_limit);
+    if (!end_ptr) return -1;
+    int32_t n = (int32_t)(end_ptr - dst);
+    if (early_stop > 0 && n > early_stop) n = early_stop;
+    return n;
+}
+
+int bpe_doc_has_bitmap(const uint8_t *doc, size_t doc_len, const uint8_t *active_bm) {
+    const uint8_t *p = doc, *end = doc + doc_len;
+    while (p < end) {
+        while (p + 8 <= end) {
+            uint64_t w;
+            memcpy(&w, p, 8);
+            if (w & 0x8080808080808080ULL) break;
+            p += 8;
+        }
+        if (p >= end) break;
+        if (*p < 0x80) { p++; continue; }
+        uint32_t cp;
+        p += utf8_decode(p, end, &cp);
+        if (cp < 0x110000 && (active_bm[cp >> 3] & (1u << (cp & 7)))) return 1;
     }
     return 0;
 }
@@ -2325,18 +3012,26 @@ static void *encode_worker(void *arg) {
                     doc_end = cdata + e;
                 }
 
-                size_t tok_start = ids.len;
-                if (encode_document(j->m, &cache, doc_ptr, doc_end, &ids) < 0) {
+                size_t doc_len = (size_t)(doc_end - doc_ptr);
+                int32_t early_stop = (j->cap >= 0) ? j->cap : -1;
+                size_t need_toks = bpe_max_doc_tokens(j->m, doc_len, early_stop) + 2u;
+                if (idvec_reserve(&ids, need_toks) < 0) {
                     local_err = 1;
                     break;
                 }
-                int64_t dlen = (int64_t)(ids.len - tok_start);
+                int32_t *doc_dst = ids.buf + ids.len;
+                int32_t *dst_limit = (early_stop > 0) ? (doc_dst + early_stop) : NULL;
+                int32_t *doc_out_end = encode_document_dst(j->m, &cache, doc_ptr, doc_end, doc_dst, dst_limit);
+                if (!doc_out_end) {
+                    local_err = 1;
+                    break;
+                }
+                int64_t dlen = (int64_t)(doc_out_end - doc_dst);
                 if (j->cap >= 0 && dlen > (int64_t)j->cap) {
-                    ids.len = tok_start + (size_t)j->cap;
                     dlen = (int64_t)j->cap;
                 }
+                ids.len += (size_t)dlen;
                 if (j->eos_id >= 0) {
-                    if (idvec_reserve(&ids, 1) < 0) { local_err = 1; break; }
                     ids.buf[ids.len++] = j->eos_id;
                     dlen++;
                 }
@@ -2565,6 +3260,7 @@ def _configure_bpe_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_int,
         ctypes.c_int,
         ctypes.c_int,
+        ctypes.c_int,
         ctypes.c_char_p,
         ctypes.c_int64,
         ctypes.c_int64,
@@ -2576,6 +3272,10 @@ def _configure_bpe_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_int32),
     ]
     lib.bpe_load_file.restype = ctypes.c_void_p
+    lib.bpe_static_ucat_table.argtypes = []
+    lib.bpe_static_ucat_table.restype = ctypes.c_void_p
+    lib.bpe_static_nfc_bitmap.argtypes = []
+    lib.bpe_static_nfc_bitmap.restype = ctypes.c_void_p
     lib.bpe_free.argtypes = [ctypes.c_void_p]
     lib.bpe_free.restype = None
     lib.bpe_free_buf.argtypes = [ctypes.c_void_p]
@@ -2650,13 +3350,21 @@ def get_native_bpe_lib() -> ctypes.CDLL | None:
         if _lib_attempted:
             return _lib
         loaded = compile_c_shared_lib(
-            {"bpe.c": _BPE_C_SOURCE, "pack.c": BFD_C_SOURCE, "parquet.c": PARQUET_C_SOURCE},
+            {
+                "pq_decode.h": PARQUET_DECODE_H,
+                "unicode_tables.c": UNICODE_TABLES_C_SOURCE,
+                "bpe.c": _BPE_C_SOURCE,
+                "pack.c": BFD_C_SOURCE,
+                "parquet.c": PARQUET_C_SOURCE,
+                "fused_bake.c": FUSED_BAKE_C_SOURCE,
+            },
             prefix="halo-native-",
         )
         if loaded is not None:
             _lib = _configure_bpe_lib(loaded)
             bind_pack_lib(loaded)
             bind_parquet_lib(loaded)
+            bind_fused_bake_lib(loaded)
         _lib_attempted = True
         return _lib
 
@@ -2883,9 +3591,8 @@ def parse_tokenizer_header(tokenizer_json_path: str) -> TokenizerHeader | None:
     vocab_brace_off = _find_key_byte_offset(tokenizer_json_path, b'"vocab"', vocab_pos)
     if vocab_brace_off < 0:
         return None
-    merges_bracket_off = _find_key_byte_offset(tokenizer_json_path, b'"merges"', vocab_brace_off)
-    if merges_bracket_off < 0:
-        return None
+    # Locate "merges" in C directly on the mmap'd file to avoid scanning megabytes of vocab JSON in Python.
+    merges_bracket_off = -1
 
     return TokenizerHeader(
         mode=mode,
@@ -2907,6 +3614,7 @@ class NativeBpeModel:
         self._header = header
         self._handle: int | None = None
         self._cat_lock = threading.Lock()
+        self._use_static_ucat = tokenizers.__version__.startswith(STATIC_UCAT_TOKENIZERS_PREFIX)
         self._nfc_active_bm = bytearray(0x110000 // 8 + 1)
         self._has_nfc_active = False
 
@@ -2930,6 +3638,7 @@ class NativeBpeModel:
             header.mode,
             1 if header.ignore_merges else 0,
             1 if header.byte_fallback else 0,
+            1 if self._use_static_ucat else 0,
             unk_bytes,
             header.vocab_brace_off,
             header.merges_bracket_off,
@@ -2945,6 +3654,20 @@ class NativeBpeModel:
         self._handle = int(handle)
         self.vocab_size = int(out_vocab_size.value)
         self.added_tokens = header.added_tokens
+
+    @property
+    def handle(self) -> int:
+        if self._handle is None:
+            raise RuntimeError("NativeBpeModel handle has been freed")
+        return self._handle
+
+    @property
+    def has_nfc(self) -> bool:
+        return self._header.has_nfc
+
+    @property
+    def uses_static_unicode_tables(self) -> bool:
+        return self._use_static_ucat
 
     def matches_backend(self, backend: Any) -> bool:
         """Whether a live ``tokenizers.Tokenizer`` backend still matches this loaded file's pipeline and added tokens."""
@@ -2991,7 +3714,7 @@ class NativeBpeModel:
         return int(tid) if tid >= 0 else None
 
     def _ensure_unicode_categories_chunks(self, chunks: list[pa.Array], num_proc: int) -> None:
-        if self._header.mode == MODE_GEMMA_SP or not chunks:
+        if self._use_static_ucat or self._header.mode == MODE_GEMMA_SP or not chunks:
             return
         ptrs = []
         sizes = []
@@ -3034,7 +3757,7 @@ class NativeBpeModel:
                         self._has_nfc_active = True
 
     def _ensure_unicode_categories(self, data_ptr: int, total_bytes: int, num_proc: int) -> None:
-        if self._header.mode == MODE_GEMMA_SP or total_bytes <= 0:
+        if self._use_static_ucat or self._header.mode == MODE_GEMMA_SP or total_bytes <= 0:
             return
         with self._cat_lock:
             out_cps = ctypes.c_void_p(0)
@@ -3065,9 +3788,17 @@ class NativeBpeModel:
     def _build_nfc_overrides(
         self, active_chunks: list[pa.Array], num_proc: int
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-        if not (self._header.has_nfc and self._has_nfc_active):
+        if not self._header.has_nfc:
             return None
-        bm_arr = np.frombuffer(self._nfc_active_bm, dtype=np.uint8)
+        if self._use_static_ucat:
+            bm_ptr = int(self._lib.bpe_static_nfc_bitmap())
+            bm_keepalive = None
+        else:
+            if not self._has_nfc_active:
+                return None
+            bm_arr = np.frombuffer(self._nfc_active_bm, dtype=np.uint8)
+            bm_ptr = bm_arr.ctypes.data
+            bm_keepalive = bm_arr
         nfc = _get_nfc_normalizer()
         ov_doc_ids: list[int] = []
         ov_parts: list[bytes] = []
@@ -3087,7 +3818,7 @@ class NativeBpeModel:
                 chunk.offset,
                 null_ptr,
                 n_rows,
-                bm_arr.ctypes.data,
+                bm_ptr,
                 ctypes.byref(out_ids),
             )
             if count > 0:
@@ -3104,6 +3835,7 @@ class NativeBpeModel:
                         byte_acc += len(raw)
                         ov_offs.append(byte_acc)
             row_acc += n_rows
+        _ = bm_keepalive
         if not ov_doc_ids:
             return None
         ov_ids_arr = np.asarray(ov_doc_ids, dtype=np.int64)

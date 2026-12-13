@@ -5,14 +5,76 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
+import platform
 import shutil
 import subprocess
 import tempfile
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 
 import pyarrow as pa
 
 logger = logging.getLogger(__name__)
+
+
+def _native_arch_flag() -> str:
+    machine = platform.machine().lower()
+    if machine in ("arm64", "aarch64"):
+        return "-mcpu=native"
+    return "-march=native"
+
+
+def _native_opt_flags() -> list[str]:
+    flags = ["-O3", _native_arch_flag(), "-fno-asynchronous-unwind-tables", "-pipe"]
+    if platform.system() == "Linux":
+        flags.append("-fno-semantic-interposition")
+    return flags
+
+
+def _native_link_flags() -> list[str]:
+    flags = ["-shared", "-pthread"]
+    if platform.system() == "Linux":
+        flags.append("-Wl,-O0")
+    return flags
+
+
+def _dlopen_so(so_path: str) -> ctypes.CDLL:
+    try:
+        return ctypes.CDLL(so_path)
+    except OSError:
+        if not hasattr(os, "memfd_create"):
+            raise
+        with open(so_path, "rb") as handle:
+            payload = handle.read()
+        mfd = os.memfd_create("halo_native", os.MFD_CLOEXEC)
+        try:
+            os.write(mfd, payload)
+            return ctypes.CDLL(f"/proc/self/fd/{mfd}")
+        finally:
+            os.close(mfd)
+
+
+def _compile_objects(compiler: str, opt_flags: list[str], c_paths: list[str], tmpdir: str) -> list[str] | None:
+    def _compile_one(c_path: str) -> tuple[str, int, str]:
+        o_path = os.path.join(tmpdir, f"{os.path.basename(c_path)}.o")
+        cmd = [compiler, *opt_flags, "-fPIC", "-pthread", "-I", tmpdir, "-c", c_path, "-o", o_path]
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        return o_path, result.returncode, result.stderr
+
+    if len(c_paths) == 1:
+        o_path, rc, err = _compile_one(c_paths[0])
+        if rc != 0:
+            logger.debug("Native C11 compile failed (%s): %s", opt_flags, err[-600:])
+            return None
+        return [o_path]
+
+    with ThreadPoolExecutor(max_workers=min(len(c_paths), 6)) as pool:
+        results = list(pool.map(_compile_one, c_paths))
+    for _, rc, err in results:
+        if rc != 0:
+            logger.debug("Native C11 compile failed (%s): %s", opt_flags, err[-600:])
+            return None
+    return [o_path for o_path, _, _ in results]
 
 
 def compile_c_shared_lib(sources: str | Mapping[str, str], prefix: str = "halo-native-") -> ctypes.CDLL | None:
@@ -25,17 +87,23 @@ def compile_c_shared_lib(sources: str | Mapping[str, str], prefix: str = "halo-n
         unit_map = {"unit.c": sources} if isinstance(sources, str) else sources
         c_paths = []
         for filename, code in unit_map.items():
-            c_path = os.path.join(tmpdir, filename)
-            with open(c_path, "w", encoding="utf-8") as handle:
+            file_path = os.path.join(tmpdir, filename)
+            with open(file_path, "w", encoding="utf-8") as handle:
                 handle.write(code)
-            c_paths.append(c_path)
+            if filename.endswith(".c"):
+                c_paths.append(file_path)
         so_path = os.path.join(tmpdir, "libnative.so")
-        cmd = [compiler, "-O2", "-shared", "-fPIC", "-pthread", *c_paths, "-o", so_path]
-        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if result.returncode != 0:
-            logger.debug("Native C11 compile failed: %s", result.stderr[-600:])
+        o_paths = _compile_objects(compiler, _native_opt_flags(), c_paths, tmpdir)
+        if o_paths is None:
+            o_paths = _compile_objects(compiler, ["-O3"], c_paths, tmpdir)
+        if o_paths is None:
             return None
-        return ctypes.CDLL(so_path)
+        link_cmd = [compiler, *_native_link_flags(), *o_paths, "-o", so_path]
+        result = subprocess.run(link_cmd, capture_output=True, text=True, check=False)
+        if result.returncode != 0:
+            logger.debug("Native C11 link failed: %s", result.stderr[-600:])
+            return None
+        return _dlopen_so(so_path)
     except OSError:
         return None
     finally:

@@ -12,6 +12,7 @@ from typing import Any
 from transformers import AutoTokenizer
 
 from halo.data.pipeline.native_bpe import NativeBpeModel, load_native_bpe_model, parse_tokenizer_header
+from halo.hardware import available_cpu_count
 from halo.model_loading.tokenizer_added_tokens import added_tokens_kwargs
 
 logger = logging.getLogger(__name__)
@@ -202,6 +203,7 @@ def try_load_fast_text_tokenizer(
     chat_template: str | None = None,
     tokenizer_backend: str = "hf",
     num_proc: int = 1,
+    parse_threads: int | None = None,
 ) -> FastTextTokenizerProxy | None:
     """Loads a local BPE directory into :class:`FastTextTokenizerProxy`, or returns None to keep ``AutoTokenizer``."""
     if tokenizer_backend != "hf" or chat_template is not None or not os.path.isdir(model_name_or_path):
@@ -220,8 +222,9 @@ def try_load_fast_text_tokenizer(
     if parse_tokenizer_header(tokenizer_json) is None:
         return None
 
-    # Cap JSON parse threads to avoid oversubscribing pinned CPUs during overlapped Parquet decoding.
-    native = load_native_bpe_model(tokenizer_json, min(max(1, num_proc), 4))
+    threads = min(num_proc, 4) if parse_threads is None else parse_threads
+    resolved_threads = max(1, min(threads, available_cpu_count()))
+    native = load_native_bpe_model(tokenizer_json, resolved_threads)
     if native is None:
         return None
 

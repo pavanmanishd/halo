@@ -14,16 +14,18 @@ import pyarrow.parquet as pq
 from halo.data.pipeline.native_compile import compile_c_shared_lib, wrap_foreign_buffer
 from halo.hardware import available_cpu_count
 
-PARQUET_C_SOURCE = r"""
-#define _GNU_SOURCE
-#include <fcntl.h>
-#include <pthread.h>
+PARQUET_DECODE_H = r"""
+#ifndef HALO_PQ_DECODE_H
+#define HALO_PQ_DECODE_H
+
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#if defined(__SSSE3__)
+#include <tmmintrin.h>
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 static inline uint32_t pq_read_le32(const uint8_t *p) {
     uint32_t v;
@@ -275,7 +277,88 @@ static int parse_page_header(const uint8_t **pp, const uint8_t *end, PqPageHeade
     return -1;
 }
 
-/* Expects dst to have at least 16 bytes of writable slop past expected_dst_len for fast wide copies. */
+#if defined(__SSSE3__) || defined(__ARM_NEON)
+static const uint8_t SNAPPY_PAT_SHUF[8][16] = {
+    {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
+    {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
+    {0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1},
+    {0,1,2,0,1,2,0,1,2,0,1,2,0,1,2,0},
+    {0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3},
+    {0,1,2,3,4,0,1,2,3,4,0,1,2,3,4,0},
+    {0,1,2,3,4,5,0,1,2,3,4,5,0,1,2,3},
+    {0,1,2,3,4,5,6,0,1,2,3,4,5,6,0,1}
+};
+static const uint8_t SNAPPY_PAT_STEP[8] = {16, 16, 16, 15, 16, 15, 12, 14};
+#endif
+
+static const uint16_t SNAPPY_COPY_TBL[256] = {
+    0x0000u,0x0104u,0x0201u,0x0401u,0x0000u,0x0105u,0x0202u,0x0402u,0x0000u,0x0106u,0x0203u,0x0403u,0x0000u,0x0107u,0x0204u,0x0404u,
+    0x0000u,0x0108u,0x0205u,0x0405u,0x0000u,0x0109u,0x0206u,0x0406u,0x0000u,0x010Au,0x0207u,0x0407u,0x0000u,0x010Bu,0x0208u,0x0408u,
+    0x0000u,0x0904u,0x0209u,0x0409u,0x0000u,0x0905u,0x020Au,0x040Au,0x0000u,0x0906u,0x020Bu,0x040Bu,0x0000u,0x0907u,0x020Cu,0x040Cu,
+    0x0000u,0x0908u,0x020Du,0x040Du,0x0000u,0x0909u,0x020Eu,0x040Eu,0x0000u,0x090Au,0x020Fu,0x040Fu,0x0000u,0x090Bu,0x0210u,0x0410u,
+    0x0000u,0x1104u,0x0211u,0x0411u,0x0000u,0x1105u,0x0212u,0x0412u,0x0000u,0x1106u,0x0213u,0x0413u,0x0000u,0x1107u,0x0214u,0x0414u,
+    0x0000u,0x1108u,0x0215u,0x0415u,0x0000u,0x1109u,0x0216u,0x0416u,0x0000u,0x110Au,0x0217u,0x0417u,0x0000u,0x110Bu,0x0218u,0x0418u,
+    0x0000u,0x1904u,0x0219u,0x0419u,0x0000u,0x1905u,0x021Au,0x041Au,0x0000u,0x1906u,0x021Bu,0x041Bu,0x0000u,0x1907u,0x021Cu,0x041Cu,
+    0x0000u,0x1908u,0x021Du,0x041Du,0x0000u,0x1909u,0x021Eu,0x041Eu,0x0000u,0x190Au,0x021Fu,0x041Fu,0x0000u,0x190Bu,0x0220u,0x0420u,
+    0x0000u,0x2104u,0x0221u,0x0421u,0x0000u,0x2105u,0x0222u,0x0422u,0x0000u,0x2106u,0x0223u,0x0423u,0x0000u,0x2107u,0x0224u,0x0424u,
+    0x0000u,0x2108u,0x0225u,0x0425u,0x0000u,0x2109u,0x0226u,0x0426u,0x0000u,0x210Au,0x0227u,0x0427u,0x0000u,0x210Bu,0x0228u,0x0428u,
+    0x0000u,0x2904u,0x0229u,0x0429u,0x0000u,0x2905u,0x022Au,0x042Au,0x0000u,0x2906u,0x022Bu,0x042Bu,0x0000u,0x2907u,0x022Cu,0x042Cu,
+    0x0000u,0x2908u,0x022Du,0x042Du,0x0000u,0x2909u,0x022Eu,0x042Eu,0x0000u,0x290Au,0x022Fu,0x042Fu,0x0000u,0x290Bu,0x0230u,0x0430u,
+    0x0000u,0x3104u,0x0231u,0x0431u,0x0000u,0x3105u,0x0232u,0x0432u,0x0000u,0x3106u,0x0233u,0x0433u,0x0000u,0x3107u,0x0234u,0x0434u,
+    0x0000u,0x3108u,0x0235u,0x0435u,0x0000u,0x3109u,0x0236u,0x0436u,0x0000u,0x310Au,0x0237u,0x0437u,0x0000u,0x310Bu,0x0238u,0x0438u,
+    0x0000u,0x3904u,0x0239u,0x0439u,0x0000u,0x3905u,0x023Au,0x043Au,0x0000u,0x3906u,0x023Bu,0x043Bu,0x0000u,0x3907u,0x023Cu,0x043Cu,
+    0x0000u,0x3908u,0x023Du,0x043Du,0x0000u,0x3909u,0x023Eu,0x043Eu,0x0000u,0x390Au,0x023Fu,0x043Fu,0x0000u,0x390Bu,0x0240u,0x0440u
+};
+static const uint32_t SNAPPY_EXTRA_MASK[5] = {0u, 0xFFu, 0xFFFFu, 0xFFFFFFu, 0xFFFFFFFFu};
+
+static inline void snappy_copy_overlap(uint8_t *d, size_t off, size_t len) {
+    if (off >= 16u) {
+        const uint8_t *csrc = d - off;
+        uint8_t *end_out = d + len;
+        do {
+            memcpy(d, csrc, 16);
+            d += 16;
+            csrc += 16;
+        } while (d < end_out);
+        return;
+    }
+    if (off >= 8u) {
+        const uint8_t *csrc = d - off;
+        uint8_t *end_out = d + len;
+        do {
+            memcpy(d, csrc, 8);
+            d += 8;
+            csrc += 8;
+        } while (d < end_out);
+        return;
+    }
+#if defined(__SSSE3__)
+    __m128i raw = _mm_loadu_si128((const __m128i *)(d - off));
+    __m128i shuf = _mm_loadu_si128((const __m128i *)SNAPPY_PAT_SHUF[off]);
+    __m128i pat = _mm_shuffle_epi8(raw, shuf);
+    size_t step = SNAPPY_PAT_STEP[off];
+    uint8_t *end_out = d + len;
+    do {
+        _mm_storeu_si128((__m128i *)d, pat);
+        d += step;
+    } while (d < end_out);
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    uint8x16_t raw = vld1q_u8(d - off);
+    uint8x16_t shuf = vld1q_u8(SNAPPY_PAT_SHUF[off]);
+    uint8x16_t pat = vqtbl1q_u8(raw, shuf);
+    size_t step = SNAPPY_PAT_STEP[off];
+    uint8_t *end_out = d + len;
+    do {
+        vst1q_u8(d, pat);
+        d += step;
+    } while (d < end_out);
+#else
+    const uint8_t *csrc = d - off;
+    for (size_t i = 0; i < len; i++) d[i] = csrc[i];
+#endif
+}
+
+/* Expects dst to have at least 64 bytes of writable slop past expected_dst_len for fast wide SIMD copies. */
 static int snappy_decompress_fast(const uint8_t *src, size_t src_len, uint8_t *dst, size_t expected_dst_len) {
     const uint8_t *s = src, *send = src + src_len;
     size_t ulen = 0;
@@ -290,6 +373,60 @@ static int snappy_decompress_fast(const uint8_t *src, size_t src_len, uint8_t *d
     if (ulen != expected_dst_len) return -1;
 
     uint8_t *d = dst, *dend = dst + expected_dst_len;
+    const uint8_t *s_fast = (src_len >= 64u) ? (send - 64u) : src;
+    uint8_t *d_fast = (expected_dst_len >= 64u) ? (dend - 64u) : dst;
+
+    while (s < s_fast && d < d_fast) {
+        uint8_t tag = *s++;
+        uint16_t entry = SNAPPY_COPY_TBL[tag];
+        if (entry != 0u) {
+            size_t len = entry & 0x7Fu;
+            size_t extra = (entry >> 8) & 7u;
+            uint32_t raw = pq_read_le32(s);
+            s += extra;
+            uint32_t mask = (uint32_t)((1ULL << (extra << 3)) - 1ULL);
+            size_t off = ((size_t)(entry & 0x3800u) >> 3) + (size_t)(raw & mask);
+            if (__builtin_expect(off == 0 || off > (size_t)(d - dst), 0)) return -1;
+            if (__builtin_expect(off >= 16u, 1)) {
+                const uint8_t *csrc = d - off;
+                memcpy(d, csrc, 16);
+                if (__builtin_expect(len > 16u, 0)) {
+                    memcpy(d + 16, csrc + 16, 16);
+                    if (len > 32u) {
+                        memcpy(d + 32, csrc + 32, 16);
+                        memcpy(d + 48, csrc + 48, 16);
+                    }
+                }
+            } else {
+                snappy_copy_overlap(d, off, len);
+            }
+            d += len;
+        } else {
+            size_t len = (size_t)(tag >> 2);
+            if (__builtin_expect(len < 60u, 1)) {
+                len += 1u;
+                memcpy(d, s, 16);
+                if (__builtin_expect(len > 16u, 0)) {
+                    memcpy(d + 16, s + 16, 16);
+                    if (len > 32u) {
+                        memcpy(d + 32, s + 32, 16);
+                        memcpy(d + 48, s + 48, 16);
+                    }
+                }
+                s += len;
+                d += len;
+            } else {
+                size_t nb = len - 59u;
+                len = (size_t)(pq_read_le32(s) & SNAPPY_EXTRA_MASK[nb]) + 1u;
+                s += nb;
+                if (__builtin_expect((size_t)(send - s) < len || (size_t)(dend - d) < len, 0)) return -1;
+                memcpy(d, s, len);
+                s += len;
+                d += len;
+            }
+        }
+    }
+
     while (s < send) {
         uint8_t tag = *s++;
         uint8_t kind = tag & 3u;
@@ -297,13 +434,6 @@ static int snappy_decompress_fast(const uint8_t *src, size_t src_len, uint8_t *d
             size_t len = (size_t)(tag >> 2);
             if (len < 60u) {
                 len += 1u;
-                if (len <= 16u && (size_t)(send - s) >= 16u && (size_t)(dend - d) >= len) {
-                    memcpy(d, s, 8);
-                    if (len > 8u) memcpy(d + 8, s + 8, 8);
-                    s += len;
-                    d += len;
-                    continue;
-                }
             } else {
                 size_t nb = len - 59u;
                 if ((size_t)(send - s) < nb) return -1;
@@ -322,25 +452,11 @@ static int snappy_decompress_fast(const uint8_t *src, size_t src_len, uint8_t *d
                 if (s >= send) return -1;
                 len = (size_t)((tag >> 2) & 7u) + 4u;
                 off = ((size_t)(tag & 0xE0u) << 3) | (size_t)(*s++);
-                if (off >= 8u && off <= (size_t)(d - dst) && (size_t)(dend - d) >= len) {
-                    const uint8_t *csrc = d - off;
-                    memcpy(d, csrc, 8);
-                    if (len > 8u) memcpy(d + 8, csrc + 8, 8);
-                    d += len;
-                    continue;
-                }
             } else if (kind == 2u) {
                 if ((size_t)(send - s) < 2u) return -1;
                 len = (size_t)(tag >> 2) + 1u;
                 off = (size_t)s[0] | ((size_t)s[1] << 8);
                 s += 2;
-                if (len <= 16u && off >= 8u && off <= (size_t)(d - dst) && (size_t)(dend - d) >= len) {
-                    const uint8_t *csrc = d - off;
-                    memcpy(d, csrc, 8);
-                    if (len > 8u) memcpy(d + 8, csrc + 8, 8);
-                    d += len;
-                    continue;
-                }
             } else {
                 if ((size_t)(send - s) < 4u) return -1;
                 len = (size_t)(tag >> 2) + 1u;
@@ -350,23 +466,10 @@ static int snappy_decompress_fast(const uint8_t *src, size_t src_len, uint8_t *d
             if (off == 0 || off > (size_t)(d - dst) || (size_t)(dend - d) < len) return -1;
             if (off >= len) {
                 memcpy(d, d - off, len);
-                d += len;
-            } else if (off >= 8u) {
-                const uint8_t *csrc = d - off;
-                size_t rem = len;
-                while (rem >= 8u) {
-                    memcpy(d, csrc, 8);
-                    d += 8;
-                    csrc += 8;
-                    rem -= 8;
-                }
-                if (rem) memcpy(d, csrc, rem);
-                d += rem;
             } else {
-                const uint8_t *csrc = d - off;
-                for (size_t i = 0; i < len; i++) d[i] = csrc[i];
-                d += len;
+                snappy_copy_overlap(d, off, len);
             }
+            d += len;
         }
     }
     return (d == dend) ? 0 : -1;
@@ -497,6 +600,22 @@ typedef struct {
     int32_t rep_len_v2;
     int is_compressed_v2;
 } PqPageDesc;
+
+#endif /* HALO_PQ_DECODE_H */
+"""
+
+PARQUET_C_SOURCE = r"""
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "pq_decode.h"
 
 typedef struct {
     uint8_t *data;
@@ -811,7 +930,7 @@ fail_block:
 
 static void *pq_chunk_worker(void *arg) {
     PqJob *job = (PqJob *)arg;
-    uint8_t *scratch = (uint8_t *)malloc(job->max_uncomp + 32u);
+    uint8_t *scratch = (uint8_t *)malloc(job->max_uncomp + 64u);
     uint8_t *valid_buf = (job->max_def_level == 1 && job->max_pvals > 0) ? (uint8_t *)malloc((size_t)job->max_pvals) : NULL;
     uint32_t *dict_idxs = NULL;
     size_t dict_idxs_cap = 0;
@@ -898,7 +1017,7 @@ int pq_read_string_chunks(
                 if (dicts[r].entries != NULL || (ph.encoding != 0 && ph.encoding != 2) || ph.num_values < 0) goto fail;
                 const uint8_t *dbuf = NULL;
                 if (rg_comp[r] == 1) {
-                    dicts[r].raw_buf = (uint8_t *)malloc((size_t)ph.uncomp_size + 32u);
+                    dicts[r].raw_buf = (uint8_t *)malloc((size_t)ph.uncomp_size + 64u);
                     if (!dicts[r].raw_buf) goto fail;
                     if (snappy_decompress_fast(payload, (size_t)ph.comp_size, dicts[r].raw_buf, (size_t)ph.uncomp_size) != 0) {
                         goto fail;
@@ -1112,7 +1231,10 @@ def _get_parquet_lib() -> ctypes.CDLL | None:
     with _pq_lib_lock:
         if _pq_lib_attempted:
             return _pq_lib
-        lib = compile_c_shared_lib({"parquet.c": PARQUET_C_SOURCE}, prefix="halo-pq-")
+        lib = compile_c_shared_lib(
+            {"pq_decode.h": PARQUET_DECODE_H, "parquet.c": PARQUET_C_SOURCE},
+            prefix="halo-pq-",
+        )
         if lib is not None:
             _configure_parquet_lib(lib)
         _pq_lib = lib
