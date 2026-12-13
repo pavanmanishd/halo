@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import configparser
+import http.client
 import json
 import os
+import sys
 import threading
 import time
 import urllib.error
@@ -18,7 +21,7 @@ LOCAL_BASE_URL = "http://localhost:8000/v1"
 LEDGER_VARIABLE = "API_COST_LEDGER"
 BUDGET_VARIABLE = "API_BUDGET_USD"
 RETRY_CODES = {429, 500, 502, 503, 504}
-RETRIES = 8
+RETRIES = 16
 RETRY_BASE_S = 4.0
 RETRY_CAP_S = 60.0
 
@@ -196,6 +199,25 @@ class TransformersBackend(Backend):
         return outputs
 
 
+def _resolve_api_key(api_key_env: str) -> str:
+    value = os.environ.get(api_key_env, "").strip()
+    if value or api_key_env != "BASETEN_API_KEY":
+        return value
+    trussrc = Path.home() / ".trussrc"
+    try:
+        if trussrc.is_file():
+            cfg = configparser.ConfigParser()
+            cfg.read(trussrc, encoding="utf-8")
+            for section in ("baseten", *cfg.sections()):
+                if cfg.has_option(section, "api_key"):
+                    found = cfg.get(section, "api_key").strip()
+                    if found:
+                        return found
+    except OSError:
+        pass
+    return ""
+
+
 class OpenAICompatibleBackend(Backend):
     def __init__(
         self,
@@ -206,15 +228,53 @@ class OpenAICompatibleBackend(Backend):
     ) -> None:
         self.model = model
         self.base_url = base_url.rstrip("/")
-        self.api_key = os.environ.get(api_key_env, "")
+        self.api_key = _resolve_api_key(api_key_env)
         self.concurrency = concurrency
         self.name = f"{model} @ {base_url}"
         self._seed: int | None = None
         ledger = os.environ.get(LEDGER_VARIABLE)
         self.ledger = CostLedger(ledger, float(os.environ.get(BUDGET_VARIABLE) or 0)) if ledger else None
+        self._rate_lock = threading.Lock()
+        self._backoff_until = 0.0
+        self._usage_lock = threading.Lock()
+        self._usage = {
+            "requests": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "reasoning_tokens": 0,
+            "total_tokens": 0,
+            "reported_cost_usd": 0.0,
+            "length_truncated": 0,
+            "empty_content": 0,
+        }
 
     def set_seed(self, seed: int | None) -> None:
         self._seed = seed
+
+    def usage_summary(self) -> dict:
+        with self._usage_lock:
+            summary = dict(self._usage)
+        summary["reported_cost_usd"] = round(summary["reported_cost_usd"], 6)
+        return summary
+
+    def _record_usage(self, body: dict, content: str, finish_reason: str | None) -> None:
+        usage = body.get("usage") or {}
+        prompt_details = usage.get("prompt_tokens_details") or {}
+        completion_details = usage.get("completion_tokens_details") or {}
+        cost = float(usage.get("cost") or 0.0)
+        with self._usage_lock:
+            self._usage["requests"] += 1
+            self._usage["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
+            self._usage["completion_tokens"] += int(usage.get("completion_tokens") or 0)
+            self._usage["cached_tokens"] += int(prompt_details.get("cached_tokens") or 0)
+            self._usage["reasoning_tokens"] += int(completion_details.get("reasoning_tokens") or 0)
+            self._usage["total_tokens"] += int(usage.get("total_tokens") or 0)
+            self._usage["reported_cost_usd"] += cost
+            if finish_reason == "length":
+                self._usage["length_truncated"] += 1
+            if not content.strip():
+                self._usage["empty_content"] += 1
 
     def _one(self, conversation: list[dict], max_new_tokens: int, temperature: float) -> str:
         payload = {
@@ -235,23 +295,68 @@ class OpenAICompatibleBackend(Backend):
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key or 'none'}"},
         )
         for attempt in range(RETRIES + 1):
+            with self._rate_lock:
+                wait_s = self._backoff_until - time.monotonic()
+            if wait_s > 0:
+                time.sleep(wait_s)
             try:
-                with urllib.request.urlopen(request, timeout=600) as response:
+                with urllib.request.urlopen(request, timeout=180) as response:
                     body = json.load(response)
                 break
             except urllib.error.HTTPError as error:
                 if error.code not in RETRY_CODES or attempt == RETRIES:
                     raise RuntimeError(f"{self.base_url} answered {error.code}: {error.read()[:400]!r}") from None
-                time.sleep(min(RETRY_CAP_S, RETRY_BASE_S * 2**attempt))
+                retry_after = None
+                if error.headers:
+                    try:
+                        retry_after = float(error.headers.get("Retry-After") or "")
+                    except ValueError:
+                        retry_after = None
+                base_delay = min(RETRY_CAP_S, RETRY_BASE_S * 1.5**attempt)
+                delay = min(RETRY_CAP_S, max(retry_after or 0.0, base_delay))
+                if error.code == 429:
+                    with self._rate_lock:
+                        self._backoff_until = max(self._backoff_until, time.monotonic() + delay)
+                sys.stderr.write(
+                    f"[openai] {self.model}: HTTP {error.code} (attempt {attempt + 1}/{RETRIES}), retrying in {delay:.1f}s\n"
+                )
+                sys.stderr.flush()
+                time.sleep(delay)
+            except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as error:
+                if attempt == RETRIES:
+                    raise RuntimeError(f"{self.base_url} request failed: {error}") from None
+                delay = min(RETRY_CAP_S, RETRY_BASE_S * 2**attempt)
+                sys.stderr.write(
+                    f"[openai] {self.model}: {type(error).__name__}: {error} (attempt {attempt + 1}/{RETRIES}), retrying in {delay:.1f}s\n"
+                )
+                sys.stderr.flush()
+                time.sleep(delay)
         if self.ledger:
             self.ledger.add(float((body.get("usage") or {}).get("cost") or 0.0))
-        return body["choices"][0]["message"].get("content") or ""
+        choice = (body.get("choices") or [{}])[0]
+        message = choice.get("message") or {}
+        content = message.get("content") or ""
+        self._record_usage(body, content, choice.get("finish_reason"))
+        return content
 
     def complete(self, conversations: list[list[dict]], max_new_tokens: int, temperature: float) -> list[str]:
+        total = len(conversations)
+        done = 0
+        progress_lock = threading.Lock()
+
+        def run_one(conversation: list[dict]) -> str:
+            nonlocal done
+            result = self._one(conversation, max_new_tokens, temperature)
+            if total >= 25:
+                with progress_lock:
+                    done += 1
+                    if done % 25 == 0 or done == total:
+                        sys.stderr.write(f"[openai] {self.model}: {done}/{total} completed\n")
+                        sys.stderr.flush()
+            return result
+
         with ThreadPoolExecutor(max_workers=self.concurrency) as pool:
-            return list(
-                pool.map(lambda conversation: self._one(conversation, max_new_tokens, temperature), conversations)
-            )
+            return list(pool.map(run_one, conversations))
 
 
 DUMMY_KINDS = ("gold", "empty", "broken", "repair")

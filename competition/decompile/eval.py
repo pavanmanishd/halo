@@ -16,6 +16,7 @@ and verified@K, split by held-out package and by fresh package, and by disassemb
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import json
 import statistics
@@ -23,6 +24,7 @@ import time
 from pathlib import Path
 
 import backends
+import baseten_sandbox
 import general_check
 import items
 import prompt
@@ -64,9 +66,18 @@ def over_budget(seconds: float, budget_minutes: float) -> bool:
     return seconds > budget_minutes * 60
 
 
-def run_once(backend, entries: list[items.Item], seed: int, args: argparse.Namespace) -> dict:
+def run_once(
+    backend,
+    entries: list[items.Item],
+    seed: int,
+    args: argparse.Namespace,
+    *,
+    batch_verifier=None,
+    trajectory_writer=None,
+    split_label: str = "",
+) -> dict:
     backend.set_seed(seed)
-    originals = [original_code(entry) for entry in entries]
+    originals = None if batch_verifier is not None else [original_code(entry) for entry in entries]
     conversations = [prompt.render_prompt(entry.listing) for entry in entries]
     solved: dict[int, int] = {}
     last_failure: dict[int, str] = {}
@@ -81,11 +92,47 @@ def run_once(backend, entries: list[items.Item], seed: int, args: argparse.Names
             max_new_tokens=args.max_new_tokens,
             temperature=args.temperature,
         )
+        sources = [prompt.extract_code(output) for output in outputs]
+        if batch_verifier is not None:
+            results = batch_verifier.verify_batch(
+                [
+                    {
+                        "source": source,
+                        "target": entries[index].target,
+                        "name": entries[index].name,
+                        "item_id": entries[index].item_id,
+                    }
+                    for index, source in zip(pending, sources, strict=True)
+                ]
+            )
+        else:
+            assert originals is not None
+            results = [
+                verifier.verify(source, originals[index], entries[index].name)
+                for index, source in zip(pending, sources, strict=True)
+            ]
         still_pending = []
-        for index, output in zip(pending, outputs, strict=True):
+        for index, output, source, result in zip(pending, outputs, sources, results, strict=True):
             entry = entries[index]
-            source = prompt.extract_code(output)
-            result = verifier.verify(source, originals[index], entry.name)
+            if trajectory_writer is not None:
+                trajectory_writer(
+                    {
+                        "label": split_label,
+                        "seed": seed,
+                        "turn": turn,
+                        "item_id": entry.item_id,
+                        "package": entry.package,
+                        "name": entry.name,
+                        "bucket": entry.bucket,
+                        "dis_lines": entry.dis_lines,
+                        "output": output,
+                        "source": source,
+                        "target": entry.target,
+                        "ok": result.ok,
+                        "kind": result.kind,
+                        "feedback": result.feedback,
+                    }
+                )
             if result.ok:
                 solved[index] = turn
                 continue
@@ -115,9 +162,14 @@ def run_once(backend, entries: list[items.Item], seed: int, args: argparse.Names
         }
         for index, entry in enumerate(entries)
     ]
+    solved_by_turn = {
+        str(turn): sum(row["solved_at"] is not None and row["solved_at"] <= turn for row in rows)
+        for turn in range(1, args.turns + 1)
+    }
     return {
         "seed": seed,
         "metrics": metrics(rows),
+        "solved_by_turn": solved_by_turn,
         "by_bucket": by_field(rows, "bucket"),
         "seconds": seconds,
         "over_budget": over_budget(seconds, args.budget_minutes),
@@ -180,10 +232,20 @@ def evaluate(
     label: str,
     *,
     run_general_check: bool = True,
+    batch_verifier=None,
+    trajectory_writer=None,
 ) -> dict:
     runs = []
     for seed in seeds:
-        run = run_once(backend, entries, seed, args)
+        run = run_once(
+            backend,
+            entries,
+            seed,
+            args,
+            batch_verifier=batch_verifier,
+            trajectory_writer=trajectory_writer,
+            split_label=label,
+        )
         runs.append(run)
         print(
             f"[{label}] seed {seed}: turn-1 {run['metrics'][FIRST_TURN]:.3f}  "
@@ -241,6 +303,21 @@ def main() -> None:
     parser.add_argument("--max-new-tokens", type=int, default=800)
     parser.add_argument("--general-check", action="store_true")
     parser.add_argument(
+        "--verify-backend",
+        choices=("local", "baseten"),
+        default="local",
+        help="where to run CPython 3.12 bytecode verification: local process or isolated Baseten microVM",
+    )
+    parser.add_argument("--baseten-sandbox-image", default=baseten_sandbox.DEFAULT_IMAGE)
+    parser.add_argument("--baseten-sandbox-cpu", type=int, default=baseten_sandbox.DEFAULT_CPU)
+    parser.add_argument("--baseten-sandbox-memory", type=int, default=baseten_sandbox.DEFAULT_MEMORY_MB)
+    parser.add_argument("--baseten-sandbox-region", default=None)
+    parser.add_argument(
+        "--trajectories-out",
+        type=Path,
+        help="optional JSONL file recording per-turn raw outputs, extracted code, and verifier results",
+    )
+    parser.add_argument(
         "--budget-minutes",
         type=float,
         default=120.0,
@@ -251,7 +328,15 @@ def main() -> None:
 
     seeds = parse_seeds(args.seeds)
     args.backend = backend_choice(args.backend, args.model)
-    print(json.dumps({"backend": args.backend, "base_url": args.base_url or backends.default_base_url()}))
+    print(
+        json.dumps(
+            {
+                "backend": args.backend,
+                "base_url": args.base_url or backends.default_base_url(),
+                "verify_backend": args.verify_backend,
+            }
+        )
+    )
     splits = {
         split: items.sample(load_split(args.items, split), args.count, stratify=not args.no_stratify)
         for split in args.splits
@@ -272,12 +357,61 @@ def main() -> None:
     started = time.monotonic()
     examples = backends.examples_from_items([entry for entries in splits.values() for entry in entries])
     results = []
-    if args.compare_base:
-        if not args.adapter:
-            raise SystemExit("--compare-base needs --adapter")
-        base = backends.build_backend(
+    batch_verifier = None
+    with contextlib.ExitStack() as stack:
+        trajectory_writer = None
+        if args.trajectories_out:
+            args.trajectories_out.parent.mkdir(parents=True, exist_ok=True)
+            traj_fh = stack.enter_context(args.trajectories_out.open("w", encoding="utf-8"))
+
+            def trajectory_writer(record: dict) -> None:
+                traj_fh.write(json.dumps(record) + "\n")
+                traj_fh.flush()
+
+        if args.verify_backend == "baseten":
+            batch_verifier = stack.enter_context(
+                baseten_sandbox.BasetenSandboxVerifier(
+                    image=args.baseten_sandbox_image,
+                    cpu=args.baseten_sandbox_cpu,
+                    memory_mb=args.baseten_sandbox_memory,
+                    region=args.baseten_sandbox_region,
+                    lazy=True,
+                )
+            )
+
+        if args.compare_base:
+            if not args.adapter:
+                raise SystemExit("--compare-base needs --adapter")
+            base = backends.build_backend(
+                args.model,
+                examples,
+                backend=args.backend,
+                base_url=args.base_url or backends.default_base_url(),
+                api_key_env=args.api_key_env,
+                batch_size=args.batch_size,
+                revision=args.revision,
+                concurrency=args.concurrency,
+            )
+            results.extend(
+                evaluate(
+                    base,
+                    entries,
+                    seeds,
+                    args,
+                    f"base/{split}",
+                    run_general_check=(index == 0),
+                    batch_verifier=batch_verifier,
+                    trajectory_writer=trajectory_writer,
+                )
+                for index, (split, entries) in enumerate(splits.items())
+            )
+            del base
+            gc.collect()
+            _release_cuda_cache()
+        backend = backends.build_backend(
             args.model,
             examples,
+            adapter=args.adapter,
             backend=args.backend,
             base_url=args.base_url or backends.default_base_url(),
             api_key_env=args.api_key_env,
@@ -285,37 +419,33 @@ def main() -> None:
             revision=args.revision,
             concurrency=args.concurrency,
         )
+        label_prefix = "" if not args.adapter else "tuned/"
         results.extend(
-            evaluate(base, entries, seeds, args, f"base/{split}", run_general_check=(index == 0))
+            evaluate(
+                backend,
+                entries,
+                seeds,
+                args,
+                f"{label_prefix}{split}",
+                run_general_check=(index == 0),
+                batch_verifier=batch_verifier,
+                trajectory_writer=trajectory_writer,
+            )
             for index, (split, entries) in enumerate(splits.items())
         )
-        del base
-        gc.collect()
-        _release_cuda_cache()
-    backend = backends.build_backend(
-        args.model,
-        examples,
-        adapter=args.adapter,
-        backend=args.backend,
-        base_url=args.base_url or backends.default_base_url(),
-        api_key_env=args.api_key_env,
-        batch_size=args.batch_size,
-        revision=args.revision,
-        concurrency=args.concurrency,
-    )
-    label_prefix = "" if not args.adapter else "tuned/"
-    results.extend(
-        evaluate(backend, entries, seeds, args, f"{label_prefix}{split}", run_general_check=(index == 0))
-        for index, (split, entries) in enumerate(splits.items())
-    )
 
     report = {
         "model": backend.name,
         "turns": args.turns,
         "seeds": seeds,
+        "verify_backend": args.verify_backend,
         "seconds": time.monotonic() - started,
         "results": results,
     }
+    if batch_verifier is not None:
+        report["baseten_sandbox"] = batch_verifier.stats()
+    if hasattr(backend, "usage_summary"):
+        report["usage"] = backend.usage_summary()
     print(json.dumps({"summary": _summary(results), "seconds": round(report["seconds"], 1)}, indent=2))
     print(f"total {report['seconds'] / 60:.1f} min")
     if args.output:

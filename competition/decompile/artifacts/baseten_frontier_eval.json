@@ -1,0 +1,601 @@
+{
+  "schema_version": 1,
+  "generated_at_utc": "2026-12-13T22:50:38Z",
+  "task": "CPython 3.12 bytecode -> Python source exact recompilation (verifier.py)",
+  "dataset": "pavanmanishd/pybytecode-decompile",
+  "splits": {
+    "eval": 99,
+    "fresh": 88
+  },
+  "submitted_model": {
+    "base": {
+      "model": "mistralai/Ministral-3-8B-Instruct-2512-BF16",
+      "params_b": 8,
+      "provider": "vLLM 0.32.0 (3 seeds, greedy, max_new_tokens=2048)",
+      "eval": {
+        "items": 99,
+        "exact_at_1": 0.0909,
+        "std": 0.0,
+        "by_bucket": {
+          "<100": 0.2727,
+          "100-400": 0.0,
+          ">400": 0.0
+        },
+        "failure_kinds": {
+          "instructions": 208,
+          "syntax": 20,
+          "cellvars": 18,
+          "consts": 15,
+          "varnames": 6,
+          "args": 3
+        }
+      },
+      "fresh": {
+        "items": 88,
+        "exact_at_1": 0.0568,
+        "std": 0.0,
+        "by_bucket": {
+          "<100": 0.1515,
+          "100-400": 0.0,
+          ">400": 0.0
+        },
+        "failure_kinds": {
+          "instructions": 196,
+          "syntax": 28,
+          "cellvars": 22,
+          "consts": 3
+        }
+      }
+    },
+    "tuned_lora": {
+      "model": "pavanmanishd/Ministral-3-8B-pybytecode-decompile-lora",
+      "params_b": 8,
+      "provider": "vLLM 0.32.0 (3 seeds, greedy, max_new_tokens=2048)",
+      "eval": {
+        "items": 99,
+        "exact_at_1": 0.7071,
+        "std": 0.0,
+        "by_bucket": {
+          "<100": 0.9697,
+          "100-400": 0.7576,
+          ">400": 0.3939
+        },
+        "failure_kinds": {
+          "instructions": 68,
+          "syntax": 19
+        }
+      },
+      "fresh": {
+        "items": 88,
+        "exact_at_1": 0.6553,
+        "std": 0.0054,
+        "by_bucket": {
+          "<100": 0.9394,
+          "100-400": 0.6869,
+          ">400": 0.1818
+        },
+        "failure_kinds": {
+          "instructions": 58,
+          "syntax": 30,
+          "args": 3
+        }
+      }
+    }
+  },
+  "baseten_model_api_baselines": [
+    {
+      "model": "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B",
+      "params_label": "120B MoE (12B active)",
+      "endpoint": "https://inference.baseten.co/v1",
+      "verify_backend": "baseten",
+      "max_new_tokens": 4096,
+      "temperature": 0.0,
+      "wall_seconds": 70.0,
+      "eval": {
+        "items": 99,
+        "exact": 19,
+        "exact_at_1": 0.1919,
+        "by_bucket": {
+          "<100": {
+            "items": 33,
+            "exact": 15,
+            "exact_at_1": 0.4545
+          },
+          "100-400": {
+            "items": 33,
+            "exact": 4,
+            "exact_at_1": 0.1212
+          },
+          ">400": {
+            "items": 33,
+            "exact": 0,
+            "exact_at_1": 0.0
+          }
+        },
+        "failure_kinds": {
+          "instructions": 65,
+          "syntax": 6,
+          "consts": 4,
+          "varnames": 2,
+          "cellvars": 2,
+          "missing_function": 1
+        },
+        "empty_outputs": 0
+      },
+      "fresh": {
+        "items": 88,
+        "exact": 9,
+        "exact_at_1": 0.1023,
+        "by_bucket": {
+          "<100": {
+            "items": 33,
+            "exact": 8,
+            "exact_at_1": 0.2424
+          },
+          "100-400": {
+            "items": 33,
+            "exact": 1,
+            "exact_at_1": 0.0303
+          },
+          ">400": {
+            "items": 22,
+            "exact": 0,
+            "exact_at_1": 0.0
+          }
+        },
+        "failure_kinds": {
+          "instructions": 69,
+          "consts": 6,
+          "cellvars": 2,
+          "syntax": 1,
+          "args": 1
+        },
+        "empty_outputs": 0
+      },
+      "usage": {
+        "requests": 187,
+        "prompt_tokens": 655190,
+        "completion_tokens": 104033,
+        "cached_tokens": 32640,
+        "reasoning_tokens": 0,
+        "total_tokens": 759223,
+        "reported_cost_usd": 0.0,
+        "length_truncated": 1,
+        "empty_content": 0
+      },
+      "api_cost_usd": 0.1778,
+      "sandbox": {
+        "sandbox_name": "decompile-v-20261214-040936-004f49",
+        "sandboxes_created": 1,
+        "image": "baseten/py-app:latest",
+        "cpu": 2,
+        "memory_mb": 4096,
+        "ttl_idle": "5m",
+        "ttl_max_age": "30m",
+        "python_version": "3.12.16",
+        "boot_seconds": 5.417,
+        "batches": 2,
+        "chunks": 6,
+        "items_verified": 187,
+        "verify_seconds": 9.35,
+        "deleted": true
+      },
+      "local_vs_microvm_parity": {
+        "matched": 187,
+        "total": 187,
+        "pct": 100.0
+      }
+    },
+    {
+      "model": "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B",
+      "params_label": "550B MoE (55B active)",
+      "endpoint": "https://inference.baseten.co/v1",
+      "verify_backend": "baseten",
+      "max_new_tokens": 4096,
+      "temperature": 0.0,
+      "wall_seconds": 70.5,
+      "eval": {
+        "items": 99,
+        "exact": 25,
+        "exact_at_1": 0.2525,
+        "by_bucket": {
+          "<100": {
+            "items": 33,
+            "exact": 20,
+            "exact_at_1": 0.6061
+          },
+          "100-400": {
+            "items": 33,
+            "exact": 4,
+            "exact_at_1": 0.1212
+          },
+          ">400": {
+            "items": 33,
+            "exact": 1,
+            "exact_at_1": 0.0303
+          }
+        },
+        "failure_kinds": {
+          "instructions": 69,
+          "cellvars": 2,
+          "consts": 2,
+          "missing_function": 1
+        },
+        "empty_outputs": 0
+      },
+      "fresh": {
+        "items": 88,
+        "exact": 12,
+        "exact_at_1": 0.1364,
+        "by_bucket": {
+          "<100": {
+            "items": 33,
+            "exact": 10,
+            "exact_at_1": 0.303
+          },
+          "100-400": {
+            "items": 33,
+            "exact": 2,
+            "exact_at_1": 0.0606
+          },
+          ">400": {
+            "items": 22,
+            "exact": 0,
+            "exact_at_1": 0.0
+          }
+        },
+        "failure_kinds": {
+          "instructions": 63,
+          "consts": 5,
+          "cellvars": 4,
+          "syntax": 3,
+          "args": 1
+        },
+        "empty_outputs": 0
+      },
+      "usage": {
+        "requests": 187,
+        "prompt_tokens": 655190,
+        "completion_tokens": 107033,
+        "cached_tokens": 21888,
+        "reasoning_tokens": 0,
+        "total_tokens": 762223,
+        "reported_cost_usd": 0.0,
+        "length_truncated": 1,
+        "empty_content": 0
+      },
+      "api_cost_usd": 0.6395,
+      "sandbox": {
+        "sandbox_name": "decompile-v-20261214-041107-c6800f",
+        "sandboxes_created": 1,
+        "image": "baseten/py-app:latest",
+        "cpu": 2,
+        "memory_mb": 4096,
+        "ttl_idle": "5m",
+        "ttl_max_age": "30m",
+        "python_version": "3.12.16",
+        "boot_seconds": 3.016,
+        "batches": 2,
+        "chunks": 6,
+        "items_verified": 187,
+        "verify_seconds": 7.278,
+        "deleted": true
+      },
+      "local_vs_microvm_parity": {
+        "matched": 187,
+        "total": 187,
+        "pct": 100.0
+      }
+    },
+    {
+      "model": "zai-org/GLM-5.4",
+      "params_label": "Frontier MoE",
+      "endpoint": "https://inference.baseten.co/v1",
+      "verify_backend": "baseten",
+      "max_new_tokens": 4096,
+      "temperature": 0.0,
+      "wall_seconds_eval": 143.0,
+      "eval": {
+        "items": 99,
+        "exact": 50,
+        "exact_at_1": 0.5051,
+        "by_bucket": {
+          "<100": {
+            "items": 33,
+            "exact": 28,
+            "exact_at_1": 0.8485
+          },
+          "100-400": {
+            "items": 33,
+            "exact": 15,
+            "exact_at_1": 0.4545
+          },
+          ">400": {
+            "items": 33,
+            "exact": 7,
+            "exact_at_1": 0.2121
+          }
+        },
+        "failure_kinds": {
+          "instructions": 26,
+          "missing_function": 14,
+          "syntax": 6,
+          "varnames": 2,
+          "args": 1
+        },
+        "empty_outputs": 14
+      },
+      "fresh": null,
+      "fresh_status": "skipped_http_402_org_billing_paused",
+      "estimated_eval_cost_usd": 1.2,
+      "local_vs_microvm_parity": {
+        "matched": 99,
+        "total": 99,
+        "pct": 100.0
+      }
+    }
+  ],
+  "openrouter_reference_baselines": [
+    {
+      "model": "qwen/qwen4-35b-a3b",
+      "endpoint": "https://openrouter.ai/api/v1",
+      "max_new_tokens": 2048,
+      "eval": {
+        "items": 99,
+        "exact_at_1": 0.1818,
+        "std": 0.0,
+        "by_bucket": {
+          "<100": 0.4848,
+          "100-400": 0.0606,
+          ">400": 0.0
+        },
+        "failure_kinds": {
+          "missing_function": 70,
+          "instructions": 8,
+          "consts": 3
+        }
+      },
+      "fresh": {
+        "items": 88,
+        "exact_at_1": 0.25,
+        "std": 0.0,
+        "by_bucket": {
+          "<100": 0.5758,
+          "100-400": 0.0909,
+          ">400": 0.0
+        },
+        "failure_kinds": {
+          "missing_function": 52,
+          "instructions": 11,
+          "syntax": 2,
+          "exception_table": 1
+        }
+      }
+    },
+    {
+      "model": "deepseek/deepseek-v4.1-flash-1017",
+      "endpoint": "https://openrouter.ai/api/v1",
+      "max_new_tokens": 2048,
+      "eval": {
+        "items": 99,
+        "exact_at_1": 0.2424,
+        "std": 0.0,
+        "by_bucket": {
+          "<100": 0.697,
+          "100-400": 0.0303,
+          ">400": 0.0
+        },
+        "failure_kinds": {
+          "missing_function": 69,
+          "instructions": 3,
+          "consts": 2,
+          "exception_table": 1
+        }
+      },
+      "fresh": {
+        "items": 88,
+        "exact_at_1": 0.2614,
+        "std": 0.0,
+        "by_bucket": {
+          "<100": 0.5758,
+          "100-400": 0.1212,
+          ">400": 0.0
+        },
+        "failure_kinds": {
+          "missing_function": 62,
+          "consts": 2,
+          "instructions": 1
+        }
+      }
+    },
+    {
+      "model": "anthropic/claude-haiku-5.5",
+      "endpoint": "https://openrouter.ai/api/v1",
+      "max_new_tokens": 2048,
+      "eval": {
+        "items": 99,
+        "exact_at_1": 0.3434,
+        "std": 0.0,
+        "by_bucket": {
+          "<100": 0.7273,
+          "100-400": 0.303,
+          ">400": 0.0
+        },
+        "failure_kinds": {
+          "missing_function": 29,
+          "instructions": 19,
+          "syntax": 12,
+          "consts": 2,
+          "varnames": 1,
+          "exception_table": 1,
+          "cellvars": 1
+        }
+      },
+      "fresh": {
+        "items": 88,
+        "exact_at_1": 0.375,
+        "std": 0.0,
+        "by_bucket": {
+          "<100": 0.7273,
+          "100-400": 0.2727,
+          ">400": 0.0
+        },
+        "failure_kinds": {
+          "missing_function": 25,
+          "instructions": 18,
+          "syntax": 8,
+          "consts": 3,
+          "exception_table": 1
+        }
+      }
+    },
+    {
+      "model": "openai/gpt-6.2-sol",
+      "endpoint": "https://openrouter.ai/api/v1",
+      "max_new_tokens": 2048,
+      "eval": {
+        "items": 99,
+        "exact_at_1": 0.8788,
+        "std": 0.0,
+        "by_bucket": {
+          "<100": 0.9697,
+          "100-400": 0.9394,
+          ">400": 0.7273
+        },
+        "failure_kinds": {
+          "instructions": 6,
+          "syntax": 4,
+          "exception_table": 2
+        }
+      },
+      "fresh": {
+        "items": 88,
+        "exact_at_1": 0.875,
+        "std": 0.0,
+        "by_bucket": {
+          "<100": 0.9394,
+          "100-400": 0.9697,
+          ">400": 0.6364
+        },
+        "failure_kinds": {
+          "syntax": 6,
+          "instructions": 3,
+          "consts": 1,
+          "exception_table": 1
+        }
+      }
+    }
+  ],
+  "microvm_feedback_samples": [
+    {
+      "model": "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B",
+      "split": "eval",
+      "item_id": "prettytable/src/prettytable/prettytable.py:PrettyTable._get_formatted_html_string",
+      "bucket": ">400",
+      "dis_lines": 473,
+      "ok": true,
+      "kind": "exact",
+      "feedback": ""
+    },
+    {
+      "model": "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B",
+      "split": "eval",
+      "item_id": "sqlfluff/src/sqlfluff/cli/commands.py:lint",
+      "bucket": ">400",
+      "dis_lines": 878,
+      "ok": false,
+      "kind": "instructions",
+      "feedback": "instr 8: expected LOAD_FAST extra_config_path, got BUILD_TUPLE 1"
+    },
+    {
+      "model": "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B",
+      "split": "fresh",
+      "item_id": "diff-renewal-network/src/diff_renewal/api.py:RenewalNetwork.__init__",
+      "bucket": "100-400",
+      "dis_lines": 123,
+      "ok": false,
+      "kind": "args",
+      "feedback": "args: expected 3 positional, 0 posonly, 3 kwonly, got 4 positional, 0 posonly, 2 kwonly"
+    },
+    {
+      "model": "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B",
+      "split": "eval",
+      "item_id": "mistral-common/src/mistral_common/integrations/chat_templates/template_generator.py:_generate_v1_template",
+      "bucket": ">400",
+      "dis_lines": 420,
+      "ok": false,
+      "kind": "consts",
+      "feedback": "const 0: expected 'Generate v1 template which has unique structure.\\n\\n    Args:\\n        config: Template configuration specifying version and features.\\n\\n    Returns:\\n        The complete Jinja2 t"
+    },
+    {
+      "model": "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B",
+      "split": "eval",
+      "item_id": "sounddevice/src/sounddevice.py:_StreamBase.__init__",
+      "bucket": ">400",
+      "dis_lines": 640,
+      "ok": false,
+      "kind": "cellvars",
+      "feedback": "cellvar 0: expected self, got none"
+    },
+    {
+      "model": "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B",
+      "split": "fresh",
+      "item_id": "typesafe-sdk/src/typesafe_sdk/_core/client/sync/models.py:Models.list",
+      "bucket": "<100",
+      "dis_lines": 15,
+      "ok": false,
+      "kind": "syntax",
+      "feedback": "SyntaxError line 2: unterminated triple-quoted string literal (detected at line 18)"
+    },
+    {
+      "model": "zai-org/GLM-5.4",
+      "split": "eval",
+      "item_id": "prettytable/src/prettytable/prettytable.py:PrettyTable._stringify_row",
+      "bucket": ">400",
+      "dis_lines": 438,
+      "ok": true,
+      "kind": "exact",
+      "feedback": ""
+    },
+    {
+      "model": "zai-org/GLM-5.4",
+      "split": "eval",
+      "item_id": "torchmetrics/src/torchmetrics/classification/f_beta.py:F1Score.__new__",
+      "bucket": "100-400",
+      "dis_lines": 116,
+      "ok": false,
+      "kind": "instructions",
+      "feedback": "instr 16: expected LOAD_CONST ('multidim_average', 'ignore_index', 'validate_args', 'zero_division'), got KW_NAMES ('multidim_average', 'ignore_index', 'validate_args', 'zero_division')"
+    },
+    {
+      "model": "zai-org/GLM-5.4",
+      "split": "eval",
+      "item_id": "coolname/src/coolname/_config.py:PhraseSplitter.__call__",
+      "bucket": "100-400",
+      "dis_lines": 127,
+      "ok": false,
+      "kind": "args",
+      "feedback": "args: expected 2 positional, 2 posonly, 0 kwonly, got 2 positional, 0 posonly, 0 kwonly"
+    },
+    {
+      "model": "zai-org/GLM-5.4",
+      "split": "eval",
+      "item_id": "groq/src/groq/_client.py:AsyncGroq._make_status_error",
+      "bucket": "100-400",
+      "dis_lines": 112,
+      "ok": false,
+      "kind": "varnames",
+      "feedback": "varname 2: expected body, got response"
+    },
+    {
+      "model": "zai-org/GLM-5.4",
+      "split": "eval",
+      "item_id": "kubernetes-asyncio/kubernetes_asyncio/client/api/admissionregistration_v1alpha1_api.py:AdmissionregistrationV1alpha1Api.read_mutating_admission_policy_binding_with_http_info",
+      "bucket": "100-400",
+      "dis_lines": 164,
+      "ok": false,
+      "kind": "syntax",
+      "feedback": "SyntaxError line 37: unexpected indent"
+    }
+  ]
+}

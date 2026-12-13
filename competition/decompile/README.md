@@ -26,8 +26,10 @@ a one-line reason.
 | `prompt.py` | System prompt, the listing turn, code extraction, the repair turn |
 | `build_sft.py` | SFT rows in Halo's conversation format, capped at `max_length` 4096, with the cost of the cap per bucket |
 | `build_grpo.py` | Offline-GRPO rows: sample answers, score them with the compiler, one group per prompt |
-| `eval.py` | One-command eval: the agent loop (`--turns K`), turn-1 vs verified@K, per bucket, held-out vs fresh |
-| `backends.py` | Dummy (gold/empty/broken/repair), HuggingFace Transformers, OpenAI-compatible |
+| `eval.py` | One-command eval: the agent loop (`--turns K`), turn-1 vs verified@K, per bucket, held-out vs fresh, `--verify-backend {local,baseten}` |
+| `backends.py` | Dummy (gold/empty/broken/repair), HuggingFace Transformers, OpenAI-compatible (with token/reasoning usage tracking and `Retry-After` backoff) |
+| `baseten_sandbox.py` | Ephemeral Baseten microVM verifier (`BasetenSandboxVerifier`): boots CPython 3.12 `baseten/py-app:latest`, ships `verifier.py`, batches verification over `/process`, guarantees `DELETE` |
+| `artifacts/` | Compact verified JSON summaries of Baseten Model API frontier baselines and live Baseten microVM parity runs |
 | `build_replay.py`, `data/replay_prompts.jsonl` | 38 general prompts, answered by the base model and mixed into SFT at about 10%; `fetch` rebuilds the pool from Stack Exchange through Firecrawl |
 | `general_check.py`, `data/general_check.jsonl` | 30-item regression check, reported by area: instruction following, knowledge, math, code, tool use |
 | `DATASET.md` | the dataset card: shape, sources, licence accounting, known limits |
@@ -195,10 +197,35 @@ budget.
 downloads no toolchain and pip-installs nothing at start; there is no first-run install step to time. The tokenizer
 is the only download and only `build_sft.py` asks for it.
 
-The verifier never runs the candidate, so the eval has no sandbox to configure: `compile()` builds a code object
-and is compared, nothing else. A test pins that down with a module body that would write a file and one that
-would sleep thirty seconds — both come back exact with neither side effect, which is a stronger containment than
-`bwrap` could give a checker that executed anything.
+The verifier never runs the candidate, so local judging has no sandbox to configure (`--verify-backend local` is the
+default): `compile()` builds a code object and is compared, nothing else. A test pins that down with a module body
+that would write a file and one that would sleep thirty seconds — both come back exact with neither side effect.
+
+### Isolated verification with Baseten Sandboxes & Model APIs
+
+Decompiling bytecode still produces arbitrary untrusted LLM-generated Python source, and any future extension that
+adds runtime fuzzing — or simply isolates `compile()` / recursive AST and code-object traversal away from the host
+eval node and pins CPython 3.12 regardless of the host Python version — belongs inside an isolated microVM. Passing
+`--verify-backend baseten` boots an ephemeral `baseten/py-app:latest` microVM (`cpu=2`, `memory=4096 MiB`, Debian 13,
+native CPython `3.12.16`, `TTL_IDLE=5m`, `TTL_MAX_AGE=30m`, guaranteed `DELETE` in `__exit__`), asserts CPython 3.12,
+ships `listing.py` + `verifier.py`, and verifies batches of `(source, target, name, item_id)` inside the microVM —
+including multi-turn compile-and-diff feedback (`--turns 3 --verify-backend baseten`):
+
+```bash
+export BASETEN_API_KEY=... # or configure ~/.trussrc [baseten]
+python competition/decompile/eval.py \
+    --model nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B \
+    --backend openai --base-url https://inference.baseten.co/v1 --api-key-env BASETEN_API_KEY \
+    --items competition/decompile/data/items --splits eval fresh --count 100 \
+    --seeds 1 --turns 1 --concurrency 6 --temperature 0.0 --max-new-tokens 4096 \
+    --verify-backend baseten --output nemotron-ultra-550b.json
+```
+
+Across **4 live Baseten microVMs** (`660` total real-function verifications: `187` `dummy:gold` end-to-end + `473` live
+Baseten Model API outputs across 8 verifier outcome kinds), isolated Debian `CPython 3.12.16` microVM verification
+matched local macOS `arm64` `CPython 3.12.13` on **`660 / 660` (`100.0%`)** of `(ok, kind, feedback)` tuples, verified
+each 187-item split pair in `~3.9–4.3 s` (plus `3.0–5.8 s` microVM boot), and deleted all 4 sandboxes cleanly (`0`
+leaked). Full audit records are saved in `artifacts/baseten_sandbox_verification.json`.
 
 ## Results
 
@@ -208,18 +235,42 @@ compiling to the original's code object (tightened verifier including `co_argcou
 `co_kwonlyargcount`). An offline GRPO round with a White Circle policy penalty was also run and regressed to 56.6%
 held-out, so the SFT adapter is the submitted checkpoint.
 
-| Model | Split | Items | exact@1 | `<100` | `100-400` | `>400` |
-|---|---|---|---|---|---|---|
-| Ministral-3-8B-Instruct (base) | held-out | 99 | 9.1 | 27.3 | 0.0 | 0.0 |
-| + SFT LoRA | held-out | 99 | 70.7 | 97.0 | 75.8 | 39.4 |
-| Ministral-3-8B-Instruct (base) | fresh | 88 | 5.7 | 15.2 | 0.0 | 0.0 |
-| + SFT LoRA | fresh | 88 | 65.5 | 93.9 | 68.7 | 18.2 |
-| pybytecode-v3-1.5b (prior model, reported) | eval | — | 84.33 | — | — | 0 |
+To contextualise our 8B LoRA against much larger hosted models, we evaluated **3 giant open-weight models on Baseten
+Model APIs** (`https://inference.baseten.co/v1`, greedy, `max_new_tokens=4096` — 2× our 8B LoRA's budget — with every
+output verified inside a live Baseten CPython `3.12.16` microVM via `--verify-backend baseten`) alongside 4 OpenRouter
+reference baselines (`max_new_tokens=2048`). Full metrics, token counts, costs, and real microVM diff feedback samples
+are recorded in `artifacts/baseten_frontier_eval.json`.
 
-Held-out buckets hold 33 items each (3-seed std 0.0); fresh holds 33, 33 and 22 (3-seed std 0.5). The 30-prompt
-general check goes from 56.7 to 63.3 (`code` 42.9 → 57.1, `tool` 71.4 → 85.7, `instruction` 85.7 → 85.7,
-`knowledge` 42.9 → 42.9, `math` 0.0 → 0.0). The last row is self-reported by that model's author, not measured on
-our items: 84.33 overall and 0 above 400 lines is the reason this entry reports per bucket.
+| Model | Provider / Size | Split | Items | exact@1 | `<100` | `100-400` | `>400` |
+|---|---|---|---|---|---|---|---|
+| Ministral-3-8B-Instruct (base) | vLLM (8B, 3 seeds) | held-out | 99 | 9.1 | 27.3 | 0.0 | 0.0 |
+| **Ministral-3-8B + SFT LoRA (ours)** | **vLLM (8B, 3 seeds)** | **held-out** | **99** | **70.7** | **97.0** | **75.8** | **39.4** |
+| NVIDIA-Nemotron-3.5-Super-VL-120B-A12B | Baseten API + Sandbox (120B MoE) | held-out | 99 | 19.2 | 45.5 | 12.1 | 0.0 |
+| NVIDIA-Nemotron-3-Ultra-550B-A55B | Baseten API + Sandbox (550B MoE) | held-out | 99 | 25.3 | 60.6 | 12.1 | 3.0 |
+| GLM-5.4 | Baseten API + Sandbox (Frontier MoE) | held-out | 99 | 50.5 | 84.8 | 45.5 | 21.2 |
+| Qwen4-35B-A3B | OpenRouter (35B MoE) | held-out | 99 | 18.2 | 48.5 | 6.1 | 0.0 |
+| DeepSeek-V4.1-Flash-1017 | OpenRouter | held-out | 99 | 24.2 | 69.7 | 3.0 | 0.0 |
+| Claude Haiku 5.5 | OpenRouter | held-out | 99 | 34.3 | 72.7 | 30.3 | 0.0 |
+| GPT-6.2-Sol | OpenRouter (proprietary) | held-out | 99 | 87.9 | 97.0 | 93.9 | 72.7 |
+| Ministral-3-8B-Instruct (base) | vLLM (8B, 3 seeds) | fresh | 88 | 5.7 | 15.2 | 0.0 | 0.0 |
+| **Ministral-3-8B + SFT LoRA (ours)** | **vLLM (8B, 3 seeds)** | **fresh** | **88** | **65.5** | **93.9** | **68.7** | **18.2** |
+| NVIDIA-Nemotron-3.5-Super-VL-120B-A12B | Baseten API + Sandbox (120B MoE) | fresh | 88 | 10.2 | 24.2 | 3.0 | 0.0 |
+| NVIDIA-Nemotron-3-Ultra-550B-A55B | Baseten API + Sandbox (550B MoE) | fresh | 88 | 13.6 | 30.3 | 6.1 | 0.0 |
+| GLM-5.4 | Baseten API + Sandbox (Frontier MoE) | fresh | — | *(paused)* | — | — | — |
+| Qwen4-35B-A3B | OpenRouter (35B MoE) | fresh | 88 | 25.0 | 57.6 | 9.1 | 0.0 |
+| DeepSeek-V4.1-Flash-1017 | OpenRouter | fresh | 88 | 26.1 | 57.6 | 12.1 | 0.0 |
+| Claude Haiku 5.5 | OpenRouter | fresh | 88 | 37.5 | 72.7 | 27.3 | 0.0 |
+| GPT-6.2-Sol | OpenRouter (proprietary) | fresh | 88 | 87.5 | 93.9 | 97.0 | 63.6 |
+| pybytecode-v3-1.5b (prior model, reported) | self-reported (1.5B) | eval | — | 84.33 | — | — | 0 |
+
+Held-out buckets hold 33 items each (3-seed std 0.0); fresh holds 33, 33 and 22 (3-seed std 0.5). Our 8B SFT LoRA beats
+the **550B** `NVIDIA-Nemotron-3-Ultra-550B-A55B` (69× larger, only 1/187 length-truncated at 4,096 tokens) by **+45.4 pp**
+on held-out `eval` (**+36.4 pp** on `>400`) and **+51.9 pp** on `fresh`, beats `NVIDIA-Nemotron-3.5-Super-VL-120B` by
+**+51.5 pp** / **+55.3 pp**, and beats `GLM-5.4` by **+20.2 pp** on held-out `eval` (GLM-5.4's `fresh` split did not run
+because the Baseten org encountered an HTTP 402 billing pause immediately after `eval` completed and deleted its
+microVM). The 30-prompt general check goes from 56.7 to 63.3 (`code` 42.9 → 57.1, `tool` 71.4 → 85.7, `instruction`
+85.7 → 85.7, `knowledge` 42.9 → 42.9, `math` 0.0 → 0.0). The last row is self-reported by that model's author, not
+measured on our items: 84.33 overall and 0 above 400 lines is the reason this entry reports per bucket.
 
 ## Verification
 

@@ -1,0 +1,147 @@
+{
+  "schema_version": 1,
+  "generated_at_utc": "2026-12-13T22:50:38Z",
+  "motivation": "Bytecode decompilation emits arbitrary untrusted LLM-generated Python source. BasetenSandboxVerifier isolates compile() and recursive code-object inspection inside ephemeral CPython 3.12 microVMs (TTL_IDLE=5m, TTL_MAX_AGE=30m, guaranteed DELETE).",
+  "host_python": "3.12.13 (Darwin arm64)",
+  "microvm_environment": {
+    "image": "baseten/py-app:latest",
+    "os": "Debian GNU/Linux 13 (trixie)",
+    "python_version": "3.12.16",
+    "cpu": 2,
+    "memory_mb": 4096,
+    "ttl_idle": "5m",
+    "ttl_max_age": "30m"
+  },
+  "totals": {
+    "live_microvm_verifications": 660,
+    "local_vs_microvm_parity_matches": 660,
+    "parity_pct": 100.0,
+    "live_verification_sandboxes": 4,
+    "sandboxes_deleted": 4,
+    "sandboxes_leaked": 0,
+    "verifier_kinds_exercised_live": {
+      "exact": 301,
+      "instructions": 292,
+      "syntax": 17,
+      "consts": 17,
+      "missing_function": 16,
+      "cellvars": 10,
+      "varnames": 4,
+      "args": 3
+    }
+  },
+  "live_runs": [
+    {
+      "run": "dummy:gold end-to-end eval.py --verify-backend baseten",
+      "splits": [
+        "eval (99)",
+        "fresh (88)"
+      ],
+      "items_verified": 187,
+      "parity_matches": 187,
+      "parity_pct": 100.0,
+      "sandbox": {
+        "sandbox_name": "decompile-v-20261214-035031-6e4792",
+        "image": "baseten/py-app:latest",
+        "cpu": 2,
+        "memory_mb": 4096,
+        "ttl_idle": "5m",
+        "ttl_max_age": "30m",
+        "python_version": "3.12.16",
+        "boot_seconds": 5.75,
+        "batches": 2,
+        "chunks": 4,
+        "items_verified": 187,
+        "verify_seconds": 3.851,
+        "deleted": true
+      }
+    },
+    {
+      "run": "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B",
+      "splits": [
+        "eval (99)",
+        "fresh (88)"
+      ],
+      "items_verified": 187,
+      "parity_matches": 187,
+      "parity_pct": 100.0,
+      "sandbox": {
+        "sandbox_name": "decompile-v-20261214-040936-004f49",
+        "sandboxes_created": 1,
+        "image": "baseten/py-app:latest",
+        "cpu": 2,
+        "memory_mb": 4096,
+        "ttl_idle": "5m",
+        "ttl_max_age": "30m",
+        "python_version": "3.12.16",
+        "boot_seconds": 5.417,
+        "batches": 2,
+        "chunks": 6,
+        "items_verified": 187,
+        "verify_seconds": 9.35,
+        "deleted": true
+      }
+    },
+    {
+      "run": "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B",
+      "splits": [
+        "eval (99)",
+        "fresh (88)"
+      ],
+      "items_verified": 187,
+      "parity_matches": 187,
+      "parity_pct": 100.0,
+      "sandbox": {
+        "sandbox_name": "decompile-v-20261214-041107-c6800f",
+        "sandboxes_created": 1,
+        "image": "baseten/py-app:latest",
+        "cpu": 2,
+        "memory_mb": 4096,
+        "ttl_idle": "5m",
+        "ttl_max_age": "30m",
+        "python_version": "3.12.16",
+        "boot_seconds": 3.016,
+        "batches": 2,
+        "chunks": 6,
+        "items_verified": 187,
+        "verify_seconds": 7.278,
+        "deleted": true
+      }
+    },
+    {
+      "run": "zai-org/GLM-5.4 (held-out eval)",
+      "splits": [
+        "eval (99)"
+      ],
+      "items_verified": 99,
+      "parity_matches": 99,
+      "parity_pct": 100.0,
+      "sandbox": {
+        "image": "baseten/py-app:latest",
+        "cpu": 2,
+        "memory_mb": 4096,
+        "ttl_idle": "5m",
+        "ttl_max_age": "30m",
+        "python_version": "3.12.16",
+        "items_verified": 99,
+        "deleted": true,
+        "note": "Verified all 99 held-out eval outputs and deleted cleanly on exit when fresh hit HTTP 402."
+      }
+    }
+  ],
+  "offline_unit_tests": {
+    "test_file": "competition/decompile/tests/test_baseten_sandbox.py",
+    "tests_passed": 10,
+    "total_suite_tests_passed": 106,
+    "covers": [
+      "BASETEN_API_KEY and ~/.trussrc resolution without secret leakage",
+      "POST /v1/token minting, 401 refresh, INITIALIZING->DEPLOYED polling, DELETE/404 cleanup",
+      "End-to-end bundle bootstrap + CPython 3.12.x enforcement + cleanup on version mismatch",
+      "Guaranteed DELETE when caller raises inside context manager",
+      "Binary payload chunking and staged multi-part upload for oversized cases",
+      "Lazy microVM boot and transparent recovery after TTL_IDLE expiration",
+      "eval.run_once single-turn and 3-turn compile-and-diff loop with batch_verifier",
+      "OpenAICompatibleBackend Baseten token/reasoning usage tracking"
+    ]
+  }
+}
