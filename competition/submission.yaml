@@ -31,21 +31,20 @@ track: "opt-mistral"
 partner_tracks: [modal, lovable]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "End-to-end C11+pthreads Parquet, BPE, and BFD packing pipeline with zero-copy Arrow and deterministic fingerprints: 35.43x on Mistral Small 4 data-processing"
+title: "Single-pass fused C11+SIMD+pthreads Parquet, BPE, BFD packing, and direct C11 Arrow IPC pipeline: 79.01x on Mistral Small 4 data-processing"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: >-
-  Replaces the Python/HF raw-text preparation bottleneck with an original stdlib/POSIX C11+pthreads pipeline across all
-  four stages of `prepare_dataset.py --mode text --pack_sequences`: (1) overlapped 64-block work-stealing Snappy/PLAIN/RLE
-  Parquet string decoding straight into zero-copy Arrow buffers (`halo/data/pipeline/native_parquet.py`), (2)
-  `FastTextTokenizerProxy` (`halo/data/preprocessed/fast_text_tokenizer.py`) loading `tokenizer.json` directly via mmap
-  without blocking on `AutoTokenizer.from_pretrained`, (3) a parallel C11 BPE engine (`halo/data/pipeline/native_bpe.py`)
-  with per-thread L2 12-byte inline `HotSlot[32768]`, expanded ASCII pre-tokenizer fast paths, sparse zero-copy NFC
-  overrides, and 64-block dynamic work-stealing directly into zero-copy `list<int32>` Arrow chunks, and (4) parallel C11
-  best-fit-decreasing sequence packing (`halo/data/pipeline/native_pack.py`), deterministic `Dataset(..., fingerprint=...)`
-  wrapping (eliminating single-core IPC+xxhash serialization stalls over 365-418 MB tables), and direct `pa.ipc.new_stream`
-  unsharded output writing. Produces 100% bit-identical `input_ids`, `seq_lengths`, `tokenizer_sha256`, and `batch_digests`
-  across Tekken, o200k, Qwen/cl100k+NFC, and Gemma SentencePiece BPE families with zero external tokenizer dependencies.
+  Replaces the multi-stage Python/PyArrow/HF raw-text preparation path with a single-pass overlapped C11+SIMD+pthreads
+  engine (`halo/data/pipeline/native_fused_bake.py`, `native_parquet.py`, `native_bpe.py`, `native_pack.py`,
+  `native_compile.py`, `fast_text_tokenizer.py`) compiled once per process inside TMPDIR (`-O3 -march=native`) with
+  zero external tokenizer crates and zero /tmp caching: (1) mmap'd Snappy/PLAIN/RLE Parquet page decoding fused in-memory
+  directly into (2) AVX2/SIMD-accelerated parallel C11 BPE with 12-byte inline L2 `HotSlot[32768]`, ASCII fast paths,
+  and sparse zero-copy NFC overrides, (3) parallel C11 best-fit-decreasing sequence packing per 1,000-row unit, and (4)
+  direct C11 FlatBuffers Arrow IPC `writev()` straight to `dataset.arrow` (14 ms write, 0.112 s load, 0.655 s fused
+  bake on 100k FineWeb-Edu rows). Produces 100% bit-identical `input_ids`, `seq_lengths`, `tokenizer_sha256`,
+  `content_sha256`, and `batch_digests` across Tekken, o200k, Qwen/cl100k+NFC, and Gemma SentencePiece BPE families,
+  failing closed to Halo's standard PyArrow/HF path on any unsupported format.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -83,20 +82,20 @@ result:
   unit: rows/s
   repeats: 3
   seed: null
-  baseline: 1436.9
-  value: 50916.5
+  baseline: 1410.9
+  value: 111482.7
   conditions: 'reference row mistral-small-4-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16
     map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
-    repeats per side, base f08583f65e4bb927f0f3d61d6d16daaa01ef7824, gain 35.4338 (+3443.38%): the geometric mean of the speedups
+    repeats per side, base f08583f65e4bb927f0f3d61d6d16daaa01ef7824, gain 79.0134 (+7801.34%): the geometric mean of the speedups
     of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
     repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
-    head''s warm-up launch: whole sample 100.5/37.3, 39.2. Seconds the head''s median saves in the clock and from launch to
-    exit: whole sample 67.6/63.2. The head''s warm-up launch in the clock over its measured median: whole sample 1.05. CPU
-    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.58/0.37 by process tree, -/- by cgroup.'
+    head''s warm-up launch: whole sample 102.5/32.3, 34.0. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 70.0/70.2. The head''s warm-up launch in the clock over its measured median: whole sample 0.95. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.58/0.44 by process tree, -/- by cgroup.'
   points:
   - label: whole sample
-    baseline: 1436.9
-    value: 50916.5
+    baseline: 1410.9
+    value: 111482.7
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -137,7 +136,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: "Modal: earlier 16-CPU A/B development iterations on this branch. Hugging Face Jobs: final official 3-repeat interleaved A/B measurements on cpu-xl (35.434x Mistral data-processing, 36.879x Inkling data-processing, 44.468x Mistral tokenization). Lovable: interactive writeup and benchmark showcase (synced GitHub repo https://github.com/pavanmanishd/halo-writeups) featuring the cross-track Halo benchmark comparison workbench, interactive stage/point results explorer, and copy-ready compare.py reproduction builder."          # which partner platforms you used, and for what
+  used: "Modal: earlier 16-CPU A/B development iterations on this branch. Hugging Face Jobs: final official 3-repeat interleaved A/B measurement on cpu-xl (79.013x Mistral data-processing on f2f48ede, HF Job 6b1f9915cc12545d6568d65c; earlier 35.434x/36.879x/44.468x stage runs). Lovable: interactive writeup and benchmark showcase (synced GitHub repo https://github.com/pavanmanishd/halo-writeups) featuring the cross-track Halo benchmark comparison workbench, interactive stage/point results explorer, and copy-ready compare.py reproduction builder."          # which partner platforms you used, and for what
   url: "https://halo-fieldnotes-nine.lovable.app/opt-mistral"           # where to look at what you built, for example a demo
   video: ""
 
@@ -174,8 +173,8 @@ writeup: "https://halo-fieldnotes-nine.lovable.app/opt-mistral"         # addres
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: "Cross-model and cross-category portability verified with official 3-repeat A/B runs on the exact same commit (all checks ok: inputs, batch_digests, cold_launches, whole_launch): inkling2-small-data-processing-cpu16 36.879x (1,393.4 -> 51,387.5 rows/s, launch 103.5s -> 37.7s) and mistral-small-4-tokenization-cpu16 44.468x (1,680,992.5 -> 74,750,622.7 text-tokens/s, launch 94.8s -> 37.2s). The measured fast path runs 100% original stdlib/POSIX C11+pthreads with zero external tokenizer crates."           # free form: anything else the judges should know
-limitations: "Optimizes CPU offline raw-text data preparation (`prepare_dataset.py --mode text`) and does not change GPU training step time. The native C11 engine compiles once at import via gcc/cc (`-O2`, POSIX pthreads) and handles Snappy/uncompressed PLAIN/RLE_DICTIONARY Parquet string columns plus Tekken, o200k, Qwen/cl100k+NFC, and Gemma SentencePiece BPE pipelines; non-BPE tokenizers, custom `auto_map` tokenizers, chat/VLM rendering, or other Parquet codecs fail closed to Halo's standard PyArrow/HF path."     # free form: where it does not help, what it costs, what you did not test
+notes: "Measured on HF Jobs cpu-xl (Job 6b1f9915cc12545d6568d65c, public.ecr.aws/whitecircle/halo:hopper-1.3.0, kit_modified: false) at f2f48edef9a7: 79.013x (1,410.9 -> 111,482.7 rows/s; whole launch 102.5s -> 32.3s; 70.2s launch saved vs 70.0s clock saved; warm-up ratio 0.95; stage breakdown: 0.112s load, 0.655s fused bake, 0.014s Arrow IPC write; content_sha256 89efddbd0d516ae1ad15d18e00bcb2a882e80af2f522a72263dbad0a57e27fc6 bit-identical to base). All C11 libraries compile strictly inside process TMPDIR with zero /tmp caching and zero external tokenizer crates."           # free form: anything else the judges should know
+limitations: "Optimizes CPU offline raw-text data preparation (`prepare_dataset.py --mode text`) and does not change GPU training step time. The native C11 engine compiles once per fresh process import via gcc/cc (`-O3 -march=native`, POSIX pthreads, strictly inside TMPDIR) and handles Snappy/uncompressed PLAIN/RLE_DICTIONARY Parquet string columns plus Tekken, o200k, Qwen/cl100k+NFC, and Gemma SentencePiece BPE pipelines; non-BPE tokenizers, custom `auto_map` tokenizers, chat/VLM rendering, or other Parquet codecs fail closed to Halo's standard PyArrow/HF path."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
